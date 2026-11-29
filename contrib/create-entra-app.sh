@@ -192,9 +192,10 @@ graph_scan() {
       echo "error: could not read a Microsoft Graph list; nothing more was checked or changed" >&2
       return 1
     fi
-    # jq accepts an empty body without complaint, so check the page's shape
-    # before reading it.
-    if ! jq -e 'type == "object" and (.value | type) == "array"' <<<"$page" >/dev/null 2>&1; then
+    # jq accepts an empty body without complaint (and jq 1.6 even exits 0
+    # under -e), so slurp the input and require exactly one page object.
+    if ! jq -es 'length == 1 and (.[0] | type == "object" and (.value | type) == "array")' \
+      <<<"$page" >/dev/null 2>&1; then
       echo "error: a Microsoft Graph list page had no value array; nothing more was checked or changed" >&2
       return 1
     fi
