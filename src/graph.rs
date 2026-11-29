@@ -18,6 +18,7 @@ const MAX_QUERY_LENGTH: usize = 256;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ATTEMPTS: usize = 3;
 const MAX_PAGES: usize = 1_000;
+const DECODE_FAILURE: &str = "decoding Graph response";
 // Graph's page ceilings for a user collection, which is lower when the query
 // selects signInActivity. An expanded relationship draws smaller pages still,
 // which Graph imposes on its own.
@@ -1020,7 +1021,7 @@ impl GraphClient {
     async fn get_json<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
         let body = self.get_bytes(url).await?;
         serde_json::from_slice(&body)
-            .map_err(|error| EntraError::message(format!("decoding Graph response: {error}")))
+            .map_err(|error| EntraError::message(format!("{DECODE_FAILURE}: {error}")))
     }
 
     /// Sends a GET, retrying connection failures, timeouts, cut-off bodies,
@@ -1158,6 +1159,16 @@ pub fn odata_literal(value: &str) -> Result<String> {
 /// status decides, as for usage reports, and Graph's code and status stay
 /// in the error.
 fn audit_refusal(error: EntraError, operation: &str) -> EntraError {
+    // The decoder's message can quote part of the response, which for an
+    // audit query may be a filter value: directory data.
+    if let EntraError::Message(message) = &error {
+        if message.starts_with(DECODE_FAILURE) {
+            return EntraError::message(format!(
+                "{DECODE_FAILURE}: the audit query response did not have the expected shape (detail withheld, because it can contain filter values)"
+            ))
+            .context(operation);
+        }
+    }
     if error.is_permission() || error.metadata().1 == 403 {
         error.context(format!(
             "{operation} was refused: the audit sign-in needs AuditLogsQuery.Read.All, and the account may need the Audit Logs or View-Only Audit Logs role in Microsoft Purview"
@@ -2514,6 +2525,26 @@ mod tests {
             error.to_string().contains("AuditLogsQuery.Read.All"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_audit_query_is_reported_without_its_values() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/security/auditLog/queries/{QUERY_ID}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"id": QUERY_ID, "userPrincipalNameFilters": "secret.person@example.test"}),
+            ))
+            .mount(&server)
+            .await;
+        let error = client(&server)
+            .await
+            .get_audit_query(QUERY_ID)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("detail withheld"), "{message}");
+        assert!(!message.contains("secret.person"), "{message}");
     }
 
     #[tokio::test]

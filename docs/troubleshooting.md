@@ -306,8 +306,11 @@ store or use that token.
 ```bash
 entra auth logout <email>
 entra auth login --account <email>
-entra auth login --audit --account <email>
+entra auth login --audit --account <email> --audit-client-id <audit-application-client-id>
 ```
+
+Sign-out also forgets the saved audit registration, so the last command needs
+its client ID again; `contrib/create-entra-app.sh` with `AUDIT=1` prints it.
 
 The audit permission belongs on the separate audit registration; see
 [auth.md](auth.md#the-audit-sign-in).

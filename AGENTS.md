@@ -270,9 +270,14 @@ Preserve these rules:
 
 - The audit commands read the audit sign-in through `audit_access_token`,
   once per command, for the default account or `--account` matched exactly,
-  with no network call and no fallback. They never load the everyday token.
-- Check order for `create`: arguments, then `--no-write`, then the account,
-  then the keychain (Touch ID), then the network.
+  with no network call and no fallback. With several stored accounts and no
+  stored default, they refuse rather than pick one. They never load the
+  everyday token.
+- Check order for `create`: arguments, then `--no-write`, then `--no-input`
+  (every audit command asks for Touch ID), then the account, then the
+  keychain, then the network.
+- A Clap parse error for `audit query create` is replaced by one that does
+  not repeat the arguments, because Clap quotes the token it could not place.
 - The body is built from checked arguments in `QueryRequest::build` and
   serialised once. The POST is sent once, through its own HTTP client with
   no idle connections, and never through the retrying GET loop. Outcomes:
@@ -292,11 +297,16 @@ Preserve these rules:
   resume. `status` stays a string; an unknown value fails the wait.
 - `--preset ediscovery` adds the `Discovery` and `AeD` record types, which
   question 0 of issue #31 found to hold eDiscovery activity.
-  `src/audit_record_types.rs` is generated from Graph's v1.0 metadata; Graph
-  returns that spelling and accepts any case in a filter.
-- `tests/write_paths.rs` fails if `src/` gains another request with a body
-  or a method other than GET, outside the identity-platform POSTs in
-  `src/auth.rs`. Change it only together with a reviewed write design.
+  `src/audit_record_types.rs` is generated from Graph's v1.0 metadata, and
+  filters are sent in its spelling. Graph returns records in that spelling
+  and accepted the documented camelCase (`discovery`, `aeD`) in the question
+  0 probe; that it accepts the metadata spelling in a filter is not yet
+  verified against Graph.
+- `tests/write_paths.rs` fails if any file under `src/` other than
+  `graph.rs` and `auth.rs` holds an HTTP client, or if those two gain a
+  request with a body or a method other than GET beyond the audit query POST
+  and the identity-platform POSTs. Change it only together with a reviewed
+  write design.
 - The tool never deletes or cancels a query; Graph offers no delete.
 
 ## Implementation conventions

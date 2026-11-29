@@ -100,8 +100,8 @@ is itself audited; queries cannot be deleted. --no-write refuses it.
 The request is sent once. If its answer is lost, entra lists the queries once \
 and looks for the name it gave this one, and never sends the request again.
 
-Give the time range with --from and --to, or with --days. Filters of the same \
-kind match any of their values; filters of different kinds must all match.",
+Give the time range with --from and --to, or with --days. Each filter flag \
+becomes one of Graph's query filters, and Graph decides how they combine.",
         after_help = "\
 Examples:
   entra audit query create --days 7 --preset ediscovery
@@ -199,7 +199,7 @@ pub struct CreateArgs {
     #[arg(
         long,
         value_enum,
-        help = "Add the record types of a common search: ediscovery adds Discovery and AeD. --record-type values are added to them; --operation values narrow the result"
+        help = "Add the record types of a common search: ediscovery adds Discovery and AeD. --record-type values are added to them"
     )]
     pub preset: Option<Preset>,
     #[arg(
@@ -288,8 +288,8 @@ impl QueryRequest {
         };
         Ok(Self {
             display_name: format!("{base} {suffix}"),
-            filter_start_date_time: start.to_rfc3339_opts(SecondsFormat::Secs, true),
-            filter_end_date_time: end.to_rfc3339_opts(SecondsFormat::Secs, true),
+            filter_start_date_time: start.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            filter_end_date_time: end.to_rfc3339_opts(SecondsFormat::AutoSi, true),
             record_type_filters: record_types,
             operation_filters: checked_all("--operation", &args.operations, |flag, n, value| {
                 checked_text(flag, n, value, MAX_OPERATION_CHARS).map(str::to_owned)
@@ -379,7 +379,8 @@ fn parse_time(flag: &str, value: &str) -> Result<DateTime<Utc>> {
     )))
 }
 
-/// The record type in the spelling of Graph's metadata, matched in any case.
+/// The record type in the spelling of Graph's metadata, whatever case was
+/// typed.
 /// Record types are a fixed list, not directory data, so a wrong one is named.
 fn record_type(value: &str) -> Result<String> {
     let value = value.trim();
@@ -535,7 +536,7 @@ async fn reconcile(graph: &GraphClient, name: &str, reason: &str) -> Result<Audi
     match graph.list_audit_queries().await {
         Ok(queries) => queries
             .into_iter()
-            .find(|query| query.display_name == name)
+            .find(|query| query.display_name == name && !query.id.is_empty())
             .ok_or_else(|| unknown("No query with its name was listed yet. ")),
         Err(error) => Err(unknown(&format!(
             "Listing the queries to look for it also failed ({}). ",
@@ -578,10 +579,27 @@ async fn wait_for(
     timeout: Duration,
     interval: Duration,
 ) -> Result<AuditQuery> {
+    // One deadline bounds every read, with its retries, and every pause, so
+    // the wait ends at the timeout: not a pause early, and not late after a
+    // slow read.
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_status = String::new();
+    let timed_out = |status: &str| EntraError::AuditQueryWaitTimeout {
+        id: id.to_owned(),
+        status: if status.is_empty() {
+            "not yet read".to_owned()
+        } else {
+            status.to_owned()
+        },
+        minutes: timeout.as_secs() / 60,
+    };
     loop {
-        let query = graph.get_audit_query(id).await.map_err(|error| {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let read = tokio::time::timeout(remaining, graph.get_audit_query(id)).await;
+        let Ok(read) = read else {
+            return Err(timed_out(&last_status));
+        };
+        let query = read.map_err(|error| {
             error.context(format!(
                 "waiting for audit query {id}; the query keeps running, so run 'entra audit query get {id} --wait' to carry on"
             ))
@@ -600,14 +618,11 @@ async fn wait_for(
                 })
             }
         }
-        if tokio::time::Instant::now() + interval > deadline {
-            return Err(EntraError::AuditQueryWaitTimeout {
-                id: id.to_owned(),
-                status: query.status,
-                minutes: timeout.as_secs() / 60,
-            });
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out(&query.status));
         }
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(interval.min(remaining)).await;
     }
 }
 
@@ -1069,6 +1084,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.metadata().0, code, "{status}");
+            let advises_new_query = error.to_string().contains("Create a new query");
+            assert_eq!(advises_new_query, status != "unknownFutureValue", "{error}");
         }
     }
 
@@ -1080,11 +1097,64 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(query("q", "running")))
             .mount(&server)
             .await;
-        let error = wait_for(&client(&server), QUERY_ID, Duration::from_millis(50), TICK)
+        let started = std::time::Instant::now();
+        // The pause is longer than the timeout, so an early give-up would
+        // end before it and a late one after the full pause.
+        let error = wait_for(
+            &client(&server),
+            QUERY_ID,
+            Duration::from_millis(300),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(error.metadata().0, "AuditQueryWaitTimeout");
+        assert!(error.to_string().contains("running"), "{error}");
+        assert!(error.to_string().contains("--wait"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_slow_read_cannot_carry_the_wait_past_its_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/security/auditLog/queries/{QUERY_ID}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(query("q", "succeeded"))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .mount(&server)
+            .await;
+        let client = GraphClient::new("test-token", Duration::from_secs(10), false)
+            .unwrap()
+            .with_base_url(Url::parse(&format!("{}/v1.0/", server.uri())).unwrap());
+        let started = std::time::Instant::now();
+        let error = wait_for(&client, QUERY_ID, Duration::from_millis(300), TICK)
             .await
             .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(error.metadata().0, "AuditQueryWaitTimeout");
-        assert!(error.to_string().contains("--wait"), "{error}");
+        assert!(error.to_string().contains("not yet read"), "{error}");
+    }
+
+    #[test]
+    fn fractional_seconds_are_kept() {
+        let request = QueryRequest::build(
+            &CreateArgs {
+                days: None,
+                from: Some("2026-11-01T00:00:00.1Z".into()),
+                to: Some("2026-11-01T00:00:00.9Z".into()),
+                ..args()
+            },
+            now(),
+            "abc",
+        )
+        .unwrap();
+        assert_eq!(request.filter_start_date_time, "2026-11-01T00:00:00.100Z");
+        assert_eq!(request.filter_end_date_time, "2026-11-01T00:00:00.900Z");
     }
 
     #[tokio::test]

@@ -126,9 +126,7 @@ pub enum EntraError {
         found: String,
     },
 
-    #[error(
-        "audit query {id} ended with status {status:?}, so it has no records to read. Create a new query to try again"
-    )]
+    #[error("{}", audit_query_ended_message(.id, .status))]
     AuditQueryEnded { id: String, status: String },
 
     #[error(
@@ -204,6 +202,19 @@ impl ProtectedFailure {
             -34018 => Self::MissingEntitlement,
             _ => Self::Refused,
         }
+    }
+}
+
+/// A failed or cancelled query has nothing more to give, but a status this
+/// build does not know says nothing about the query, which may still run.
+fn audit_query_ended_message(id: &str, status: &str) -> String {
+    match status {
+        "failed" | "cancelled" => format!(
+            "audit query {id} ended with status {status:?}, so it has no records to read. Create a new query to try again"
+        ),
+        _ => format!(
+            "audit query {id} reported status {status:?}, which this version of entra does not know. The query may still be running; read it again with 'entra audit query get {id}' before creating another"
+        ),
     }
 }
 

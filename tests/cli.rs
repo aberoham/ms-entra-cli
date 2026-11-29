@@ -695,3 +695,76 @@ fn audit_reads_still_run_under_no_write() {
         .stderr(predicate::str::contains("WriteRefused").not())
         .stderr(predicate::str::contains("--no-write").not());
 }
+
+#[test]
+fn audit_get_without_wait_passes_argument_parsing() {
+    let temporary = tempfile::tempdir().unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args([
+            "audit",
+            "query",
+            "get",
+            "00000000-0000-4000-8000-0000000000c3",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no authenticated accounts"))
+        .stderr(predicate::str::contains("--wait").not());
+}
+
+#[test]
+fn audit_wait_timeout_needs_wait() {
+    Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .args([
+            "audit",
+            "query",
+            "get",
+            "00000000-0000-4000-8000-0000000000c3",
+            "--wait-timeout",
+            "5",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--wait"));
+}
+
+#[test]
+fn no_input_refuses_audit_commands_before_any_account_lookup() {
+    let temporary = tempfile::tempdir().unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args(["--no-input", "audit", "query", "list"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Touch ID"))
+        .stderr(predicate::str::contains("no authenticated accounts").not());
+}
+
+#[test]
+fn a_parse_error_for_audit_query_create_does_not_repeat_the_arguments() {
+    for json in [false, true] {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args([
+                "audit",
+                "query",
+                "create",
+                "--days",
+                "1",
+                "--keyword",
+                "--private-search-term",
+            ])
+            .assert()
+            .failure()
+            .get_output()
+            .clone();
+        let all = [output.stdout, output.stderr].concat();
+        let text = String::from_utf8_lossy(&all);
+        assert!(!text.contains("private-search-term"), "{text}");
+        assert!(text.contains("could not be read"), "{text}");
+    }
+}

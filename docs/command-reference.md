@@ -213,9 +213,11 @@ entra audit query get QUERY-ID [--wait] [--wait-timeout MINUTES]
 These query the Microsoft 365 unified audit log through Microsoft Graph. They
 need the audit sign-in from `entra auth login --audit`
 ([auth.md](auth.md#the-audit-sign-in)), so they run only from the signed
-macOS release build, and each command asks for Touch ID once. They use the
-default account, or the one named by `--account` matched exactly against the
-stored accounts, and never move to another account.
+macOS release build, and each command asks for Touch ID once, so
+`--no-input` refuses them. They use the default account, or the one named by
+`--account` matched exactly against the stored accounts, and never move to
+another account. With several stored accounts and no stored default they
+refuse to choose; pass `--account`.
 
 A query runs in the background, often for half an hour or more, so the work
 takes three steps: `create` submits a query and prints its id, `get --wait`
@@ -231,21 +233,29 @@ sign-in. Arguments are checked first:
   (`2026-11-01T09:00:00Z`, `2026-11-01T10:00:00+01:00`) or a date read as
   midnight UTC (`2026-11-01`), with `--from` before `--to`. Or it is
   `--days N`, the N days ending now, from 1 to 365.
-- `--record-type` is one of Graph's audit record types
-  ([the `auditLogRecordType` list](https://learn.microsoft.com/en-us/graph/api/security-auditcoreroot-post-auditlogqueries?view=graph-rest-1.0#request-body)),
-  in any case.
+- `--record-type` is one of the 506 audit record types in Graph's v1.0
+  service metadata, typed in any case and sent in the metadata's spelling,
+  such as `Discovery` or `ExchangeAdmin`. Microsoft's
+  [request documentation](https://learn.microsoft.com/en-us/graph/api/security-auditcoreroot-post-auditlogqueries?view=graph-rest-1.0#request-body)
+  lists 248 of them in camelCase (`discovery`); both spellings name the same
+  type. That Graph accepts the metadata spelling in a filter is not yet
+  verified.
 - `--user` is a sign-in name, `--ip` an IPv4 or IPv6 address. `--operation`
   (up to 128 characters), `--object-id` (up to 400), `--keyword` and `--name`
   are printable text.
-- Values of one filter match any of them; different filters must all match.
+- Each flag becomes one of Graph's query filters, and Graph decides how they
+  combine; Microsoft's documentation does not say.
 - An error about a filter value names the flag and the value's position,
-  never the value, because filter values are directory data. `--verbose`
-  logs each filter's name and number of values only.
+  never the value, because filter values are directory data. An argument
+  error from the parser does not repeat the arguments either; write a value
+  that begins with `-` as `--keyword=-value`. `--verbose` logs each filter's
+  name and number of values only.
+- Times keep any fractional seconds given.
 
 `--preset ediscovery` adds the `Discovery` and `AeD` record types, which hold
 the activity of Microsoft Purview eDiscovery: cases, searches, statistics,
-samples and exports. Further `--record-type` values are added to them;
-`--operation` values narrow the result to those operations. The audit log
+samples and exports. Further `--record-type` values are added to them, and
+`--operation` values are sent as an operation filter beside them. The audit log
 records who requested an export and who opened its status, not who fetched
 the file.
 
@@ -546,7 +556,7 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 | `--verbose` | Underlying request detail on stderr |
 | `--color auto\|never\|always` | Accepted for compatibility; output is not coloured |
 | `--no-write` | Refuse any command that creates or changes anything in the tenant; today that is only `audit query create`, refused before sign-in |
-| `--no-input` | Fail rather than prompt; use in automation |
+| `--no-input` | Fail rather than prompt; use in automation. Refuses `auth login` and the `audit` commands, which ask for Touch ID |
 | `--wrap-untrusted` | Mark directory free-text as untrusted content |
 
 Each has an `ENTRA_`-prefixed environment variable; see

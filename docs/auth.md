@@ -74,7 +74,9 @@ The built-in scope flags do not request `Directory.Read.All`, `Group.Read.All`
 or any write permission. However, `auth login` and `auth refresh` accept
 arbitrary `--scope` values without a read-only allowlist. The setup script
 likewise accepts custom `SCOPES`. Every Graph request that `entra` sends uses
-HTTP `GET`, so its directory commands remain read-only.
+HTTP `GET`, so its directory commands remain read-only, except one:
+`entra audit query create` sends a `POST` that creates an audit log query, and
+only with the separate audit sign-in.
 
 `AuditLog.Read.All` grants read access to all tenant sign-in and audit logs,
 not only one user property. If you do not want that grant, omit
@@ -466,7 +468,9 @@ Validation rules:
 - Tenant IDs must parse as UUIDs or equal `common`, `organizations` or
   `consumers`. Tenant domain names such as `example.com` are rejected.
 - `--no-input` (or `ENTRA_NO_INPUT=true`) rejects `auth login` before
-  authentication starts because both login flows are interactive.
+  authentication starts because both login flows are interactive. It also
+  rejects the `audit` commands before they read the audit sign-in, because
+  that read asks for Touch ID.
 
 `auth login` prints the chosen client ID and tenant ID (and the saved account
 name when reusing one) to standard error before starting authentication. After
@@ -848,9 +852,12 @@ granted scope and the refresh token; no access token is stored.
 - Each audit command reads the item once, with a Touch ID prompt that names
   the command, redeems the refresh token for an access token held in memory,
   and replaces the stored refresh token in place when the identity platform
-  issues a new one. The in-place update reuses the read's Touch ID approval,
-  so a command asks for one fingerprint; the prompt reads "Entra is trying to
-  use the audit sign-in of <email> for 'entra <command>'". These steps run under a per-account lock file in the
+  issues a new one. The in-place update passes on the read's Touch ID
+  approval, which in the keychain self-test of `v0.7.0-rc.2` raised no prompt
+  of its own, so a command should ask for one fingerprint. The prompt should
+  read "Entra is trying to use the audit sign-in of <email> for
+  'entra <command>'"; the self-test showed its own reason text in the same
+  way. These steps run under a per-account lock file in the
   per-user local data directory, which `auth login --audit` and
   `auth logout` also hold while they change the item and `config.json`.
 - A cancelled prompt, Touch ID being unavailable or locked out, a session with
@@ -929,7 +936,8 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 | `ProtectedCredentialRefused` | Any other keychain refusal; the message keeps the `OSStatus` |
 | `WriteRefused` | `--no-write` refused `audit query create` before sign-in |
 | `AuditQueryOutcomeUnknown` | The answer to `audit query create` was lost and the query was not found by its name; it was not sent again |
-| `AuditQueryFailed`, `AuditQueryCancelled`, `AuditQueryStatusUnknown` | `audit query get --wait` read a final status other than `succeeded` |
+| `AuditQueryFailed`, `AuditQueryCancelled` | `audit query get --wait` read that final status; the query has no records |
+| `AuditQueryStatusUnknown` | `audit query get --wait` read a status this build does not know; the query may still be running, so read it again before creating another |
 | `AuditQueryWaitTimeout` | `audit query get --wait` reached `--wait-timeout`; the query keeps running |
 | Preserved Graph or OAuth code | Server error code (such as `S2SUnauthorized`) with HTTP status. Exceptions return `CommandFailed` with `status` 0: device-code `access_denied` and `invalid_grant`, browser callback errors, and a failed profile request during sign-in |
 | `CommandFailed` | Local validation, keyring or wrapped error (`status` 0); `consent_required` / `AADSTS65001` on `auth refresh` is converted to `CommandFailed` with remedial guidance |
@@ -951,8 +959,8 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_TIMEOUT` | `--timeout` | Per-request timeout in seconds for command Graph requests (`0` means `60`, max `600`); OAuth requests and the sign-in `/me` request use a fixed 30-second timeout |
 | `ENTRA_VERBOSE` | `--verbose` | Print request and authentication steps on standard error |
 | `ENTRA_COLOR` | `--color` | Accepts `auto`, `never` or `always`; output is not coloured |
-| `ENTRA_NO_WRITE` | `--no-write` | Guards against directory mutations; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
-| `ENTRA_NO_INPUT` | `--no-input` | Rejects `auth login` before authentication starts; `auth refresh` stays available; does not suppress OS credential-store dialogs |
+| `ENTRA_NO_WRITE` | `--no-write` | Refuses `audit query create`, the one command that creates anything in the tenant; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
+| `ENTRA_NO_INPUT` | `--no-input` | Rejects `auth login` and the `audit` commands, which ask for Touch ID, before they start; `auth refresh` stays available; does not suppress OS credential-store dialogs |
 | `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output; deep records, several `user list` exports and `auth list` are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
 | `ENTRA_CONFIG_DIR` | none | Override directory for `config.json` and `accounts/`; does not move OS keyring items or Windows `credentials.lock` |
 
