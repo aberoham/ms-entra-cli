@@ -49,9 +49,10 @@ set -f
 #                    named AUDIT_APP_NAME, else a new one)
 #   AUDIT_APP_NAME   display name             (default: "Entra CLI (audit log queries)")
 #   APPLY=1          make the changes; without it the script prints its plan
-# It requests only offline_access, User.Read and AuditLogsQuery.Read.All, and
-# refuses a registration that requests more, that has tenant-wide consent, or
-# that is the everyday registration. It requires assignment, assigns and
+# It needs jq. It requests only offline_access, User.Read and
+# AuditLogsQuery.Read.All, and refuses a registration that requests more, that
+# has tenant-wide consent, that is an everyday registration, or that is not a
+# single-tenant public client with the http://localhost/callback redirect. It requires assignment, assigns and
 # consents for each named user only, never grants admin consent, and reads
 # back what it set.
 #   TENANT_ID=<tenant-guid> AUDIT=1 AUDIT_USERS="alex@example.com" ./contrib/create-entra-app.sh
@@ -77,21 +78,24 @@ entra_config_dir() {
 }
 
 # saved_everyday_clients prints every everyday client_id entra saved, for any
-# account, from config.json and the account files.
+# account, from config.json and the account files. It fails if a file cannot
+# be read, so a check that depends on it cannot pass by default.
 saved_everyday_clients() {
   local dir
   dir="$(entra_config_dir)"
-  command -v jq >/dev/null 2>&1 || return 0
-  [ -f "$dir/config.json" ] && jq -r '(.clients // {})[] | .client_id // empty' "$dir/config.json"
+  if [ -f "$dir/config.json" ]; then
+    jq -r '(.clients // {})[] | .client_id // empty' "$dir/config.json" || return 1
+  fi
   # The script runs with set -f; this one glob needs expansion.
   set +f
   local files=("$dir"/accounts/*.json)
   set -f
   local file
   for file in "${files[@]}"; do
-    [ -f "$file" ] && jq -r '.client_id // empty' "$file"
+    if [ -f "$file" ]; then
+      jq -r '.client_id // empty' "$file" || return 1
+    fi
   done
-  return 0
 }
 
 # saved_registration prints a client_id or tenant_id that entra saved for
@@ -174,26 +178,36 @@ require_guid() {
   fi
 }
 
-# graph_scan prints, for every page of a Microsoft Graph list, what a JMESPath
-# expression returns for that page, following @odata.nextLink to the end. A
-# next link off graph.microsoft.com stops the script.
+# graph_scan prints, for every page of a Microsoft Graph list, what a jq
+# filter returns for that page, following @odata.nextLink to the end. Each
+# page is read once. Further arguments go to jq, such as --arg pairs. It
+# returns non-zero if any read fails or a next link leaves graph.microsoft.com,
+# so callers assign its output on a line of its own, where set -e stops the
+# script.
 graph_scan() {
-  local url="$1" expression="$2"
+  local url="$1" filter="$2" page
+  shift 2
   while [ -n "$url" ]; do
-    az rest --method GET --url "$url" --query "$expression" -o tsv --only-show-errors
-    url=$(az rest --method GET --url "$url" --query '"@odata.nextLink"' -o tsv --only-show-errors)
-    [ "$url" = None ] && url=""
+    if ! page=$(az rest --method GET --url "$url" -o json --only-show-errors); then
+      echo "error: could not read a Microsoft Graph list; nothing more was checked or changed" >&2
+      return 1
+    fi
+    jq -r "$@" "$filter" <<<"$page" || return 1
+    url=$(jq -r '.["@odata.nextLink"] // empty' <<<"$page") || return 1
     if [ -n "$url" ] && [[ "$url" != https://graph.microsoft.com/* ]]; then
       echo "error: Graph returned a next link off graph.microsoft.com" >&2
-      exit 1
+      return 1
     fi
   done
 }
 
 # graph_count sums, over every page of a Graph list, the entries of `value`
-# that a JMESPath filter selects.
+# that a jq condition selects.
 graph_count() {
-  graph_scan "$1" "length(value[?$2])" | awk '{ total += $1 } END { print total + 0 }'
+  local url="$1" condition="$2"
+  shift 2
+  graph_scan "$url" "[.value[] | select($condition)] | length" "$@" |
+    awk '{ total += $1 } END { print total + 0 }'
 }
 
 audit_grants_url() {
@@ -203,8 +217,11 @@ audit_grants_url() {
 # principal_grant prints the id of the per-user consent grant that the audit
 # service principal holds for one user, a space, and its scope; or nothing.
 principal_grant() {
+  # $user and $graph are jq variables, bound by --arg.
+  # shellcheck disable=SC2016
   graph_scan "$(audit_grants_url)" \
-    "value[?consentType=='Principal' && principalId=='$1' && resourceId=='$GRAPH_SP_ID'].join(' ', [id, scope])" |
+    '.value[] | select(.consentType == "Principal" and .principalId == $user and .resourceId == $graph) | "\(.id) \(.scope)"' \
+    --arg user "$1" --arg graph "$GRAPH_SP_ID" |
     sed -n 1p
 }
 
@@ -213,6 +230,10 @@ audit_mode() {
   local audit_client="${AUDIT_CLIENT_ID:-$(saved_registration audit_clients client_id)}"
   local everyday found count user_id app_exists=false
 
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "error: audit mode needs jq, to read Graph pages and entra's saved registrations" >&2
+    exit 1
+  fi
   if [[ "$app_name" == *"'"* ]]; then
     echo "error: AUDIT_APP_NAME must not contain a single quote" >&2
     exit 1
@@ -256,7 +277,10 @@ audit_mode() {
   # The audit registration must never be the everyday one, whichever way
   # either was chosen.
   local everyday_clients
-  everyday_clients=$(saved_everyday_clients)
+  if ! everyday_clients=$(saved_everyday_clients); then
+    echo "error: could not read entra's saved registrations in $(entra_config_dir)" >&2
+    exit 1
+  fi
   for everyday in "${CLIENT_ID:-}" "${ENTRA_CLIENT_ID:-}" $everyday_clients; do
     if same_id "$audit_client" "$everyday"; then
       echo "error: the audit registration $audit_client is also the everyday registration." >&2
@@ -281,6 +305,19 @@ audit_mode() {
   AUDIT_SP_ID=""
   local missing_ids=()
   if [ "$app_exists" = true ]; then
+    # A reused registration must be what the create path makes: a
+    # single-tenant public client with the loopback callback that
+    # `entra auth login --audit --browser` uses.
+    local shape
+    shape=$(az ad app show --id "$audit_client" -o json --only-show-errors |
+      jq -r '[.signInAudience, (.isFallbackPublicClient // false),
+        ((.publicClient.redirectUris // []) | index("http://localhost/callback") != null)] | @tsv')
+    if [ "$shape" != $'AzureADMyOrg\ttrue\ttrue' ]; then
+      echo "error: registration $audit_client is not a single-tenant public client with the" >&2
+      echo "redirect URI http://localhost/callback (found: $shape). Fix it, or unset" >&2
+      echo "AUDIT_CLIENT_ID so the script creates one." >&2
+      exit 1
+    fi
     local other held
     other=$(az ad app show --id "$audit_client" \
       --query "length(requiredResourceAccess[?resourceAppId!='$GRAPH_SP'])" -o tsv)
@@ -311,7 +348,9 @@ audit_mode() {
     [ "$AUDIT_SP_ID" = None ] && AUDIT_SP_ID=""
     if [ -n "$AUDIT_SP_ID" ]; then
       require_guid "audit service principal id" "$AUDIT_SP_ID"
-      if [ "$(graph_count "$(audit_grants_url)" "consentType=='AllPrincipals'")" != 0 ]; then
+      local tenant_wide
+      tenant_wide=$(graph_count "$(audit_grants_url)" '.consentType == "AllPrincipals"')
+      if [ "$tenant_wide" != 0 ]; then
         echo "error: registration $audit_client has tenant-wide (AllPrincipals) consent. Audit mode" >&2
         echo "consents per user only; revoke that grant first, or use a new registration." >&2
         exit 1
@@ -409,9 +448,11 @@ audit_mode() {
   fi
   for index in "${!user_ids[@]}"; do
     user_id="${user_ids[$index]}"
+    # $user is a jq variable, bound by --arg.
+    # shellcheck disable=SC2016
     assigned=$(graph_count \
       "https://graph.microsoft.com/v1.0/servicePrincipals/$AUDIT_SP_ID/appRoleAssignedTo" \
-      "principalId=='$user_id'")
+      '.principalId == $user' --arg user "$user_id")
     grant=$(principal_grant "$user_id")
     if [ "$assigned" = 0 ]; then
       echo "    FAILED: ${user_names[$index]} is not assigned" >&2
@@ -422,7 +463,9 @@ audit_mode() {
       failed=1
     fi
   done
-  if [ "$(graph_count "$(audit_grants_url)" "consentType=='AllPrincipals'")" != 0 ]; then
+  local tenant_wide_after
+  tenant_wide_after=$(graph_count "$(audit_grants_url)" '.consentType == "AllPrincipals"')
+  if [ "$tenant_wide_after" != 0 ]; then
     echo "    FAILED: the registration has tenant-wide consent" >&2
     failed=1
   fi

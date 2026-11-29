@@ -773,16 +773,19 @@ AUDIT=1 AUDIT_USERS="you@example.com" APPLY=1 ./contrib/create-entra-app.sh
 | `AUDIT_APP_NAME` | Display name to find or create. Defaults to `Entra CLI (audit log queries)`. |
 | `APPLY=1` | Make the changes in the plan. |
 
-Before any change the script refuses a registration that is also an everyday
-one (`CLIENT_ID`, `ENTRA_CLIENT_ID`, or the client of any account in
-`config.json` or the account files, which needs `jq`), that
-requests any permission besides the three above, or that has a tenant-wide
-(`AllPrincipals`) consent grant. With `APPLY=1` it creates what is missing,
-requires assignment before any consent exists, assigns each named user, and
-creates or corrects one per-user (`Principal`) grant of exactly the three
-scopes for each. It never runs `az ad app permission admin-consent`. It then
-reads back the assignment requirement, each user's assignment and each grant,
-and fails if any differs from the plan.
+Audit mode needs `jq`, and stops without it. Before any change the script
+refuses a registration that is also an everyday one (`CLIENT_ID`,
+`ENTRA_CLIENT_ID`, or the client of any account in `config.json` or the
+account files), that is not a single-tenant public client with the redirect
+URI `http://localhost/callback`, that requests any permission besides the
+three above, or that has a tenant-wide (`AllPrincipals`) consent grant. With
+`APPLY=1` it creates what is missing, requires assignment before any consent
+exists, assigns each named user, and creates or corrects one per-user
+(`Principal`) grant of exactly the three scopes for each. It never runs
+`az ad app permission admin-consent`. It reads every page of each Microsoft
+Graph list it checks, and stops if any read fails. It then reads back the
+assignment requirement, each user's assignment and each grant, and fails if
+any differs from the plan.
 
 Granting consent on behalf of another person needs Privileged Role
 Administrator, Application Administrator or Cloud Application Administrator;

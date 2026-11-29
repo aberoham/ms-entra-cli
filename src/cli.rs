@@ -1687,6 +1687,19 @@ async fn run_audit_login(
         eprintln!("{warning}");
     }
     let _lock = protected.lock(&email)?;
+    // Checked again under the lock: a logout that ran during the interactive
+    // sign-in has removed the everyday account, and storing now would leave
+    // an audit credential that no account can reach.
+    let mut config = Config::load().map_err(|error| error.context("loading config"))?;
+    let accounts = crate::auth::list_accounts()?;
+    let account = audit_login_account(Some(&email), &config, &accounts)?;
+    audit_registration(
+        Some(&registration.client_id),
+        Some(&registration.tenant_id),
+        &config,
+        &account,
+        &accounts,
+    )?;
     store_audit_sign_in(
         protected.as_ref(),
         &AuditCredential::new(
@@ -1697,7 +1710,6 @@ async fn run_audit_login(
             &signed_in.refresh_token,
         ),
     )?;
-    let mut config = Config::load().map_err(|error| error.context("loading config"))?;
     config.audit_clients.insert(email.clone(), registration);
     config
         .save()
