@@ -41,6 +41,21 @@ set -f
 # so ONLY the assigned principals can sign in through the app. Without an
 # assignment, ALLOW_ALL_TENANT_USERS=1 is required as an explicit opt-in.
 #
+# Audit mode (AUDIT=1) creates or checks a second, separate registration for
+# `entra auth login --audit`, and none of the variables above apply to it:
+#   AUDIT_USERS      required: space-separated UPNs (or object IDs) who may use it
+#   AUDIT_CLIENT_ID  the audit registration (default: the one saved by
+#                    `entra auth login --audit`, else the one registration
+#                    named AUDIT_APP_NAME, else a new one)
+#   AUDIT_APP_NAME   display name             (default: "Entra CLI (audit log queries)")
+#   APPLY=1          make the changes; without it the script prints its plan
+# It requests only offline_access, User.Read and AuditLogsQuery.Read.All, and
+# refuses a registration that requests more, that has tenant-wide consent, or
+# that is the everyday registration. It requires assignment, assigns and
+# consents for each named user only, never grants admin consent, and reads
+# back what it set.
+#   TENANT_ID=<tenant-guid> AUDIT=1 AUDIT_USERS="alex@example.com" ./contrib/create-entra-app.sh
+#
 # Finding IDs:
 #   your own UPN:      az ad signed-in-user show --query userPrincipalName -o tsv
 #   a group's ID:      az ad group show --group "<display name>" --query id -o tsv
@@ -50,8 +65,10 @@ set -f
 # create applications; admin consent additionally needs Cloud
 # Application Administrator, Application Administrator or a higher role.
 
-# saved_registration prints the client_id or tenant_id that `entra auth login`
-# saved for ENTRA_ACCOUNT, else for the default account, or nothing.
+# saved_registration prints a client_id or tenant_id that entra saved for
+# ENTRA_ACCOUNT, else for the default account, or nothing. The first argument
+# is the section: clients for the everyday sign-in, audit_clients for the
+# audit one.
 saved_registration() {
   local dir file
   if [ -n "${ENTRA_CONFIG_DIR:-}" ]; then
@@ -63,20 +80,301 @@ saved_registration() {
   fi
   file="$dir/config.json"
   [ -f "$file" ] && command -v jq >/dev/null 2>&1 || return 0
-  jq -r --arg field "$1" --arg account "${ENTRA_ACCOUNT:-}" '
+  jq -r --arg section "$1" --arg field "$2" --arg account "${ENTRA_ACCOUNT:-}" '
     (if $account != "" then $account else (.default_account // "") end) as $who
-    | [(.clients // {}) | to_entries[]
+    | [(.[$section] // {}) | to_entries[]
        | select((.key | ascii_downcase) == ($who | ascii_downcase))
        | .value[$field] // empty][0] // empty' "$file"
 }
 
-TENANT_ID="${TENANT_ID:-${ENTRA_TENANT_ID:-$(saved_registration tenant_id)}}"
+# assign_principal_to grants a user or group (the second argument) the default
+# access role on a service principal (the first). An already-assigned
+# principal is reported and skipped rather than treated as a failure, so the
+# script stays safe to re-run.
+assign_principal_to() {
+  local out
+  if out=$(az rest --method POST \
+    --url "https://graph.microsoft.com/v1.0/servicePrincipals/$1/appRoleAssignedTo" \
+    --body "{\"principalId\":\"$2\",\"resourceId\":\"$1\",\"appRoleId\":\"00000000-0000-0000-0000-000000000000\"}" \
+    --only-show-errors 2>&1); then
+    return 0
+  fi
+  if printf '%s' "$out" | grep -qiE "already exists|Permission being assigned already exists"; then
+    echo "      already assigned, skipping"
+    return 0
+  fi
+  echo "$out" >&2
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Audit mode (AUDIT=1): a second, separate registration for `entra auth login
+# --audit`. It requests only offline_access, User.Read and
+# AuditLogsQuery.Read.All, requires assignment, and consents per user, never
+# for the whole tenant. Nothing changes without APPLY=1.
+# ---------------------------------------------------------------------------
+AUDIT_SCOPES="offline_access User.Read AuditLogsQuery.Read.All"
+
+# same_scope_set succeeds when two space-separated scope lists hold the same
+# scopes, in any order and any case.
+same_scope_set() {
+  # Word splitting is the point here; set -f keeps it from globbing.
+  # shellcheck disable=SC2086
+  [ "$(printf '%s\n' $1 | tr '[:upper:]' '[:lower:]' | sort -u)" = \
+    "$(printf '%s\n' $2 | tr '[:upper:]' '[:lower:]' | sort -u)" ]
+}
+
+# same_id compares two ids without regard to case.
+same_id() {
+  [ -n "$1" ] && [ -n "$2" ] &&
+    [ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" ]
+}
+
+# with_retries runs a command up to five times, ten seconds apart. Directory
+# writes replicate asynchronously, so a service principal created a moment ago
+# can still be unknown to the next request.
+with_retries() {
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    "$@" && return 0
+    [ "$attempt" = 5 ] && return 1
+    echo "    not ready yet (attempt $attempt), retrying in 10s..."
+    sleep 10
+  done
+}
+
+# principal_grant prints the id and scope of the per-user consent grant that
+# the audit service principal holds for one user, or nothing.
+principal_grant() {
+  az rest --method GET \
+    --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$AUDIT_SP_ID'" \
+    --query "value[?consentType=='Principal' && principalId=='$1' && resourceId=='$GRAPH_SP_ID'] | [0].[id, scope]" \
+    -o tsv --only-show-errors
+}
+
+audit_mode() {
+  local app_name="${AUDIT_APP_NAME:-Entra CLI (audit log queries)}"
+  local audit_client="${AUDIT_CLIENT_ID:-$(saved_registration audit_clients client_id)}"
+  local everyday found count user_id app_exists=false
+
+  if [[ "$app_name" == *"'"* ]]; then
+    echo "error: AUDIT_APP_NAME must not contain a single quote" >&2
+    exit 1
+  fi
+  if [ -z "${AUDIT_USERS:-}" ]; then
+    echo "error: AUDIT_USERS is required: the sign-in names (or object ids) of the people who" >&2
+    echo "may use the audit sign-in. Audit mode has no group or all-users option." >&2
+    exit 1
+  fi
+  if [ -n "${GROUP_OBJECT_ID:-}${ASSIGN_USERS:-}${ALLOW_ALL_TENANT_USERS:-}" ]; then
+    echo "error: GROUP_OBJECT_ID, ASSIGN_USERS and ALLOW_ALL_TENANT_USERS do not apply to" >&2
+    echo "audit mode; name each person in AUDIT_USERS." >&2
+    exit 1
+  fi
+
+  if [ -z "$audit_client" ]; then
+    found=$(az ad app list --filter "displayName eq '$app_name'" --query "[].appId" -o tsv --only-show-errors)
+    count=$(printf '%s' "$found" | grep -c . || true)
+    if [ "$count" -gt 1 ]; then
+      echo "error: $count app registrations are named '$app_name'; set AUDIT_CLIENT_ID to choose one." >&2
+      exit 1
+    fi
+    audit_client="$found"
+  fi
+  if [ -n "$audit_client" ]; then
+    if ! [[ "$audit_client" =~ $uuid_pattern ]]; then
+      echo "error: the audit client id '$audit_client' is not a GUID" >&2
+      exit 1
+    fi
+    if ! az ad app show --id "$audit_client" --query appId -o tsv >/dev/null 2>&1; then
+      echo "error: no app registration '$audit_client' in tenant $TENANT_ID." >&2
+      exit 1
+    fi
+    app_exists=true
+  fi
+
+  # The audit registration must never be the everyday one, whichever way
+  # either was chosen.
+  for everyday in "${CLIENT_ID:-}" "${ENTRA_CLIENT_ID:-}" "$(saved_registration clients client_id)"; do
+    if same_id "$audit_client" "$everyday"; then
+      echo "error: the audit registration $audit_client is also the everyday registration." >&2
+      echo "The audit sign-in needs its own registration; unset AUDIT_CLIENT_ID to create one." >&2
+      exit 1
+    fi
+  done
+
+  GRAPH_SP_ID=$(az ad sp show --id "$GRAPH_SP" --query id -o tsv)
+  local wanted_ids=() scope perm_id
+  for scope in $AUDIT_SCOPES; do
+    perm_id=$(az ad sp show --id "$GRAPH_SP" \
+      --query "oauth2PermissionScopes[?value=='$scope'].id | [0]" -o tsv)
+    if ! [[ "$perm_id" =~ $uuid_pattern ]]; then
+      echo "error: could not resolve Graph delegated scope '$scope'" >&2
+      exit 1
+    fi
+    wanted_ids+=("$perm_id")
+  done
+
+  AUDIT_SP_ID=""
+  local missing_ids=()
+  if [ "$app_exists" = true ]; then
+    local other held
+    other=$(az ad app show --id "$audit_client" \
+      --query "length(requiredResourceAccess[?resourceAppId!='$GRAPH_SP'])" -o tsv)
+    if [ "$other" != 0 ]; then
+      echo "error: registration $audit_client requests permissions from another API; audit mode" >&2
+      echo "refuses a registration that requests more than $AUDIT_SCOPES." >&2
+      exit 1
+    fi
+    held=$(az ad app show --id "$audit_client" \
+      --query "requiredResourceAccess[?resourceAppId=='$GRAPH_SP'].resourceAccess[] | [].[id, type]" -o tsv)
+    while read -r perm_id kind; do
+      [ -z "$perm_id" ] && continue
+      if [ "$kind" != Scope ] || ! printf '%s\n' "${wanted_ids[@]}" | grep -qixF -- "$perm_id"; then
+        echo "error: registration $audit_client requests Graph permission $perm_id ($kind), which is" >&2
+        echo "not one of $AUDIT_SCOPES. Remove it, or use a new registration." >&2
+        exit 1
+      fi
+    done <<<"$held"
+    for perm_id in "${wanted_ids[@]}"; do
+      printf '%s\n' "$held" | grep -qiF -- "$perm_id" || missing_ids+=("$perm_id")
+    done
+    AUDIT_SP_ID=$(az ad sp list --filter "appId eq '$audit_client'" --query "[0].id" -o tsv 2>/dev/null || true)
+    [ "$AUDIT_SP_ID" = None ] && AUDIT_SP_ID=""
+    if [ -n "$AUDIT_SP_ID" ]; then
+      local tenant_wide
+      tenant_wide=$(az rest --method GET \
+        --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$AUDIT_SP_ID'" \
+        --query "length(value[?consentType=='AllPrincipals'])" -o tsv --only-show-errors)
+      if [ "$tenant_wide" != 0 ]; then
+        echo "error: registration $audit_client has tenant-wide (AllPrincipals) consent. Audit mode" >&2
+        echo "consents per user only; revoke that grant first, or use a new registration." >&2
+        exit 1
+      fi
+    fi
+  else
+    missing_ids=("${wanted_ids[@]}")
+  fi
+
+  local user_ids=() user_names=() upn
+  for upn in $AUDIT_USERS; do
+    user_id=$(az ad user show --id "$upn" --query id -o tsv 2>/dev/null || true)
+    if ! [[ "$user_id" =~ $uuid_pattern ]]; then
+      echo "error: no directory user matches '$upn'; check the sign-in name, which may differ" >&2
+      echo "from their email. Nothing was changed." >&2
+      exit 1
+    fi
+    user_ids+=("$user_id")
+    user_names+=("$upn")
+  done
+
+  echo "==> Audit registration plan"
+  if [ "$app_exists" = true ]; then
+    echo "    use registration $audit_client"
+  else
+    echo "    create registration '$app_name' (single-tenant public client)"
+  fi
+  echo "    delegated permissions: $AUDIT_SCOPES (${#missing_ids[@]} to add)"
+  echo "    require assignment"
+  local index
+  for index in "${!user_ids[@]}"; do
+    echo "    assign and consent for ${user_names[$index]} (${user_ids[$index]}), per user only"
+  done
+  if [ "${APPLY:-}" != 1 ]; then
+    echo
+    echo "Dry run: nothing was changed. Run again with APPLY=1 to apply this plan."
+    exit 0
+  fi
+
+  if [ "$app_exists" != true ]; then
+    echo "==> Creating app registration '$app_name'"
+    audit_client=$(az ad app create \
+      --display-name "$app_name" \
+      --sign-in-audience AzureADMyOrg \
+      --public-client-redirect-uris "http://localhost/callback" \
+      --is-fallback-public-client true \
+      --query appId -o tsv)
+    echo "    appId: $audit_client"
+  fi
+  if [ "${#missing_ids[@]}" -gt 0 ]; then
+    local add=()
+    for perm_id in "${missing_ids[@]}"; do add+=("$perm_id=Scope"); done
+    echo "==> Adding ${#add[@]} API permission(s)"
+    az ad app permission add --id "$audit_client" --api "$GRAPH_SP" --api-permissions "${add[@]}" \
+      --only-show-errors
+  fi
+  if [ -z "$AUDIT_SP_ID" ]; then
+    echo "==> Creating service principal"
+    AUDIT_SP_ID=$(az ad sp create --id "$audit_client" --query id -o tsv)
+  fi
+  # Assignment is required before any consent exists, so an interrupted run
+  # cannot leave a consented app that anyone in the tenant may use.
+  echo "==> Requiring assignment"
+  with_retries az ad sp update --id "$audit_client" --set appRoleAssignmentRequired=true
+
+  local grant grant_id
+  for index in "${!user_ids[@]}"; do
+    user_id="${user_ids[$index]}"
+    echo "==> ${user_names[$index]}: assignment and per-user consent"
+    with_retries assign_principal_to "$AUDIT_SP_ID" "$user_id"
+    grant=$(principal_grant "$user_id")
+    grant_id=$(printf '%s' "$grant" | cut -f1)
+    if [ -z "$grant_id" ]; then
+      with_retries az rest --method POST --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants" \
+        --body "{\"clientId\":\"$AUDIT_SP_ID\",\"consentType\":\"Principal\",\"principalId\":\"$user_id\",\"resourceId\":\"$GRAPH_SP_ID\",\"scope\":\"$AUDIT_SCOPES\"}" \
+        --only-show-errors >/dev/null
+    elif ! same_scope_set "$(printf '%s' "$grant" | cut -f2)" "$AUDIT_SCOPES"; then
+      az rest --method PATCH --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants/$grant_id" \
+        --body "{\"scope\":\"$AUDIT_SCOPES\"}" --only-show-errors >/dev/null
+    fi
+  done
+
+  echo "==> Reading back what was set"
+  local failed=0 required assigned
+  required=$(az ad sp show --id "$audit_client" --query appRoleAssignmentRequired -o tsv)
+  if [ "$required" != true ]; then
+    echo "    FAILED: assignment is not required" >&2
+    failed=1
+  fi
+  for index in "${!user_ids[@]}"; do
+    user_id="${user_ids[$index]}"
+    assigned=$(az rest --method GET \
+      --url "https://graph.microsoft.com/v1.0/servicePrincipals/$AUDIT_SP_ID/appRoleAssignedTo" \
+      --query "length(value[?principalId=='$user_id'])" -o tsv --only-show-errors)
+    grant=$(principal_grant "$user_id")
+    if [ "$assigned" = 0 ]; then
+      echo "    FAILED: ${user_names[$index]} is not assigned" >&2
+      failed=1
+    fi
+    if ! same_scope_set "$(printf '%s' "$grant" | cut -f2)" "$AUDIT_SCOPES"; then
+      echo "    FAILED: ${user_names[$index]} has no per-user grant of exactly $AUDIT_SCOPES" >&2
+      failed=1
+    fi
+  done
+  if [ "$(az rest --method GET \
+    --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$AUDIT_SP_ID'" \
+    --query "length(value[?consentType=='AllPrincipals'])" -o tsv --only-show-errors)" != 0 ]; then
+    echo "    FAILED: the registration has tenant-wide consent" >&2
+    failed=1
+  fi
+  if [ "$failed" != 0 ]; then
+    echo "error: the audit registration does not match the plan; see above." >&2
+    exit 1
+  fi
+  echo "    assignment required, ${#user_ids[@]} user(s) assigned, per-user grants exact"
+  echo
+  echo "==> Each assigned person signs in with:"
+  echo "    entra auth login --audit --audit-client-id $audit_client --tenant-id $TENANT_ID"
+  exit 0
+}
+
+TENANT_ID="${TENANT_ID:-${ENTRA_TENANT_ID:-$(saved_registration clients tenant_id)}}"
 if [ -z "$TENANT_ID" ] || [ "$TENANT_ID" = common ]; then
   echo "error: no directory (tenant) ID." >&2
   echo "Set TENANT_ID or ENTRA_TENANT_ID, or sign in once with entra auth login --tenant-id." >&2
   exit 1
 fi
-CLIENT_ID="${CLIENT_ID:-${ENTRA_CLIENT_ID:-$(saved_registration client_id)}}"
+CLIENT_ID="${CLIENT_ID:-${ENTRA_CLIENT_ID:-$(saved_registration clients client_id)}}"
 APP_NAME="${APP_NAME:-Entra CLI (read-only directory lookups)}"
 SCOPES="${SCOPES:-offline_access User.Read User.ReadBasic.All User.Read.All AuditLog.Read.All User-LifeCycleInfo.Read.All GroupMember.Read.All LicenseAssignment.Read.All Reports.Read.All ReportSettings.Read.All}"
 GRAPH_SP="00000003-0000-0000-c000-000000000000"
@@ -87,6 +385,14 @@ if [ "$current_tenant" != "$TENANT_ID" ]; then
   echo "error: az is logged into tenant '${current_tenant:-none}', expected '$TENANT_ID'." >&2
   echo "Run: az login --tenant $TENANT_ID" >&2
   exit 1
+fi
+
+# These values are placed into JSON bodies and JMESPath queries below, so
+# they must be exactly what they claim to be.
+uuid_pattern='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+
+if [ "${AUDIT:-}" = 1 ]; then
+  audit_mode
 fi
 
 # An existing registration that already requires assignment is restricted, so
@@ -102,9 +408,6 @@ if [ -n "$CLIENT_ID" ]; then
   [ "$required" = true ] && already_restricted=true
 fi
 
-# These values are placed into JSON bodies and JMESPath queries below, so
-# they must be exactly what they claim to be.
-uuid_pattern='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
 if [ -n "${GROUP_OBJECT_ID:-}" ] && ! [[ "$GROUP_OBJECT_ID" =~ $uuid_pattern ]]; then
   echo "error: GROUP_OBJECT_ID must be a group object id (a GUID)" >&2
   exit 1
@@ -211,32 +514,13 @@ for attempt in 1 2 3 4 5; do
   sleep 10
 done
 
-# assign_principal grants a user or group the default access role on the app.
-# An already-assigned principal is reported and skipped rather than treated as
-# a failure, so the script stays safe to re-run.
-assign_principal() {
-  local out
-  if out=$(az rest --method POST \
-    --url "https://graph.microsoft.com/v1.0/servicePrincipals/$SP_ID/appRoleAssignedTo" \
-    --body "{\"principalId\":\"$1\",\"resourceId\":\"$SP_ID\",\"appRoleId\":\"00000000-0000-0000-0000-000000000000\"}" \
-    --only-show-errors 2>&1); then
-    return 0
-  fi
-  if printf '%s' "$out" | grep -qiE "already exists|Permission being assigned already exists"; then
-    echo "      already assigned, skipping"
-    return 0
-  fi
-  echo "$out" >&2
-  return 1
-}
-
 assign_failures=0
 
 if [ "$restrict" = true ]; then
   echo "==> Assigning principals"
   if [ -n "${GROUP_OBJECT_ID:-}" ]; then
     echo "    assigning group $GROUP_OBJECT_ID"
-    assign_principal "$GROUP_OBJECT_ID"
+    assign_principal_to "$SP_ID" "$GROUP_OBJECT_ID"
   fi
   for upn in ${ASSIGN_USERS:-}; do
     # A mistyped address must not take the whole run down with it, and under
@@ -251,7 +535,7 @@ if [ "$restrict" = true ]; then
       continue
     fi
     echo "    assigning user $upn ($user_id)"
-    assign_principal "$user_id"
+    assign_principal_to "$SP_ID" "$user_id"
   done
 elif [ "$already_restricted" = true ]; then
   echo "==> No new assignment given; existing assignments are unchanged and still required."
