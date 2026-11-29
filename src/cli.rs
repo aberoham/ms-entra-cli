@@ -1173,7 +1173,7 @@ async fn run_audit(
     // The follow-up commands entra prints keep an account chosen with
     // --account, so copying one cannot switch to the default account.
     let entra = match &cli.account {
-        Some(account) => format!("entra --account {}", account.trim()),
+        Some(account) => format!("entra --account {}", shell_word(account.trim())),
         None => "entra".to_owned(),
     };
     match (&command, request) {
@@ -1195,12 +1195,28 @@ async fn run_audit(
     }
 }
 
+/// One word a POSIX shell reads back unchanged: as it is when it holds only
+/// characters an address usually has, otherwise in single quotes.
+fn shell_word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "@._+-".contains(character));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+}
+
 /// Without `--account`, the audit commands use the configured default only
 /// when its account is stored, or the one stored account when no default is
 /// configured. Anything else could run a query, which creates an object in
 /// the tenant, as someone the operator did not mean.
 fn refuse_unresolved_default(config: &Config, accounts: &[AccountInfo]) -> Result<()> {
-    let default = config.default_account.trim();
+    // Compared exactly as `ordered_accounts` compares it, untrimmed, so the
+    // account this check accepts is the one the resolver then picks.
+    let default = config.default_account.as_str();
     if default.is_empty() {
         if accounts.len() > 1 {
             return Err(EntraError::message(
@@ -3367,9 +3383,24 @@ mod tests {
         config.default_account = "gone@example.test".into();
         assert!(refuse_unresolved_default(&config, &accounts).is_err());
         assert!(refuse_unresolved_default(&config, &accounts[..1]).is_err());
+        config.default_account = " b@example.test ".into();
+        assert!(refuse_unresolved_default(&config, &accounts).is_err());
         config.default_account = "B@example.test".into();
         assert!(refuse_unresolved_default(&config, &accounts).is_ok());
         assert!(refuse_unresolved_default(&Config::default(), &accounts[..1]).is_ok());
+    }
+
+    #[test]
+    fn printed_accounts_are_quoted_only_when_a_shell_needs_it() {
+        assert_eq!(
+            shell_word("jane.doe+x@example.test"),
+            "jane.doe+x@example.test"
+        );
+        assert_eq!(
+            shell_word("o'neil@example.test"),
+            r"'o'\''neil@example.test'"
+        );
+        assert_eq!(shell_word("a b@example.test"), "'a b@example.test'");
     }
 
     #[test]
