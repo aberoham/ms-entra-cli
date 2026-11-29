@@ -1,30 +1,49 @@
 //! Keeps the tool's write paths where they are reviewed. Every Graph request
 //! is a GET except one: the POST in `GraphClient::create_audit_query`. The
 //! identity platform requests in `src/auth.rs` are POSTs by design. Only
-//! `src/graph.rs` and `src/auth.rs` may build or send an HTTP request, and
-//! inside them any request with a body or another method fails this test,
-//! so a new write path cannot arrive without changing it.
+//! `src/graph.rs` and `src/auth.rs` may hold an HTTP client, and each must
+//! hold exactly its reviewed calls that send a body or another method, so a
+//! new write path cannot arrive without changing this test.
 
 use std::fs;
 use std::path::Path;
 
-/// The files allowed to hold an HTTP client.
-const TRANSPORTS: &[&str] = &["graph.rs", "auth.rs"];
+/// The calls in `src/graph.rs` that send a body or a method other than GET,
+/// in file order: the audit query POST.
+const REVIEWED_GRAPH: &[&str] = &[".post(url)", ".body(bytes)"];
 
-/// Signs of an HTTP client or a raw connection, allowed only in `TRANSPORTS`.
+/// The same for `src/auth.rs`: the device-code request and three token
+/// requests to the identity platform.
+const REVIEWED_AUTH: &[&str] = &[
+    ".post(self.endpoint(\"devicecode\")?)",
+    ".form(&[",
+    ".post(self.endpoint(\"token\")?)",
+    ".form(&[",
+    ".post(self.endpoint(\"token\")?)",
+    ".form(&[",
+    ".post(self.endpoint(\"token\")?)",
+    ".form(&form)",
+];
+
+/// Signs of an HTTP client or a raw connection, allowed only in the two
+/// transports. Any mention of `reqwest` counts, except the names in
+/// `ALLOWED_NAMES`.
 const CLIENTS: &[&str] = &[
-    "reqwest::Client",
-    "reqwest::blocking",
-    "reqwest::Request",
+    "reqwest",
     "Client::builder(",
+    "Client::new(",
     "ClientBuilder",
+    "RequestBuilder",
     ".send()",
+    ".execute(",
     "TcpStream",
     "hyper::",
     "ureq::",
-    "RequestBuilder",
-    "reqwest::Method",
 ];
+/// Names that contain a client pattern but are allowed everywhere: `reqwest`'s
+/// error and URL types, and the tool's own `GraphClient`, whose requests this
+/// test checks in `graph.rs`.
+const ALLOWED_NAMES: &[&str] = &["reqwest::Error", "reqwest::Url", "GraphClient::new("];
 
 /// Calls that send a body or a method other than GET.
 const SENDING: &[&str] = &[
@@ -34,6 +53,7 @@ const SENDING: &[&str] = &[
     ".delete(",
     ".head(",
     ".request(",
+    ".execute(",
     ".body(",
     ".form(",
     ".json(",
@@ -51,29 +71,49 @@ fn matching(text: &str, patterns: &[&str]) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// Checks one source file. Returns the lines that break the rule, and for
-/// `graph.rs` the sending calls it holds, which the caller compares with the
-/// one reviewed POST.
-fn check(name: &str, text: &str) -> (Vec<String>, Vec<String>) {
-    let mut unexpected = Vec::new();
-    let mut graph_writes = Vec::new();
-    // Elsewhere a request needs a client, so a client is what is refused;
-    // method names alone would also match the keychain's `store.delete`.
-    if !TRANSPORTS.contains(&name) {
-        for (line, code) in matching(text, CLIENTS) {
-            unexpected.push(format!("src/{name}:{line}: {code}"));
-        }
-        return (unexpected, graph_writes);
+/// Whether a line names a client, ignoring the allowed `reqwest` types.
+fn names_client(line: &str) -> bool {
+    let mut rest = line.to_owned();
+    for allowed in ALLOWED_NAMES {
+        rest = rest.replace(allowed, "");
     }
-    for (line, code) in matching(text, SENDING) {
-        match name {
-            "auth.rs" if code.starts_with(".post(self.endpoint(") || code.starts_with(".form(") => {
-            }
-            "graph.rs" => graph_writes.push(code),
-            _ => unexpected.push(format!("src/{name}:{line}: {code}")),
-        }
+    CLIENTS.iter().any(|pattern| rest.contains(pattern))
+}
+
+/// The ways one source file breaks the rule, as messages.
+fn violations(name: &str, text: &str) -> Vec<String> {
+    let reviewed = match name {
+        "graph.rs" => Some(REVIEWED_GRAPH),
+        "auth.rs" => Some(REVIEWED_AUTH),
+        _ => None,
+    };
+    if let Some(reviewed) = reviewed {
+        let sends: Vec<String> = matching(text, SENDING)
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect();
+        return if sends == reviewed {
+            Vec::new()
+        } else {
+            vec![format!(
+                "src/{name} sends {sends:?}; the reviewed calls are {reviewed:?}"
+            )]
+        };
     }
-    (unexpected, graph_writes)
+    // Elsewhere any client, and any sending call other than `.delete(`,
+    // which the keychain stores also use, is refused.
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim_start().starts_with("//"))
+        .filter(|(_, line)| {
+            names_client(line)
+                || SENDING
+                    .iter()
+                    .filter(|pattern| **pattern != ".delete(")
+                    .any(|pattern| line.contains(pattern))
+        })
+        .map(|(number, line)| format!("src/{name}:{}: {}", number + 1, line.trim()))
+        .collect()
 }
 
 /// Every Rust file under `directory`, in subdirectories too, as paths
@@ -90,29 +130,26 @@ fn rust_files(root: &Path, directory: &Path, found: &mut Vec<String>) {
     }
 }
 
+fn source(name: &str) -> String {
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name)).unwrap()
+}
+
 #[test]
 fn only_the_reviewed_requests_send_a_body_or_another_method() {
     let source_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rust_files(&source_dir, &source_dir, &mut files);
-    assert!(files.iter().any(|name| name == "graph.rs"), "{files:?}");
-    let mut unexpected = Vec::new();
-    let mut graph_writes = Vec::new();
-    for name in files {
-        let text = fs::read_to_string(source_dir.join(&name)).unwrap();
-        let (found, writes) = check(&name, &text);
-        unexpected.extend(found);
-        graph_writes.extend(writes);
+    for transport in ["graph.rs", "auth.rs"] {
+        assert!(files.iter().any(|name| name == transport), "{files:?}");
     }
+    let found: Vec<String> = files
+        .iter()
+        .flat_map(|name| violations(name, &source(name)))
+        .collect();
     assert!(
-        unexpected.is_empty(),
+        found.is_empty(),
         "unreviewed write path:\n{}",
-        unexpected.join("\n")
-    );
-    assert_eq!(
-        graph_writes,
-        [".post(url)", ".body(bytes)"],
-        "graph.rs may send only the audit query POST"
+        found.join("\n")
     );
 }
 
@@ -121,31 +158,45 @@ fn the_scan_catches_other_shapes_of_a_write() {
     for (name, snippet) in [
         ("config.rs", "let _ = client.delete(url).send().await;"),
         ("config.rs", "let http = reqwest::Client::new();"),
+        ("config.rs", "use reqwest::{Client, Url};"),
+        (
+            "config.rs",
+            "let request = Client::new().post(url).build()?;",
+        ),
+        ("config.rs", "client.execute(request).await?;"),
         (
             "config.rs",
             "let stream = std::net::TcpStream::connect(address);",
         ),
+        ("sub/module.rs", "request.json(payload);"),
+    ] {
+        assert!(!violations(name, snippet).is_empty(), "{name}: {snippet}");
+    }
+    for (name, snippet) in [
         (
-            "sub/module.rs",
-            "fn add(request: reqwest::RequestBuilder) { request.json(payload); }",
+            "auth.rs",
+            ".post(self.endpoint(\"another-route\")?)\n.form(&fields)",
         ),
         ("auth.rs", "self.http.delete(url)"),
-        ("auth.rs", ".put(self.endpoint(\"token\")?)"),
         ("auth.rs", ".json(&payload)"),
+        ("graph.rs", ".head(url)"),
+        ("graph.rs", ".patch(url)"),
+        ("graph.rs", ".request(Method::GET, url)"),
     ] {
-        let (unexpected, _) = check(name, snippet);
-        assert!(!unexpected.is_empty(), "{name}: {snippet}");
+        let text = format!("{}\n{snippet}\n", source(name));
+        assert!(!violations(name, &text).is_empty(), "{name}: {snippet}");
     }
-    for snippet in [".head(url)", ".patch(url)", ".request(Method::GET, url)"] {
-        let (_, writes) = check("graph.rs", snippet);
-        assert!(!writes.is_empty(), "{snippet}");
+    for (name, snippet) in [
+        ("error.rs", "Http(#[from] reqwest::Error),"),
+        ("secrets.rs", "store.delete(key)?;"),
+    ] {
+        assert!(violations(name, snippet).is_empty(), "{name}: {snippet}");
     }
 }
 
 #[test]
 fn the_audit_query_post_lives_in_its_own_method() {
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/graph.rs")).unwrap();
+    let source = source("graph.rs");
     let start = source
         .find("pub async fn create_audit_query(")
         .expect("create_audit_query exists");

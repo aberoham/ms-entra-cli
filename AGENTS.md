@@ -270,8 +270,10 @@ Preserve these rules:
 
 - The audit commands read the audit sign-in through `audit_access_token`,
   once per command, for the default account or `--account` matched exactly,
-  with no network call and no fallback. With several stored accounts and no
-  stored default, they refuse rather than pick one. They never load the
+  with no network call and no fallback. Without `--account` they refuse a
+  configured default that is not stored, and several accounts with no
+  default, rather than pick one. Follow-up commands they print keep
+  `--account`. They never load the
   everyday token.
 - Check order for `create`: arguments, then `--no-write`, then `--no-input`
   (every audit command asks for Touch ID), then the account, then the
@@ -303,9 +305,9 @@ Preserve these rules:
   0 probe; that it accepts the metadata spelling in a filter is not yet
   verified against Graph.
 - `tests/write_paths.rs` fails if any file under `src/` other than
-  `graph.rs` and `auth.rs` holds an HTTP client, or if those two gain a
-  request with a body or a method other than GET beyond the audit query POST
-  and the identity-platform POSTs. Change it only together with a reviewed
+  `graph.rs` and `auth.rs` holds an HTTP client, or if the calls in those two
+  that send a body or a method other than GET differ from its reviewed list:
+  the audit query POST and the identity-platform POSTs. Change it only together with a reviewed
   write design.
 - The tool never deletes or cancels a query; Graph offers no delete.
 

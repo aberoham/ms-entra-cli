@@ -475,13 +475,14 @@ pub async fn create(
     output: &OutputOptions,
     graph: &GraphClient,
     request: &QueryRequest,
+    entra: &str,
 ) -> Result<()> {
     match graph
         .create_audit_query(request, &request.describe_filters())
         .await
     {
         CreateOutcome::Created(query) => {
-            created_notice(&query.id);
+            created_notice(entra, &query.id);
             write_query(writer, output, &query)
         }
         CreateOutcome::NotSent(error) => Err(error.context(
@@ -489,21 +490,22 @@ pub async fn create(
         )),
         CreateOutcome::Refused { error, retry_after } => Err(refused(error, retry_after)),
         CreateOutcome::Unknown { reason } => {
-            let query = reconcile(graph, &request.display_name, &reason).await?;
+            let query = reconcile(graph, &request.display_name, &reason, entra).await?;
             eprintln!(
                 "notice: the answer to the create request was lost ({}), but a query with the name entra gave it was found",
                 sanitize(&reason)
             );
-            created_notice(&query.id);
+            created_notice(entra, &query.id);
             write_query(writer, output, &query)
         }
     }
 }
 
-fn created_notice(id: &str) {
+fn created_notice(entra: &str, id: &str) {
     eprintln!(
-        "notice: audit query {} submitted. It usually takes half an hour or more; run 'entra audit query get {} --wait' to wait for it",
+        "notice: audit query {} submitted. It usually takes half an hour or more; run '{} audit query get {} --wait' to wait for it",
         sanitize(id),
+        sanitize(entra),
         sanitize(id)
     );
 }
@@ -527,11 +529,17 @@ fn refused(error: EntraError, retry_after: Option<Duration>) -> EntraError {
 
 /// Looks once for the query by the name entra gave it. Never sends the
 /// create request again.
-async fn reconcile(graph: &GraphClient, name: &str, reason: &str) -> Result<AuditQuery> {
+async fn reconcile(
+    graph: &GraphClient,
+    name: &str,
+    reason: &str,
+    entra: &str,
+) -> Result<AuditQuery> {
     let unknown = |found: &str| EntraError::AuditQueryOutcomeUnknown {
         name: name.to_owned(),
         reason: reason.to_owned(),
         found: found.to_owned(),
+        entra: entra.to_owned(),
     };
     match graph.list_audit_queries().await {
         Ok(queries) => queries
@@ -558,6 +566,7 @@ pub async fn get(
     graph: &GraphClient,
     args: &GetArgs,
     interval: Duration,
+    entra: &str,
 ) -> Result<()> {
     let query = if args.wait {
         wait_for(
@@ -565,6 +574,7 @@ pub async fn get(
             &args.id,
             Duration::from_secs(args.wait_timeout * 60),
             interval,
+            entra,
         )
         .await?
     } else {
@@ -578,6 +588,7 @@ async fn wait_for(
     id: &str,
     timeout: Duration,
     interval: Duration,
+    entra: &str,
 ) -> Result<AuditQuery> {
     // One deadline bounds every read, with its retries, and every pause, so
     // the wait ends at the timeout: not a pause early, and not late after a
@@ -592,16 +603,20 @@ async fn wait_for(
             status.to_owned()
         },
         minutes: timeout.as_secs() / 60,
+        entra: entra.to_owned(),
     };
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out(&last_status));
+        }
         let read = tokio::time::timeout(remaining, graph.get_audit_query(id)).await;
         let Ok(read) = read else {
             return Err(timed_out(&last_status));
         };
         let query = read.map_err(|error| {
             error.context(format!(
-                "waiting for audit query {id}; the query keeps running, so run 'entra audit query get {id} --wait' to carry on"
+                "waiting for audit query {id}; the query keeps running, so run '{entra} audit query get {id} --wait' to carry on"
             ))
         })?;
         if query.status != last_status {
@@ -615,6 +630,7 @@ async fn wait_for(
                 return Err(EntraError::AuditQueryEnded {
                     id: id.to_owned(),
                     status: query.status,
+                    entra: entra.to_owned(),
                 })
             }
         }
@@ -971,9 +987,15 @@ mod tests {
             .mount(&server)
             .await;
         let mut out = Vec::new();
-        create(&mut out, &json_output(), &client(&server), &request)
-            .await
-            .unwrap();
+        create(
+            &mut out,
+            &json_output(),
+            &client(&server),
+            &request,
+            "entra",
+        )
+        .await
+        .unwrap();
         let value: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(value["results"]["displayName"], request.display_name);
     }
@@ -996,9 +1018,15 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let error = create(Vec::new(), &json_output(), &client(&server), &request)
-            .await
-            .unwrap_err();
+        let error = create(
+            Vec::new(),
+            &json_output(),
+            &client(&server),
+            &request,
+            "entra",
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.metadata().0, "AuditQueryOutcomeUnknown");
         let message = error.to_string();
         assert!(message.contains(&request.display_name), "{message}");
@@ -1021,9 +1049,15 @@ mod tests {
             .respond_with(ResponseTemplate::new(403))
             .mount(&server)
             .await;
-        let error = create(Vec::new(), &json_output(), &client(&server), &request)
-            .await
-            .unwrap_err();
+        let error = create(
+            Vec::new(),
+            &json_output(),
+            &client(&server),
+            &request,
+            "entra",
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.metadata().0, "AuditQueryOutcomeUnknown");
         assert_no_secret(&error.to_string());
     }
@@ -1038,9 +1072,15 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let error = create(Vec::new(), &json_output(), &client(&server), &request)
-            .await
-            .unwrap_err();
+        let error = create(
+            Vec::new(),
+            &json_output(),
+            &client(&server),
+            &request,
+            "entra",
+        )
+        .await
+        .unwrap_err();
         let message = error.to_string();
         assert_eq!(error.metadata().1, 429);
         assert!(message.contains("did not send it again"), "{message}");
@@ -1065,9 +1105,15 @@ mod tests {
     async fn waiting_reads_until_the_query_succeeds() {
         let server = MockServer::start().await;
         mount_statuses(&server, &["notStarted", "running", "succeeded"]).await;
-        let query = wait_for(&client(&server), QUERY_ID, Duration::from_secs(5), TICK)
-            .await
-            .unwrap();
+        let query = wait_for(
+            &client(&server),
+            QUERY_ID,
+            Duration::from_secs(5),
+            TICK,
+            "entra",
+        )
+        .await
+        .unwrap();
         assert_eq!(query.status, "succeeded");
     }
 
@@ -1080,9 +1126,15 @@ mod tests {
         ] {
             let server = MockServer::start().await;
             mount_statuses(&server, &["running", status]).await;
-            let error = wait_for(&client(&server), QUERY_ID, Duration::from_secs(5), TICK)
-                .await
-                .unwrap_err();
+            let error = wait_for(
+                &client(&server),
+                QUERY_ID,
+                Duration::from_secs(5),
+                TICK,
+                "entra",
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error.metadata().0, code, "{status}");
             let advises_new_query = error.to_string().contains("Create a new query");
             assert_eq!(advises_new_query, status != "unknownFutureValue", "{error}");
@@ -1105,6 +1157,7 @@ mod tests {
             QUERY_ID,
             Duration::from_millis(300),
             Duration::from_secs(10),
+            "entra",
         )
         .await
         .unwrap_err();
@@ -1132,7 +1185,7 @@ mod tests {
             .unwrap()
             .with_base_url(Url::parse(&format!("{}/v1.0/", server.uri())).unwrap());
         let started = std::time::Instant::now();
-        let error = wait_for(&client, QUERY_ID, Duration::from_millis(300), TICK)
+        let error = wait_for(&client, QUERY_ID, Duration::from_millis(300), TICK, "entra")
             .await
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -1168,14 +1221,20 @@ mod tests {
             ))
             .mount(&server)
             .await;
-        let error = wait_for(&client(&server), QUERY_ID, Duration::from_secs(5), TICK)
-            .await
-            .unwrap_err();
+        let error = wait_for(
+            &client(&server),
+            QUERY_ID,
+            Duration::from_secs(5),
+            TICK,
+            "entra --account a@example.test",
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.metadata(), ("InvalidAuthenticationToken", 401));
         assert!(
-            error
-                .to_string()
-                .contains(&format!("entra audit query get {QUERY_ID} --wait")),
+            error.to_string().contains(&format!(
+                "entra --account a@example.test audit query get {QUERY_ID} --wait"
+            )),
             "{error}"
         );
     }
@@ -1190,9 +1249,16 @@ mod tests {
             wait: false,
             wait_timeout: DEFAULT_WAIT_MINUTES,
         };
-        get(&mut out, &json_output(), &client(&server), &get_args, TICK)
-            .await
-            .unwrap();
+        get(
+            &mut out,
+            &json_output(),
+            &client(&server),
+            &get_args,
+            TICK,
+            "entra",
+        )
+        .await
+        .unwrap();
         let value: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(value["results"]["status"], "failed");
     }
@@ -1258,9 +1324,16 @@ mod tests {
             wait: false,
             wait_timeout: DEFAULT_WAIT_MINUTES,
         };
-        get(&mut out, &output, &client(&server), &get_args, TICK)
-            .await
-            .unwrap();
+        get(
+            &mut out,
+            &output,
+            &client(&server),
+            &get_args,
+            TICK,
+            "entra",
+        )
+        .await
+        .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains('\u{1b}'), "{text:?}");
         assert!(text.contains("name[31m second line"), "{text:?}");

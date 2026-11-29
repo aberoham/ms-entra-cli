@@ -118,24 +118,31 @@ pub enum EntraError {
     WriteRefused,
 
     #[error(
-        "whether the audit query was created is unknown: {reason}. entra did not send it again. {found}Before creating another, look for a query named {name:?} with 'entra audit query list'"
+        "whether the audit query was created is unknown: {reason}. entra did not send it again. {found}Before creating another, look for a query named {name:?} with '{entra} audit query list'"
     )]
     AuditQueryOutcomeUnknown {
         name: String,
         reason: String,
         found: String,
+        /// The command prefix to repeat, `entra` or `entra --account <email>`.
+        entra: String,
     },
 
-    #[error("{}", audit_query_ended_message(.id, .status))]
-    AuditQueryEnded { id: String, status: String },
+    #[error("{}", audit_query_ended_message(.id, .status, .entra))]
+    AuditQueryEnded {
+        id: String,
+        status: String,
+        entra: String,
+    },
 
     #[error(
-        "audit query {id} is still {status:?} after {minutes} minutes of waiting. It keeps running; run 'entra audit query get {id} --wait' to wait again"
+        "audit query {id} is still {status:?} after {minutes} minutes of waiting. It keeps running; run '{entra} audit query get {id} --wait' to wait again"
     )]
     AuditQueryWaitTimeout {
         id: String,
         status: String,
         minutes: u64,
+        entra: String,
     },
 
     #[error("{}", protected_message(*.kind, *.status))]
@@ -207,13 +214,13 @@ impl ProtectedFailure {
 
 /// A failed or cancelled query has nothing more to give, but a status this
 /// build does not know says nothing about the query, which may still run.
-fn audit_query_ended_message(id: &str, status: &str) -> String {
+fn audit_query_ended_message(id: &str, status: &str, entra: &str) -> String {
     match status {
         "failed" | "cancelled" => format!(
             "audit query {id} ended with status {status:?}, so it has no records to read. Create a new query to try again"
         ),
         _ => format!(
-            "audit query {id} reported status {status:?}, which this version of entra does not know. The query may still be running; read it again with 'entra audit query get {id}' before creating another"
+            "audit query {id} reported status {status:?}, which this version of entra does not know. The query may still be running; read it again with '{entra} audit query get {id}' before creating another"
         ),
     }
 }

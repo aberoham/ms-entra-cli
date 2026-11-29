@@ -216,8 +216,9 @@ need the audit sign-in from `entra auth login --audit`
 macOS release build, and each command asks for Touch ID once, so
 `--no-input` refuses them. They use the default account, or the one named by
 `--account` matched exactly against the stored accounts, and never move to
-another account. With several stored accounts and no stored default they
-refuse to choose; pass `--account`.
+another account. Without `--account` they refuse to choose when the
+configured default has no stored sign-in, or when several accounts are
+stored and none is the default.
 
 A query runs in the background, often for half an hour or more, so the work
 takes three steps: `create` submits a query and prints its id, `get --wait`
@@ -250,7 +251,7 @@ sign-in. Arguments are checked first:
   error from the parser does not repeat the arguments either; write a value
   that begins with `-` as `--keyword=-value`. `--verbose` logs each filter's
   name and number of values only.
-- Times keep any fractional seconds given.
+- Times keep fractional seconds, to the nanosecond.
 
 `--preset ediscovery` adds the `Discovery` and `AeD` record types, which hold
 the activity of Microsoft Purview eDiscovery: cases, searches, statistics,

@@ -1170,9 +1170,15 @@ async fn run_audit(
     }
     let protected = platform_store();
     let graph = audit_graph_client(cli, store, protected.as_ref(), command.label()).await?;
+    // The follow-up commands entra prints keep an account chosen with
+    // --account, so copying one cannot switch to the default account.
+    let entra = match &cli.account {
+        Some(account) => format!("entra --account {}", account.trim()),
+        None => "entra".to_owned(),
+    };
     match (&command, request) {
         (QueryCommand::Create(_), Some(request)) => {
-            crate::audit::create(io::stdout(), output, &graph, &request).await
+            crate::audit::create(io::stdout(), output, &graph, &request, &entra).await
         }
         (QueryCommand::Get(args), _) => {
             crate::audit::get(
@@ -1181,6 +1187,7 @@ async fn run_audit(
                 &graph,
                 args,
                 crate::audit::POLL_INTERVAL,
+                &entra,
             )
             .await
         }
@@ -1188,18 +1195,28 @@ async fn run_audit(
     }
 }
 
-/// Without `--account`, the audit commands use the default account, and only
-/// when it is among the stored accounts. With several stored accounts and no
-/// usable default, choosing the first by address could run a query, which
-/// creates an object in the tenant, as someone the operator did not mean.
+/// Without `--account`, the audit commands use the configured default only
+/// when its account is stored, or the one stored account when no default is
+/// configured. Anything else could run a query, which creates an object in
+/// the tenant, as someone the operator did not mean.
 fn refuse_unresolved_default(config: &Config, accounts: &[AccountInfo]) -> Result<()> {
-    let default_stored = accounts
+    let default = config.default_account.trim();
+    if default.is_empty() {
+        if accounts.len() > 1 {
+            return Err(EntraError::message(
+                "several accounts are signed in and none is the default, so the audit commands will not choose one; pass --account",
+            ));
+        }
+        return Ok(());
+    }
+    if !accounts
         .iter()
-        .any(|account| account.email.eq_ignore_ascii_case(&config.default_account));
-    if accounts.len() > 1 && !default_stored {
-        return Err(EntraError::message(
-            "several accounts are signed in and none is a stored default, so the audit commands will not choose one; pass --account",
-        ));
+        .any(|account| account.email.eq_ignore_ascii_case(default))
+    {
+        return Err(EntraError::message(format!(
+            "the default account {} has no stored sign-in that entra can read, so the audit commands will not choose another; pass --account",
+            sanitize(default)
+        )));
     }
     Ok(())
 }
@@ -3144,16 +3161,25 @@ fn json_requested(
     flag || from_env
 }
 
-/// Whether the arguments name `audit query create`, in that order, before
-/// any `--`. Global flags may come between the words.
+/// Whether the command is `audit query create`: its first three positional
+/// arguments, skipping flags and the values of global flags that take one.
 fn names_audit_query_create(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    let mut expected = ["audit", "query", "create"].into_iter().peekable();
-    for arg in args.into_iter().skip(1).take_while(|arg| arg != "--") {
-        if expected.peek().is_some_and(|word| arg == *word) {
-            expected.next();
+    const VALUED: &[&str] = &["--account", "--color", "--select", "--timeout"];
+    let mut positionals = Vec::new();
+    let mut args = args.into_iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--" || positionals.len() == 3 {
+            break;
+        }
+        match arg.to_str() {
+            Some(flag) if VALUED.contains(&flag) => {
+                args.next();
+            }
+            Some(flag) if flag.starts_with('-') => {}
+            _ => positionals.push(arg),
         }
     }
-    expected.peek().is_none()
+    positionals == ["audit", "query", "create"]
 }
 
 /// A parse error for `audit query create` that says what went wrong without
@@ -3340,6 +3366,7 @@ mod tests {
         assert!(refuse_unresolved_default(&config, &accounts).is_err());
         config.default_account = "gone@example.test".into();
         assert!(refuse_unresolved_default(&config, &accounts).is_err());
+        assert!(refuse_unresolved_default(&config, &accounts[..1]).is_err());
         config.default_account = "B@example.test".into();
         assert!(refuse_unresolved_default(&config, &accounts).is_ok());
         assert!(refuse_unresolved_default(&Config::default(), &accounts[..1]).is_ok());
@@ -3359,7 +3386,17 @@ mod tests {
         assert!(names_audit_query_create(args(&[
             "audit", "--json", "query", "create", "--days", "1"
         ])));
+        assert!(names_audit_query_create(args(&[
+            "--account",
+            "audit",
+            "audit",
+            "query",
+            "create"
+        ])));
         assert!(!names_audit_query_create(args(&["audit", "query", "list"])));
+        assert!(!names_audit_query_create(args(&[
+            "user", "get", "audit", "query", "create"
+        ])));
         assert!(!names_audit_query_create(args(&[
             "user", "get", "--", "audit", "query", "create"
         ])));
