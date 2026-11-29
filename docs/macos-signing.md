@@ -1,8 +1,37 @@
 # macOS release signing
 
-macOS release binaries use Developer ID with a stable identifier, hardened
-runtime, and an Apple timestamp. Signing fails closed when credentials are
-missing or the signature does not match the configured team and identity.
+macOS releases ship `entra` inside an app bundle, `Entra.app`, signed with
+Developer ID, a stable identifier, the hardened runtime and an Apple
+timestamp. Signing fails closed when credentials are missing or the signature
+does not match the configured team, identity and entitlements.
+
+## Why a bundle
+
+A keychain item that the keychain releases only after Touch ID must live in
+the data protection keychain. Its access groups come from code-signing
+entitlements, which a provisioning profile must authorise, and a bare
+executable has nowhere to carry a profile. The macOS archives therefore
+contain:
+
+```
+Entra.app/
+  Contents/
+    Info.plist
+    MacOS/entra
+    embedded.provisionprofile
+    _CodeSignature/CodeResources
+bin/entra -> ../Entra.app/Contents/MacOS/entra
+```
+
+`bin/entra` is a relative symbolic link. Moving it away from `Entra.app`
+breaks it, so a package manager must install the bundle and link to it. The
+Linux and Windows archives are unchanged.
+
+The bundle identifier is the signing identifier, `com.aberoham.entra`. The
+entitlements are `com.apple.application-identifier` and
+`com.apple.developer.team-identifier`, built from `APPLE_TEAM_ID` at signing
+time, and `keychain-access-groups` with the one group
+`<team-id>.com.aberoham.entra`. `src/protected.rs` names the same group.
 
 The `release` GitHub environment holds `MACOS_CERTIFICATE_P12_BASE64` (the
 base64-encoded, password-protected PKCS #12 certificate/private-key bundle)
@@ -21,10 +50,76 @@ list during unconditional cleanup. It does not change certificate trust or
 import credentials into the login keychain. The public intermediate is from
 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer.
 
-The signing job also notarizes each binary with the team API key. `APPLE_NOTARY_KEY_P8_BASE64` is a `release` environment secret; `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID` are variables. The key reaches only the sign step, and is decoded into a private temporary directory for one submission. The job fails unless Apple returns `Accepted`. A bare binary cannot be stapled, so Gatekeeper checks the ticket online the first time a quarantined copy runs.
+## Provisioning profile
+
+The maintainer creates the profile once, in the Certificates, Identifiers and
+Profiles section of the Apple developer portal. It needs an Apple Developer
+Program membership and an existing Developer ID Application certificate, the
+one the release already signs with.
+
+1. Register an explicit App ID (not a wildcard) whose bundle identifier is the
+   signing identifier, `com.aberoham.entra`.
+2. Create a Developer ID provisioning profile for that App ID, and select the
+   Developer ID Application certificate whose SHA-1 fingerprint is
+   `MACOS_SIGNING_IDENTITY`. Download the `.provisionprofile` file.
+3. Check what it authorises before storing it:
+   `security cms -D -i <file>.provisionprofile | plutil -p -`. The
+   `Entitlements` must include `keychain-access-groups`, as the exact group
+   or a `<team-id>.*` pattern; the signing helper accepts either.
+4. Store it as a `release` environment secret:
+   `base64 -i <file>.provisionprofile | gh secret set MACOS_PROVISIONING_PROFILE_BASE64 --env release`.
+   This is a matter of storage, not secrecy: every bundle contains the
+   profile.
+
+Repeat steps 2 to 4 when the profile nears its expiry or the signing
+certificate is replaced; the profile names the certificate it was made for.
+Whether a Developer ID profile authorises `keychain-access-groups` at all is
+question 1 of issue #31, which a pre-release run answers.
+
+The signing helper decodes the profile with `security cms -D` and refuses to
+sign unless the profile belongs to `APPLE_TEAM_ID`, provisions all devices,
+includes the signing certificate (by SHA-1 fingerprint), authorises the
+application identifier, the team identifier and the access group, and does not expire within 30 days. After signing it compares the
+signature's entitlements with the requested ones exactly. Renew the profile
+before it expires; macOS refuses to launch a bundle whose profile has expired.
+
+## Signing your own build
+
+Someone who maintains their own fork can publish signed bundles under their
+own Apple team. Besides the secrets and variables above, and the portal steps
+with their own bundle identifier, four places name this project's identity
+and must change together:
+
+- `com.aberoham.entra`, the signing identifier, in the sign step of
+  `.github/workflows/release.yml`.
+- `APPLICATION_IDENTIFIER` in `src/protected.rs`, which is
+  `<team-id>.<bundle-id>` and is also the keychain access group.
+- The `if:` guard on the `sign-macos` job, which names this repository's
+  owner and the one account allowed to trigger signing.
+- The release team identifier that `contrib/resign.sh` refuses to re-sign.
+
+A bundle signed by another team cannot read keychain items that this
+project's releases created, and the reverse also holds. Each signed build
+keeps its own sign-ins.
+
+## Notarization
+
+The signing job also notarizes each bundle with the team API key. `APPLE_NOTARY_KEY_P8_BASE64` is a `release` environment secret; `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID` are variables. The key reaches only the sign step, and is decoded into a private temporary directory for one submission. The job fails unless Apple returns `Accepted`. The helper submits a `ditto` zip of the bundle, then staples the ticket to the bundle itself, so Gatekeeper can check it offline. The workflow unpacks and repacks the archive in separate steps, so only the helper has the profile and the notary key in its environment. Last, the helper makes every file in the bundle readable by all users, because it runs under a private umask.
+
+After signing, a separate job unpacks each published macOS archive on its own architecture and checks the signature, the entitlements, the stapled ticket, Gatekeeper's assessment, and that `bin/entra version` runs through the link. That job cannot show that the keychain honours the profile.
+
+## Verification builds
+
+A tag whose version has a hyphen before any `+` build metadata, such as `v0.7.0-rc.1`, is published as a pre-release and built with the `keychain-selftest` cargo feature. It adds `entra auth keychain-selftest`, which adds, reads, updates and deletes one fixed Touch ID protected item, reports each step and how long it took, and never prints the item's value. `--keep` leaves the item in place and `--read-only` only reads it, so a second build can be tested against an item the release created. The build job fails a stable build whose binary accepts the subcommand.
+
+Run it on a Mac with Touch ID from the unpacked pre-release archive, through `bin/entra`. It writes a report for a person and refuses `--json`, `--plain` and `--no-input`. With `--read-only` the entitlements line is information only, and the exit status is the read's.
+
+A source build has the subcommand only when built with `cargo build --release --features keychain-selftest`. It has no entitlements, so the full self-test stops after reporting that. `--read-only` should fail with the status macOS returns; on the maintainer's Mac that was `OSStatus -34018`, a required entitlement is missing.
 
 Signing runs after compilation and before release checksums are generated.
 Keep the signing identifier stable across versions. Existing keychain items
 created by older signatures may require one approval or a new sign-in. A
 successful release signature does not prove that existing keychain grants
-have migrated. Do not re-sign these release binaries with a local certificate.
+have migrated. Do not re-sign these release binaries with a local certificate:
+that replaces the Developer ID signature and removes the entitlements, so the
+protected keychain is no longer available to that copy.

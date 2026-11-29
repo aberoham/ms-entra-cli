@@ -68,3 +68,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
+      # Pre-releases build the keychain self-test, which compiles on macOS only.
+      - name: Lint and test the keychain self-test
+        if: runner.os == 'macOS'
+        run: |
+          cargo clippy --all-targets --locked --features keychain-selftest -- -D warnings
+          cargo test --all-targets --locked --features keychain-selftest

@@ -391,6 +391,40 @@ Examples:
   entra auth status --account someone@example.com --json"
     )]
     Status,
+    #[cfg(all(target_os = "macos", feature = "keychain-selftest"))]
+    #[command(
+        about = "Test the Touch ID protected keychain with one fixed item (verification builds only)",
+        long_about = "\
+Add, read, update and delete one fixed item in the data protection keychain, \
+protected by Touch ID, and report each step. The item's value is generated \
+here and never printed. Each step shows how long it took, so a Touch ID \
+prompt can be matched to the step that raised it.
+
+This command exists only in pre-release builds made to answer whether the \
+signed bundle can use the protected keychain.",
+        after_help = "\
+Examples:
+  entra auth keychain-selftest
+  entra auth keychain-selftest --keep
+  entra auth keychain-selftest --read-only"
+    )]
+    KeychainSelftest(AuthKeychainSelftest),
+}
+
+#[cfg(all(target_os = "macos", feature = "keychain-selftest"))]
+#[derive(Debug, Clone, Args)]
+struct AuthKeychainSelftest {
+    #[arg(
+        long,
+        conflicts_with = "read_only",
+        help = "Leave the item in place afterwards, for another build to read with --read-only"
+    )]
+    keep: bool,
+    #[arg(
+        long,
+        help = "Only read an item left by an earlier --keep run, even without the entitlements"
+    )]
+    read_only: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1210,7 +1244,42 @@ async fn run_auth(
             write_rows(io::stdout(), output, columns::ACCOUNTS, &rows)
         }
         AuthCommand::Status => run_auth_status(cli, output, store).await,
+        #[cfg(all(target_os = "macos", feature = "keychain-selftest"))]
+        AuthCommand::KeychainSelftest(selftest) => run_keychain_selftest(cli, &selftest),
     }
+}
+
+/// Runs the protected keychain self-test. Each step prints when it ends so a
+/// Touch ID prompt lines up with the step that raised it.
+#[cfg(all(target_os = "macos", feature = "keychain-selftest"))]
+fn run_keychain_selftest(cli: &Cli, selftest: &AuthKeychainSelftest) -> Result<()> {
+    use crate::protected::{run_selftest, SelftestMode};
+    if cli.no_input {
+        return Err(EntraError::message(
+            "the keychain self-test asks for Touch ID; run it without --no-input",
+        ));
+    }
+    if cli.json || cli.plain {
+        return Err(EntraError::message(
+            "the keychain self-test prints a report for a person; run it without --json or --plain",
+        ));
+    }
+    let mode = if selftest.read_only {
+        SelftestMode::ReadOnly
+    } else if selftest.keep {
+        SelftestMode::Keep
+    } else {
+        SelftestMode::Full
+    };
+    run_selftest(mode, |step| {
+        println!(
+            "{:<20} {:<6} {:>6.1}s  {}",
+            step.step,
+            step.outcome.label(),
+            step.seconds,
+            sanitize(&step.detail)
+        );
+    })
 }
 
 /// Shows the signed-in account and proves its token works by reading the
