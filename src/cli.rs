@@ -15,9 +15,10 @@ use uuid::Uuid;
 use crate::attributes::{
     all_properties, group_properties, AttributeGroup, ATTRIBUTE_GROUPS, SIGN_IN_ACTIVITY_GROUP,
 };
+use crate::audit::{AuditArgs, AuditCommand, QueryCommand, QueryRequest};
 use crate::audit_credential::{
-    audit_permission_warning, platform_store, remove_audit_credential, store_audit_sign_in,
-    AuditCredential, ProtectedStore,
+    audit_access_token, audit_permission_warning, platform_store, remove_audit_credential,
+    store_audit_sign_in, AuditCredential, ProtectedStore,
 };
 use crate::auth::{
     refuse_audit_scopes, requested_scopes, AccountInfo, Authenticator, ScopeFlags, SignInFlow,
@@ -198,7 +199,7 @@ It has no effect on --json output, on the 'user chain' tree, or on the \
         global = true,
         env = "ENTRA_NO_WRITE",
         hide_short_help = true,
-        help = "Refuse any command that would change the directory (none does today)"
+        help = "Refuse any command that would create or change anything in the tenant; today that is only 'audit query create'"
     )]
     no_write: bool,
     #[arg(
@@ -295,6 +296,25 @@ Examples:
   entra reports settings"
     )]
     Reports(ReportsArgs),
+    #[command(
+        about = "Query the Microsoft 365 unified audit log, with the Touch ID protected audit sign-in",
+        long_about = "\
+Query the Microsoft 365 unified audit log through Microsoft Graph.
+
+These commands need the audit sign-in from 'entra auth login --audit', which \
+only the signed macOS release build can keep, and they ask for Touch ID once \
+per command. They use one account: the default, or the one named by \
+--account, matched exactly. They do not retry with other accounts.
+
+'audit query create' is the only command that creates anything in the \
+tenant; --no-write refuses it.",
+        after_help = "\
+Examples:
+  entra audit query create --days 7 --preset ediscovery
+  entra audit query get <query-id> --wait
+  entra audit query list"
+    )]
+    Audit(AuditArgs),
     #[command(
         about = "Show the profile of the account you are signed in as",
         after_help = "\
@@ -1030,9 +1050,17 @@ pub async fn execute() -> i32 {
                 let _ = error.print();
                 return 0;
             }
+            let json = json_requested(std::env::args_os(), std::env::var_os("ENTRA_JSON"));
+            // Clap repeats the token it could not place, which for an audit
+            // query can be a filter value: directory data that must not
+            // reach a terminal log or a JSON error.
+            if names_audit_query_create(std::env::args_os()) {
+                write_command_error(json, &redacted_argument_error(&error));
+                return 1;
+            }
             // Arguments that fail to parse are still argument errors, so a
             // caller who asked for JSON gets the JSON error shape.
-            if json_requested(std::env::args_os(), std::env::var_os("ENTRA_JSON")) {
+            if json {
                 let message = error.render().to_string();
                 write_command_error(true, &EntraError::message(message.trim()));
             } else {
@@ -1067,7 +1095,6 @@ async fn run(mut cli: Cli) -> Result<()> {
         );
         cli.timeout = 600;
     }
-    let _capability_guard = cli.no_write;
     let _color_contract = &cli.color;
     let output = OutputOptions {
         format: if cli.json {
@@ -1106,7 +1133,185 @@ async fn run(mut cli: Cli) -> Result<()> {
                 .await
                 .map_err(|error| suggest_account_on_refusal(error, explicit_account))
         }
+        Command::Audit(args) => run_audit(&cli, &output, store, args.command).await,
     }
+}
+
+/// Runs an audit command. The order is fixed: check the arguments, refuse
+/// `create` under `--no-write`, find the account with no network call, and
+/// only then read the audit sign-in, which asks for Touch ID.
+async fn run_audit(
+    cli: &Cli,
+    output: &OutputOptions,
+    store: Arc<dyn CredentialStore>,
+    command: AuditCommand,
+) -> Result<()> {
+    let AuditCommand::Query(query) = command;
+    let command = query.command;
+    let request = match &command {
+        QueryCommand::Create(args) => Some(QueryRequest::build(
+            args,
+            Utc::now(),
+            &crate::audit::name_suffix()?,
+        )?),
+        QueryCommand::Get(args) => {
+            crate::audit::check_query_id(&args.id)?;
+            None
+        }
+        QueryCommand::List => None,
+    };
+    if request.is_some() && cli.no_write {
+        return Err(EntraError::WriteRefused);
+    }
+    if cli.no_input {
+        return Err(EntraError::message(
+            "the audit commands ask for Touch ID to read the audit sign-in, and --no-input forbids prompts; run them without --no-input, with a person at the Mac",
+        ));
+    }
+    let protected = platform_store();
+    let graph = audit_graph_client(cli, store, protected.as_ref(), command.label()).await?;
+    // The follow-up commands entra prints keep an account chosen with
+    // --account, so copying one cannot switch to the default account.
+    let entra = match &cli.account {
+        Some(account) => format!("entra --account {}", shell_word(account.trim())),
+        None => "entra".to_owned(),
+    };
+    match (&command, request) {
+        (QueryCommand::Create(_), Some(request)) => {
+            crate::audit::create(io::stdout(), output, &graph, &request, &entra).await
+        }
+        (QueryCommand::Get(args), _) => {
+            crate::audit::get(
+                io::stdout(),
+                output,
+                &graph,
+                args,
+                crate::audit::POLL_INTERVAL,
+                &entra,
+            )
+            .await
+        }
+        _ => crate::audit::list(io::stdout(), output, &graph).await,
+    }
+}
+
+/// One word a POSIX shell reads back unchanged: as it is when it holds only
+/// characters an address usually has, otherwise in single quotes.
+fn shell_word(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "@._+-".contains(character));
+    if plain {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+}
+
+/// Without `--account`, the audit commands use the configured default only
+/// when its account is stored, or the one stored account when no default is
+/// configured. Anything else could run a query, which creates an object in
+/// the tenant, as someone the operator did not mean.
+fn refuse_unresolved_default(config: &Config, accounts: &[AccountInfo]) -> Result<()> {
+    // Compared exactly as `ordered_accounts` compares it, untrimmed, so the
+    // account this check accepts is the one the resolver then picks.
+    let default = config.default_account.as_str();
+    if default.is_empty() {
+        if accounts.len() > 1 {
+            return Err(EntraError::message(
+                "several accounts are signed in and none is the default, so the audit commands will not choose one; pass --account",
+            ));
+        }
+        return Ok(());
+    }
+    if !accounts
+        .iter()
+        .any(|account| account.email.eq_ignore_ascii_case(default))
+    {
+        return Err(EntraError::message(format!(
+            "the default account {} has no stored sign-in that entra can read, so the audit commands will not choose another; pass --account",
+            sanitize(default)
+        )));
+    }
+    Ok(())
+}
+
+/// The error for an account with no audit sign-in. When the account is the
+/// default and another stored account has one, it names `--account`, since
+/// the audit commands never move to another account by themselves.
+fn no_audit_sign_in_message(
+    email: &str,
+    explicit_account: bool,
+    config: &Config,
+    accounts: &[AccountInfo],
+) -> String {
+    let others: Vec<String> = accounts
+        .iter()
+        .filter(|other| !other.email.eq_ignore_ascii_case(email))
+        .filter(|other| config.audit_client_for(&other.email).is_some())
+        .map(|other| sanitize(&other.email))
+        .collect();
+    if explicit_account || others.is_empty() {
+        return format!(
+            "{} has no audit sign-in; run 'entra auth login --audit --account {}' first",
+            sanitize(email),
+            sanitize(email)
+        );
+    }
+    format!(
+        "the default account {} has no audit sign-in, and the audit commands do not switch accounts by themselves. Pass --account with an account that has one: {}",
+        sanitize(email),
+        others.join(", ")
+    )
+}
+
+/// A Graph client that carries the audit access token. The account is the
+/// default or `--account`, matched exactly against the stored accounts with
+/// no network call and no fallback. The everyday token is never loaded, so
+/// a problem with it cannot block or leak into an audit command.
+async fn audit_graph_client(
+    cli: &Cli,
+    store: Arc<dyn CredentialStore>,
+    protected: &dyn ProtectedStore,
+    command: &str,
+) -> Result<GraphClient> {
+    let config = Config::load().map_err(|error| error.context("loading config"))?;
+    let accounts = crate::auth::list_accounts()?;
+    if cli.account.is_none() {
+        refuse_unresolved_default(&config, &accounts)?;
+    }
+    let account = audit_login_account(cli.account.as_deref(), &config, &accounts)?;
+    if config.audit_client_for(&account.email).is_none() {
+        return Err(EntraError::message(no_audit_sign_in_message(
+            &account.email,
+            cli.account.is_some(),
+            &config,
+            &accounts,
+        )));
+    }
+    let verbose = cli.verbose;
+    let token = audit_access_token(
+        protected,
+        &account.email,
+        command,
+        async |credential: &AuditCredential| {
+            Authenticator::new(store, &credential.client_id, &credential.tenant_id)?
+                .redeem_audit(&credential.refresh_token, verbose)
+                .await
+        },
+    )
+    .await
+    .map_err(|error| error.context(format!("reading the audit sign-in for {}", account.email)))?;
+    let graph = GraphClient::new(
+        token.secret(),
+        Duration::from_secs(cli.timeout),
+        cli.verbose,
+    )?;
+    Ok(match terminal_progress() {
+        Some(sink) => graph.with_progress(sink),
+        None => graph,
+    })
 }
 
 fn validate_command(command: &Command, json: bool) -> Result<()> {
@@ -1184,6 +1389,12 @@ fn table_columns(command: &Command, plain: bool) -> Option<&'static [&'static st
             ReportsCommand::CopilotSummary(_) => Some(columns::COPILOT_APPS),
             ReportsCommand::CopilotTrend(_) => Some(columns::COPILOT_TREND),
             ReportsCommand::Settings => Some(columns::REPORT_SETTINGS),
+        },
+        Command::Audit(AuditArgs {
+            command: AuditCommand::Query(query),
+        }) => match query.command {
+            QueryCommand::List => Some(columns::AUDIT_QUERIES),
+            QueryCommand::Create(_) | QueryCommand::Get(_) => Some(columns::AUDIT_QUERY),
         },
     }
 }
@@ -2966,6 +3177,39 @@ fn json_requested(
     flag || from_env
 }
 
+/// Whether the command is `audit query create`: its first three positional
+/// arguments, skipping flags and the values of global flags that take one.
+fn names_audit_query_create(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    const VALUED: &[&str] = &["--account", "--color", "--select", "--timeout"];
+    let mut positionals = Vec::new();
+    let mut args = args.into_iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--" || positionals.len() == 3 {
+            break;
+        }
+        match arg.to_str() {
+            Some(flag) if VALUED.contains(&flag) => {
+                args.next();
+            }
+            Some(flag) if flag.starts_with('-') => {}
+            _ => positionals.push(arg),
+        }
+    }
+    positionals == ["audit", "query", "create"]
+}
+
+/// A parse error for `audit query create` that says what went wrong without
+/// repeating any argument.
+fn redacted_argument_error(error: &clap::Error) -> EntraError {
+    let problem = error
+        .kind()
+        .as_str()
+        .unwrap_or("an argument could not be read");
+    EntraError::message(format!(
+        "the arguments to 'entra audit query create' could not be read: {problem}. They are not repeated here, because filter values are directory data. Write a value that begins with '-' as --keyword=-value, quote a value with spaces, and see 'entra audit query create --help'"
+    ))
+}
+
 fn write_command_error(json_mode: bool, error: &EntraError) {
     if json_mode {
         let (code, status) = error.metadata();
@@ -3129,6 +3373,86 @@ mod tests {
             client_id: "00000000-0000-4000-8000-000000000002".into(),
             login_time: "2026-08-31T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn audit_commands_refuse_to_guess_among_several_accounts() {
+        let accounts = [account("a@example.test"), account("b@example.test")];
+        let mut config = Config::default();
+        assert!(refuse_unresolved_default(&config, &accounts).is_err());
+        config.default_account = "gone@example.test".into();
+        assert!(refuse_unresolved_default(&config, &accounts).is_err());
+        assert!(refuse_unresolved_default(&config, &accounts[..1]).is_err());
+        config.default_account = " b@example.test ".into();
+        assert!(refuse_unresolved_default(&config, &accounts).is_err());
+        config.default_account = "B@example.test".into();
+        assert!(refuse_unresolved_default(&config, &accounts).is_ok());
+        assert!(refuse_unresolved_default(&Config::default(), &accounts[..1]).is_ok());
+    }
+
+    #[test]
+    fn printed_accounts_are_quoted_only_when_a_shell_needs_it() {
+        assert_eq!(
+            shell_word("jane.doe+x@example.test"),
+            "jane.doe+x@example.test"
+        );
+        assert_eq!(
+            shell_word("o'neil@example.test"),
+            r"'o'\''neil@example.test'"
+        );
+        assert_eq!(shell_word("a b@example.test"), "'a b@example.test'");
+    }
+
+    #[test]
+    fn audit_query_create_is_found_among_global_flags() {
+        let args = |words: &[&str]| -> Vec<std::ffi::OsString> {
+            std::iter::once("entra")
+                .chain(words.iter().copied())
+                .map(Into::into)
+                .collect()
+        };
+        assert!(names_audit_query_create(args(&[
+            "--json", "audit", "query", "create"
+        ])));
+        assert!(names_audit_query_create(args(&[
+            "audit", "--json", "query", "create", "--days", "1"
+        ])));
+        assert!(names_audit_query_create(args(&[
+            "--account",
+            "audit",
+            "audit",
+            "query",
+            "create"
+        ])));
+        assert!(!names_audit_query_create(args(&["audit", "query", "list"])));
+        assert!(!names_audit_query_create(args(&[
+            "user", "get", "audit", "query", "create"
+        ])));
+        assert!(!names_audit_query_create(args(&[
+            "user", "get", "--", "audit", "query", "create"
+        ])));
+    }
+
+    #[test]
+    fn a_default_account_without_an_audit_sign_in_names_the_one_that_has_it() {
+        let mut config = Config::default();
+        config.audit_clients.insert(
+            "audit@example.test".into(),
+            ClientConfig {
+                client_id: "00000000-0000-4000-8000-000000000003".into(),
+                tenant_id: "00000000-0000-4000-8000-000000000001".into(),
+            },
+        );
+        let accounts = [
+            account("default@example.test"),
+            account("audit@example.test"),
+        ];
+        let message = no_audit_sign_in_message("default@example.test", false, &config, &accounts);
+        assert!(message.contains("--account"), "{message}");
+        assert!(message.contains("audit@example.test"), "{message}");
+        let explicit = no_audit_sign_in_message("default@example.test", true, &config, &accounts);
+        assert!(!explicit.contains("audit@example.test"), "{explicit}");
+        assert!(explicit.contains("auth login --audit"), "{explicit}");
     }
 
     /// Points the config directory at a fresh temporary one for one test.

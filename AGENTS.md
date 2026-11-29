@@ -7,8 +7,11 @@ ID directory lookups through Microsoft Graph. It exists to inspect people,
 addresses, manager relationships and reporting lines without widening the
 permissions of unrelated Teams or Outlook tools.
 
-The safety boundary is intentional: there is no directory write path. Keep it
-that way unless a change explicitly introduces a reviewed write workflow.
+The safety boundary is intentional: there is no directory write path. The one
+reviewed write is `entra audit query create`, which creates a unified audit
+log query object in the tenant and changes no directory data (see "The audit
+query write" below). Add no other write unless a change explicitly
+introduces a reviewed write workflow.
 
 This is a public repository. Never log or commit access tokens, refresh
 tokens, tenant IDs, application (client) IDs, enterprise application object
@@ -40,6 +43,9 @@ cargo build --release
 - `src/auth.rs` implements device-code and browser authorization-code login,
   refresh, account metadata and the compatibility format for existing tokens.
 - `src/secrets.rs` stores refresh tokens in the operating-system keyring.
+- `src/audit.rs` implements `audit query create`, `list` and `get`: argument
+  checks, the create request body, reconciliation and `--wait`.
+  `src/audit_record_types.rs` lists Graph's audit record types.
 - `src/audit_credential.rs` defines the audit credential record, the
   `ProtectedStore` trait, the in-memory test store, and the sequences that
   store, remove and redeem the audit sign-in under its per-account lock.
@@ -84,8 +90,10 @@ cargo build --release
   text renders. JSON output, including deep `--plain` records, keeps the
   directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
   result types.
-- `--no-write` is a capability guard even though every Graph command is read
-  only. Any future mutation needs a new, explicitly reviewed safety design.
+- `--no-write` refuses `audit query create` before account lookup, any
+  prompt or any network call; every other command only reads and still runs.
+  Any further mutation needs a new, explicitly reviewed safety design and
+  must be refused by `--no-write` the same way.
 - `--no-input` must prevent prompts in automation.
 
 ## Graph client behaviour
@@ -98,8 +106,9 @@ All Graph calls go through `GraphClient`. Preserve these transport guarantees:
 - OData literals go through `odata_literal`; keep the length,
   control-character and quote-doubling tests.
 - Reads have a timeout and an 8 MiB response bound.
-- Network failures, 429 and 5xx responses use bounded retries; 429 honours
-  numeric `Retry-After`.
+- Every request except one is a GET, sent by `get_bytes`. Network failures,
+  429 and 5xx responses use bounded retries; 429 honours numeric
+  `Retry-After`. Only GETs are retried.
 - Pagination accepts next links only from the configured Graph scheme/host,
   detects repeated links, and has a page ceiling.
 - The Copilot usage report routes are read from Graph's beta endpoint, on the
@@ -251,6 +260,56 @@ fallback. Preserve these rules:
   permission returns empty results without an error.
 - Tests use `MemoryProtectedStore`. They never touch the real keychain or
   create a real lock file.
+
+## The audit query write
+
+`src/audit.rs` holds the `audit query` commands. `audit query create` sends
+the tool's only Graph request that is not a GET: `POST
+/security/auditLog/queries`, through `GraphClient::create_audit_query`.
+Preserve these rules:
+
+- The audit commands read the audit sign-in through `audit_access_token`,
+  once per command, for the default account or `--account` matched exactly,
+  with no network call and no fallback. Without `--account` they refuse a
+  configured default that is not stored, and several accounts with no
+  default, rather than pick one. Follow-up commands they print keep
+  `--account`. They never load the
+  everyday token.
+- Check order for `create`: arguments, then `--no-write`, then `--no-input`
+  (every audit command asks for Touch ID), then the account, then the
+  keychain, then the network.
+- A Clap parse error for `audit query create` is replaced by one that does
+  not repeat the arguments, because Clap quotes the token it could not place.
+- The body is built from checked arguments in `QueryRequest::build` and
+  serialised once. The POST is sent once, through its own HTTP client with
+  no idle connections, and never through the retrying GET loop. Outcomes:
+  a failed connection sent nothing; a 4xx, 429 included, created nothing
+  and is reported without resending; no answer, a timeout, a 5xx or an
+  unreadable 2xx is unknown.
+- After an unknown outcome the tool lists the queries once and looks for
+  the exact `displayName` it generated, which ends in a random suffix. It
+  never sends the POST again. A failed or fruitless search is
+  `AuditQueryOutcomeUnknown`, naming the query.
+- Filter values (users, IP addresses, object ids, operations, keywords) are
+  directory data. No error, `--verbose` line or reconciliation message
+  repeats one; `--verbose` logs each filter's name and count only. Graph's
+  own error text is passed on as Graph sent it.
+- `get --wait` never renews the access token, because a renewal would ask
+  for Touch ID with nobody watching. Any error while waiting says how to
+  resume. `status` stays a string; an unknown value fails the wait.
+- `--preset ediscovery` adds the `Discovery` and `AeD` record types, which
+  question 0 of issue #31 found to hold eDiscovery activity.
+  `src/audit_record_types.rs` is generated from Graph's v1.0 metadata, and
+  filters are sent in its spelling. Graph returns records in that spelling
+  and accepted the documented camelCase (`discovery`, `aeD`) in the question
+  0 probe; that it accepts the metadata spelling in a filter is not yet
+  verified against Graph.
+- `tests/write_paths.rs` fails if any file under `src/` other than
+  `graph.rs` and `auth.rs` holds an HTTP client, or if the calls in those two
+  that send a body or a method other than GET differ from its reviewed list:
+  the audit query POST and the identity-platform POSTs. Change it only together with a reviewed
+  write design.
+- The tool never deletes or cancels a query; Graph offers no delete.
 
 ## Implementation conventions
 

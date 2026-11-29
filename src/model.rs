@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Default + Deserialize<'de>,
@@ -619,6 +619,69 @@ impl ManagedUser {
                 .as_ref()
                 .map(|manager| manager.wrap_untrusted(id)),
         }
+    }
+}
+
+/// A unified audit log query, as `/security/auditLog/queries` returns it.
+/// `status` stays text, so a value added after this build decodes and is
+/// reported rather than failing the read. Graph records neither who created a
+/// query nor when.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditQuery {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub status: String,
+    #[serde(default)]
+    pub filter_start_date_time: Option<String>,
+    #[serde(default)]
+    pub filter_end_date_time: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub record_type_filters: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub operation_filters: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub user_principal_name_filters: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub ip_address_filters: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub object_id_filters: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub service_filters: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub administrative_unit_id_filters: Vec<String>,
+    #[serde(default)]
+    pub keyword_filter: Option<String>,
+    #[serde(default)]
+    pub approximate_returned_record_count: Option<i64>,
+    #[serde(default)]
+    pub is_record_count_limit_exceeded: Option<bool>,
+    #[serde(default)]
+    pub record_count_limit: Option<i64>,
+}
+
+impl AuditQuery {
+    /// Wraps every value that a person typed when they created the query,
+    /// which may be someone other than the reader: the name and each filter
+    /// except the record types and times, which Graph checks.
+    pub fn wrap_untrusted(&self, id: &str) -> Self {
+        let wrap = |value: &String| format!("[UNTRUSTED:{id}]{value}[/UNTRUSTED:{id}]");
+        let wrap_all = |values: &[String]| values.iter().map(wrap).collect();
+        let mut out = self.clone();
+        if !out.display_name.is_empty() {
+            out.display_name = wrap(&out.display_name);
+        }
+        out.operation_filters = wrap_all(&self.operation_filters);
+        out.user_principal_name_filters = wrap_all(&self.user_principal_name_filters);
+        out.ip_address_filters = wrap_all(&self.ip_address_filters);
+        out.object_id_filters = wrap_all(&self.object_id_filters);
+        out.service_filters = wrap_all(&self.service_filters);
+        out.administrative_unit_id_filters = wrap_all(&self.administrative_unit_id_filters);
+        out.keyword_filter = self.keyword_filter.as_ref().map(wrap);
+        out
     }
 }
 

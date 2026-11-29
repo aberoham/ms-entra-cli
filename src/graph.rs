@@ -2,14 +2,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::{Method, StatusCode, Url};
+use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::error::{EntraError, Result};
-use crate::model::{Group, ManagedUser, Page, ReportSettings, SubscribedSku, User};
+use crate::model::{AuditQuery, Group, ManagedUser, Page, ReportSettings, SubscribedSku, User};
 use crate::output::sanitize;
 
 pub const GRAPH_V1: &str = "https://graph.microsoft.com/v1.0/";
@@ -17,6 +18,7 @@ const MAX_QUERY_LENGTH: usize = 256;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ATTEMPTS: usize = 3;
 const MAX_PAGES: usize = 1_000;
+const DECODE_FAILURE: &str = "decoding Graph response";
 // Graph's page ceilings for a user collection, which is lower when the query
 // selects signInActivity. An expanded relationship draws smaller pages still,
 // which Graph imposes on its own.
@@ -138,8 +140,28 @@ pub struct GraphClient {
     http: reqwest::Client,
     access_token: String,
     base_url: Url,
+    timeout: Duration,
     verbose: bool,
     progress: Option<ProgressSink>,
+}
+
+/// What became of the one request that creates an audit query. It is sent
+/// once and never repeated, because a repeat could create a second query.
+#[derive(Debug)]
+pub enum CreateOutcome {
+    Created(Box<AuditQuery>),
+    /// The connection could not be made, so nothing was sent.
+    NotSent(EntraError),
+    /// Graph answered with a 4xx status, 429 included, so nothing was created.
+    Refused {
+        error: EntraError,
+        retry_after: Option<Duration>,
+    },
+    /// The request may have reached Graph, but no usable answer came back:
+    /// no answer, a timeout, a 5xx status or an unreadable 2xx body.
+    Unknown {
+        reason: String,
+    },
 }
 
 /// Receives the number of items read so far while a read spans several
@@ -192,6 +214,7 @@ impl GraphClient {
             http,
             access_token: access_token.into(),
             base_url: Url::parse(GRAPH_V1)?,
+            timeout,
             verbose,
             progress: None,
         })
@@ -692,6 +715,109 @@ impl GraphClient {
             .map_err(|error| error.context("getting own profile"))
     }
 
+    /// Creates a unified audit log query: the only Graph request this tool
+    /// sends with a body or with a method other than GET. `body` is
+    /// serialised once and sent once, through a client of its own that keeps
+    /// no idle connections, so neither this code nor the HTTP library can
+    /// send it a second time. `filters` describes the filters for
+    /// `--verbose` without their values, which are directory data.
+    pub async fn create_audit_query(&self, body: &impl Serialize, filters: &str) -> CreateOutcome {
+        let prepared = self.audit_queries_url().and_then(|url| {
+            let bytes = serde_json::to_vec(body)?;
+            let http = reqwest::Client::builder()
+                .timeout(self.timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(0)
+                .build()?;
+            Ok((url, bytes, http))
+        });
+        let (url, bytes, http) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return CreateOutcome::NotSent(error),
+        };
+        if self.verbose {
+            eprintln!("[verbose] POST {url} ({filters})");
+        }
+        let sent = http
+            .post(url)
+            .bearer_auth(&self.access_token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes)
+            .send()
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) if error.is_connect() => return CreateOutcome::NotSent(error.into()),
+            Err(error) => {
+                return CreateOutcome::Unknown {
+                    reason: if error.is_timeout() {
+                        "no answer came within the timeout".into()
+                    } else {
+                        format!("the connection failed after the request was sent ({error})")
+                    },
+                }
+            }
+        };
+        let status = response.status();
+        if self.verbose {
+            eprintln!("[verbose] POST answered {status}");
+        }
+        let retry_after = retry_after_header(&response);
+        let body = read_bounded_body(response).await;
+        if status.is_success() {
+            return match body.map(|bytes| serde_json::from_slice::<AuditQuery>(&bytes)) {
+                Ok(Ok(query)) if !query.id.is_empty() => CreateOutcome::Created(Box::new(query)),
+                _ => CreateOutcome::Unknown {
+                    reason: format!("Graph answered {status}, but its answer could not be read"),
+                },
+            };
+        }
+        if status.is_client_error() {
+            let bytes = body.unwrap_or_default();
+            return CreateOutcome::Refused {
+                error: EntraError::from_graph(status.as_u16(), &bytes),
+                retry_after,
+            };
+        }
+        CreateOutcome::Unknown {
+            reason: format!("Graph answered {status}"),
+        }
+    }
+
+    /// Lists the tenant's audit log queries, every page.
+    pub async fn list_audit_queries(&self) -> Result<Vec<AuditQuery>> {
+        let url = self.audit_queries_url()?;
+        self.get_all_pages(url, None)
+            .await
+            .map_err(|error| audit_refusal(error, "listing audit queries"))
+    }
+
+    /// Reads one audit log query. The id is sent as one URL path segment.
+    pub async fn get_audit_query(&self, id: &str) -> Result<AuditQuery> {
+        if matches!(id.trim(), "" | "." | "..") {
+            return Err(EntraError::message(format!(
+                "{id:?} is not an audit query id"
+            )));
+        }
+        let mut url = self.audit_queries_url()?;
+        url.path_segments_mut()
+            .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?
+            .push(id);
+        self.get_json(url)
+            .await
+            .map_err(|error| audit_refusal(error, &format!("reading audit query {id:?}")))
+    }
+
+    fn audit_queries_url(&self) -> Result<Url> {
+        let mut url = self.collection_url("security")?;
+        url.path_segments_mut()
+            .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?
+            .push("auditLog")
+            .push("queries");
+        Ok(url)
+    }
+
     async fn get_user_direct(&self, key: &str) -> Result<User> {
         let mut url = self.user_url(key)?;
         url.query_pairs_mut()
@@ -893,19 +1019,21 @@ impl GraphClient {
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
-        let body = self.request_bytes(Method::GET, url).await?;
+        let body = self.get_bytes(url).await?;
         serde_json::from_slice(&body)
-            .map_err(|error| EntraError::message(format!("decoding Graph response: {error}")))
+            .map_err(|error| EntraError::message(format!("{DECODE_FAILURE}: {error}")))
     }
 
-    async fn request_bytes(&self, method: Method, url: Url) -> Result<Vec<u8>> {
+    /// Sends a GET, retrying connection failures, timeouts, cut-off bodies,
+    /// 429 and 5xx. Only reads may be retried, so this sends nothing else.
+    async fn get_bytes(&self, url: Url) -> Result<Vec<u8>> {
         for attempt in 1..=MAX_ATTEMPTS {
             if self.verbose {
-                eprintln!("[verbose] {} {}", method, url);
+                eprintln!("[verbose] GET {}", url);
             }
             let response = match self
                 .http
-                .request(method.clone(), url.clone())
+                .get(url.clone())
                 .bearer_auth(&self.access_token)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .send()
@@ -921,12 +1049,7 @@ impl GraphClient {
                 Err(error) => return Err(error.into()),
             };
             let status = response.status();
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(Duration::from_secs);
+            let retry_after = retry_after_header(&response);
             if let Some(length) = response.content_length() {
                 if length > MAX_RESPONSE_BYTES as u64 {
                     return Err(EntraError::message(format!(
@@ -959,6 +1082,16 @@ impl GraphClient {
         }
         Err(EntraError::message("Graph request exhausted its retries"))
     }
+}
+
+/// Graph's numeric `Retry-After` header, if it sent one.
+fn retry_after_header(response: &reqwest::Response) -> Option<Duration> {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
 }
 
 /// How long to wait before another attempt: Graph's numeric `Retry-After`
@@ -1020,6 +1153,29 @@ pub fn odata_literal(value: &str) -> Result<String> {
         return Err(EntraError::message("query contains a control character"));
     }
     Ok(value.replace('\'', "''"))
+}
+
+/// The audit routes refuse a missing permission or role with 403. The
+/// status decides, as for usage reports, and Graph's code and status stay
+/// in the error.
+fn audit_refusal(error: EntraError, operation: &str) -> EntraError {
+    // The decoder's message can quote part of the response, which for an
+    // audit query may be a filter value: directory data.
+    if let EntraError::Message(message) = &error {
+        if message.starts_with(DECODE_FAILURE) {
+            return EntraError::message(format!(
+                "{DECODE_FAILURE}: the audit query response did not have the expected shape (detail withheld, because it can contain filter values)"
+            ))
+            .context(operation);
+        }
+    }
+    if error.is_permission() || error.metadata().1 == 403 {
+        error.context(format!(
+            "{operation} was refused: the audit sign-in needs AuditLogsQuery.Read.All, and the account may need the Audit Logs or View-Only Audit Logs role in Microsoft Purview"
+        ))
+    } else {
+        error.context(operation)
+    }
 }
 
 /// Usage-report routes refuse a missing scope or role with 403 and codes
@@ -2177,5 +2333,236 @@ mod tests {
             .unwrap();
         let ids: Vec<_> = transitive.iter().map(|group| group.id.as_str()).collect();
         assert_eq!(ids, [first, second]);
+    }
+
+    const QUERY_ID: &str = "00000000-0000-4000-8000-0000000000a1";
+
+    fn query_body() -> Value {
+        json!({"displayName": "entra test", "operationFilters": ["CaseAdded"]})
+    }
+
+    fn created_query() -> Value {
+        json!({"id": QUERY_ID, "displayName": "entra test", "status": "notStarted"})
+    }
+
+    async fn mount_create(server: &MockServer, response: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path("/v1.0/security/auditLog/queries"))
+            .respond_with(response)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_created_query_is_sent_once_as_json_and_returned() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1.0/security/auditLog/queries"))
+            .and(header("content-type", "application/json"))
+            .and(header("authorization", "Bearer test-token"))
+            .and(wiremock::matchers::body_json(query_body()))
+            .respond_with(ResponseTemplate::new(201).set_body_json(created_query()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let outcome = client(&server)
+            .await
+            .create_audit_query(&query_body(), "operationFilters: 1")
+            .await;
+        let CreateOutcome::Created(query) = outcome else {
+            panic!("expected a created query, got {outcome:?}");
+        };
+        assert_eq!(query.id, QUERY_ID);
+        assert_eq!(query.status, "notStarted");
+    }
+
+    #[tokio::test]
+    async fn a_throttled_create_is_refused_with_retry_after_and_not_sent_again() {
+        let server = MockServer::start().await;
+        mount_create(
+            &server,
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "120")
+                .set_body_json(json!({"error": {"code": "TooManyRequests", "message": "limit"}})),
+        )
+        .await;
+        let outcome = client(&server)
+            .await
+            .create_audit_query(&query_body(), "")
+            .await;
+        let CreateOutcome::Refused { error, retry_after } = outcome else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        assert_eq!(error.metadata(), ("TooManyRequests", 429));
+        assert_eq!(retry_after, Some(Duration::from_secs(120)));
+    }
+
+    #[tokio::test]
+    async fn a_server_error_on_create_is_an_unknown_outcome_and_not_sent_again() {
+        let server = MockServer::start().await;
+        mount_create(&server, ResponseTemplate::new(503)).await;
+        let outcome = client(&server)
+            .await
+            .create_audit_query(&query_body(), "")
+            .await;
+        assert!(
+            matches!(outcome, CreateOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_success_is_an_unknown_outcome() {
+        let server = MockServer::start().await;
+        mount_create(
+            &server,
+            ResponseTemplate::new(201).set_body_string("not json"),
+        )
+        .await;
+        let outcome = client(&server)
+            .await
+            .create_audit_query(&query_body(), "")
+            .await;
+        assert!(
+            matches!(outcome, CreateOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_that_times_out_is_an_unknown_outcome_sent_once() {
+        let server = MockServer::start().await;
+        mount_create(
+            &server,
+            ResponseTemplate::new(201)
+                .set_body_json(created_query())
+                .set_delay(Duration::from_secs(4)),
+        )
+        .await;
+        let outcome = client(&server)
+            .await
+            .create_audit_query(&query_body(), "")
+            .await;
+        let CreateOutcome::Unknown { reason } = outcome else {
+            panic!("expected an unknown outcome, got {outcome:?}");
+        };
+        assert!(reason.contains("timeout"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_sends_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let outcome = raw_client(address)
+            .create_audit_query(&query_body(), "")
+            .await;
+        assert!(matches!(outcome, CreateOutcome::NotSent(_)), "{outcome:?}");
+    }
+
+    /// The connection closes after the request arrives, with no answer. A
+    /// GET would be retried here; the create request must not be.
+    #[tokio::test]
+    async fn a_create_whose_answer_is_lost_is_sent_on_one_connection_only() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connections.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = vec![0_u8; 8192];
+                let _ = stream.read(&mut request).await;
+                drop(stream);
+            }
+        });
+        let outcome = raw_client(address)
+            .create_audit_query(&query_body(), "")
+            .await;
+        assert!(
+            matches!(outcome, CreateOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        server.abort();
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_audit_query_id_is_one_path_segment() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/security/auditLog/queries/a%2Fb"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(created_query()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let query = client(&server).await.get_audit_query("a/b").await.unwrap();
+        assert_eq!(query.id, QUERY_ID);
+        assert!(client(&server).await.get_audit_query("..").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_refused_audit_read_keeps_graphs_code_and_names_the_permission() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/security/auditLog/queries"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({"error": {"code": "Forbidden", "message": "no"}})),
+            )
+            .mount(&server)
+            .await;
+        let error = client(&server)
+            .await
+            .list_audit_queries()
+            .await
+            .unwrap_err();
+        assert_eq!(error.metadata(), ("Forbidden", 403));
+        assert!(
+            error.to_string().contains("AuditLogsQuery.Read.All"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_audit_query_is_reported_without_its_values() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/security/auditLog/queries/{QUERY_ID}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"id": QUERY_ID, "userPrincipalNameFilters": "secret.person@example.test"}),
+            ))
+            .mount(&server)
+            .await;
+        let error = client(&server)
+            .await
+            .get_audit_query(QUERY_ID)
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("detail withheld"), "{message}");
+        assert!(!message.contains("secret.person"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_query_status_still_decodes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/security/auditLog/queries/{QUERY_ID}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"id": QUERY_ID, "status": "unknownFutureValue", "recordTypeFilters": null}),
+            ))
+            .mount(&server)
+            .await;
+        let query = client(&server)
+            .await
+            .get_audit_query(QUERY_ID)
+            .await
+            .unwrap();
+        assert_eq!(query.status, "unknownFutureValue");
+        assert!(query.record_type_filters.is_empty());
     }
 }

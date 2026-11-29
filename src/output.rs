@@ -8,8 +8,8 @@ use serde_json::Value;
 use crate::error::{EntraError, Result};
 use crate::graph::ProgressSink;
 use crate::model::{
-    CompanyCount, CompanyUsage, CopilotUsage, GroupMembership, ManagedUser, ManagerSummary,
-    ReportSettings, SubscribedSku, User,
+    AuditQuery, CompanyCount, CompanyUsage, CopilotUsage, GroupMembership, ManagedUser,
+    ManagerSummary, ReportSettings, SubscribedSku, User,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,10 @@ impl OutputOptions {
 
     pub fn company_usage_json_value(&self, rows: &[CompanyUsage]) -> Result<Value> {
         self.wrapped_rows_json_value(rows, CompanyUsage::wrap_untrusted)
+    }
+
+    pub fn audit_queries_json_value(&self, rows: &[AuditQuery]) -> Result<Value> {
+        self.wrapped_rows_json_value(rows, AuditQuery::wrap_untrusted)
     }
 
     /// Builds the result envelope for rows that carry directory free text.
@@ -210,6 +214,8 @@ pub mod columns {
     pub const COPILOT_APPS: &[&str] = &["APP", "ACTIVE", "ENABLED", "ACTIVE %"];
     pub const COPILOT_TREND: &[&str] = &["DATE", "ACTIVE", "ENABLED", "PROMPTS"];
     pub const REPORT_SETTINGS: &[&str] = &["SETTING", "VALUE"];
+    pub const AUDIT_QUERY: &[&str] = &["FIELD", "VALUE"];
+    pub const AUDIT_QUERIES: &[&str] = &["ID", "NAME", "STATUS", "FROM", "TO"];
     pub const ACCOUNTS: &[&str] = &["EMAIL", "NAME", "DEFAULT", "AUDIT"];
     pub const SIGN_IN_ACTIVITY: &[&str] = &[
         "ACTIVITY",
@@ -660,7 +666,7 @@ const DEFAULT_IGNORABLE: &[(char, char)] = &[
     ('\u{E0000}', '\u{E0FFF}'),
 ];
 
-fn is_default_ignorable(character: char) -> bool {
+pub(crate) fn is_default_ignorable(character: char) -> bool {
     DEFAULT_IGNORABLE
         .iter()
         .any(|&(first, last)| (first..=last).contains(&character))
