@@ -28,6 +28,10 @@ pub const SCOPE_LICENSE_ASSIGNMENT_READ_ALL: &str = "LicenseAssignment.Read.All"
 pub const SCOPE_REPORTS_READ_ALL: &str = "Reports.Read.All";
 pub const SCOPE_REPORT_SETTINGS_READ_ALL: &str = "ReportSettings.Read.All";
 pub const SCOPE_OFFLINE_ACCESS: &str = "offline_access";
+/// The one audit permission that returns eDiscovery audit records. Each
+/// single-service `AuditLogsQuery-*` permission creates queries that succeed
+/// with no records, so only this one is requested.
+pub const SCOPE_AUDIT_LOGS_QUERY_READ_ALL: &str = "AuditLogsQuery.Read.All";
 
 const AUTHORITY_BASE: &str = "https://login.microsoftonline.com";
 const GRAPH_ME_URL: &str = "https://graph.microsoft.com/v1.0/me";
@@ -46,6 +50,62 @@ pub fn directory_scopes() -> Vec<String> {
     let mut scopes = default_scopes();
     scopes.extend([SCOPE_USER_READ_ALL, SCOPE_AUDIT_LOG_READ_ALL].map(str::to_owned));
     scopes
+}
+
+/// Exactly what the audit sign-in requests: a refresh token, the account's
+/// own profile to learn its address, and the audit permission.
+pub fn audit_scopes() -> Vec<String> {
+    [
+        SCOPE_OFFLINE_ACCESS,
+        SCOPE_USER,
+        SCOPE_AUDIT_LOGS_QUERY_READ_ALL,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Whether a scope is an audit scope: its name, after any resource prefix
+/// (`https://graph.microsoft.com/`, a resource's application id, or any
+/// other URI ending in `/`), begins with `auditlogsquery` in any case. Entra's
+/// own `AuditLog.Read.All` is not one.
+pub fn is_audit_scope(scope: &str) -> bool {
+    let name = scope.trim().rsplit('/').next().unwrap_or_default();
+    name.to_ascii_lowercase().starts_with("auditlogsquery")
+}
+
+/// The audit scopes in a scope list or space-separated scope string.
+pub fn audit_scopes_in<'a>(scopes: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    scopes
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .filter(|scope| is_audit_scope(scope))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Refuses requested scopes that include an audit scope. The everyday
+/// sign-in never asks for one, so that its credential cannot carry the
+/// audit permission.
+pub fn refuse_audit_scopes(scopes: &[String]) -> Result<()> {
+    match audit_scopes_in(scopes.iter().map(String::as_str))
+        .into_iter()
+        .next()
+    {
+        Some(scope) => Err(EntraError::AuditScopeRefused { scope }),
+        None => Ok(()),
+    }
+}
+
+/// Whether a granted scope string includes the audit permission that
+/// returns eDiscovery records.
+pub fn grants_audit_permission(scope: &str) -> bool {
+    scope.split_whitespace().any(|granted| {
+        granted
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(SCOPE_AUDIT_LOGS_QUERY_READ_ALL))
+    })
 }
 
 /// The optional permission sets a login or refresh can add to the defaults.
@@ -281,6 +341,54 @@ struct MeResponse {
     display_name: String,
 }
 
+/// How an interactive sign-in completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInFlow {
+    DeviceCode,
+    Browser,
+}
+
+/// A completed audit sign-in. It holds the refresh token only; the access
+/// token used to read the profile is dropped.
+#[derive(Clone)]
+pub struct AuditSignIn {
+    pub email: String,
+    pub display_name: String,
+    /// The scope the identity platform reported, or empty when it reported
+    /// none.
+    pub granted_scope: String,
+    pub refresh_token: String,
+}
+
+impl std::fmt::Debug for AuditSignIn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuditSignIn")
+            .field("email", &self.email)
+            .field("granted_scope", &self.granted_scope)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An access token redeemed from the audit refresh token, held in memory
+/// only, and the refresh token to store if the identity platform rotated it.
+#[derive(Clone)]
+pub struct AuditRedemption {
+    pub access_token: String,
+    pub rotated_refresh_token: Option<String>,
+    pub granted_scope: String,
+}
+
+impl std::fmt::Debug for AuditRedemption {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuditRedemption")
+            .field("rotated", &self.rotated_refresh_token.is_some())
+            .field("granted_scope", &self.granted_scope)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct Authenticator {
     store: Arc<dyn CredentialStore>,
@@ -328,7 +436,13 @@ impl Authenticator {
     }
 
     pub async fn login_device_code(&self, scopes: &[String], verbose: bool) -> Result<AccountInfo> {
+        refuse_audit_scopes(scopes)?;
         self.validate_ids()?;
+        let token = self.device_code_token(scopes, verbose).await?;
+        self.finish_login(token, scopes).await
+    }
+
+    async fn device_code_token(&self, scopes: &[String], verbose: bool) -> Result<TokenResponse> {
         let (verifier, challenge) = generate_pkce()?;
         let response = self
             .http
@@ -378,11 +492,17 @@ impl Authenticator {
             .await
             .map_err(|error| error.context("polling for token"))?;
         eprint!("\r\x1b[K");
-        self.finish_login(token, scopes).await
+        Ok(token)
     }
 
     pub async fn login_browser(&self, scopes: &[String], verbose: bool) -> Result<AccountInfo> {
+        refuse_audit_scopes(scopes)?;
         self.validate_ids()?;
+        let token = self.browser_token(scopes, verbose).await?;
+        self.finish_login(token, scopes).await
+    }
+
+    async fn browser_token(&self, scopes: &[String], verbose: bool) -> Result<TokenResponse> {
         let (verifier, challenge) = generate_pkce()?;
         let state = random_urlsafe(24)?;
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -417,10 +537,56 @@ impl Authenticator {
                     "timed out waiting for browser authentication; rerun without --browser to use device code flow",
                 )
             })??;
-        let token = self
-            .exchange_code(&code, &redirect_uri, &verifier, scopes)
-            .await?;
-        self.finish_login(token, scopes).await
+        self.exchange_code(&code, &redirect_uri, &verifier, scopes)
+            .await
+    }
+
+    /// Signs in through the audit registration with exactly the audit
+    /// scopes, and returns the result without storing anything: the audit
+    /// credential goes to the protected store, never to this
+    /// authenticator's credential store.
+    pub async fn sign_in_audit(&self, flow: SignInFlow, verbose: bool) -> Result<AuditSignIn> {
+        self.validate_ids()?;
+        let scopes = audit_scopes();
+        let token = match flow {
+            SignInFlow::DeviceCode => self.device_code_token(&scopes, verbose).await?,
+            SignInFlow::Browser => self.browser_token(&scopes, verbose).await?,
+        };
+        if token.refresh_token.is_empty() {
+            return Err(EntraError::message(
+                "no refresh token returned; ensure the offline_access scope was granted",
+            ));
+        }
+        let (email, display_name) = self.signed_in_profile(&token.access_token).await?;
+        Ok(AuditSignIn {
+            email,
+            display_name,
+            granted_scope: token.scope,
+            refresh_token: token.refresh_token,
+        })
+    }
+
+    /// Redeems an audit refresh token for an access token with the audit
+    /// scopes. Nothing is stored here.
+    pub async fn redeem_audit(
+        &self,
+        refresh_token: &str,
+        verbose: bool,
+    ) -> Result<AuditRedemption> {
+        self.validate_ids()?;
+        let scope = audit_scopes().join(" ");
+        let response = self
+            .refresh_access_token(refresh_token, Some(&scope), verbose)
+            .await
+            .map_err(|error| error.context("redeeming the audit sign-in"))?;
+        let rotated_refresh_token = (!response.refresh_token.is_empty()
+            && response.refresh_token != refresh_token)
+            .then_some(response.refresh_token);
+        Ok(AuditRedemption {
+            access_token: response.access_token,
+            rotated_refresh_token,
+            granted_scope: response.scope,
+        })
     }
 
     pub async fn access_token(&self, email: &str, verbose: bool) -> Result<String> {
@@ -443,6 +609,9 @@ impl Authenticator {
             .await
         {
             Ok(response) => {
+                // Checked here, not inside the refresh call, so the fallback
+                // to the current token below cannot swallow the refusal.
+                refuse_everyday_grant(email, &response.scope)?;
                 let refreshed = refreshed_token_data(email, &data, response, scope);
                 if let Err(error) = self.store_token(email, &refreshed) {
                     if verbose {
@@ -478,6 +647,9 @@ impl Authenticator {
         scopes: Option<&[String]>,
         verbose: bool,
     ) -> Result<TokenData> {
+        if let Some(scopes) = scopes {
+            refuse_audit_scopes(scopes)?;
+        }
         self.validate_ids()?;
         let data = self.load_token(email)?;
         let explicit_scope = scopes
@@ -489,6 +661,7 @@ impl Authenticator {
         let response = self
             .refresh_access_token(&data.refresh_token, scope, verbose)
             .await?;
+        refuse_everyday_grant(email, &response.scope)?;
         let refreshed = refreshed_token_data(email, &data, response, scope);
         self.store_token(email, &refreshed)?;
         Ok(refreshed)
@@ -658,10 +831,45 @@ impl Authenticator {
                 "no refresh token returned; ensure the offline_access scope was granted",
             ));
         }
+        let (email, display_name) = self.signed_in_profile(&token.access_token).await?;
+        refuse_everyday_grant(&email, &token.scope)?;
+        // Checked before the token is stored, so a refused address never
+        // leaves a credential with no account file to find it by.
+        account_file_path(&email)?;
+        self.store_token(
+            &email,
+            &TokenData {
+                access_token: token.access_token,
+                refresh_token: token.refresh_token,
+                expires_at: (chrono::Utc::now()
+                    + chrono::Duration::seconds(safe_expires_in(token.expires_in)))
+                .to_rfc3339(),
+                email: email.clone(),
+                scope: if token.scope.is_empty() {
+                    requested_scopes.join(" ")
+                } else {
+                    token.scope
+                },
+            },
+        )?;
+        let info = AccountInfo {
+            email,
+            display_name,
+            tenant_id: self.tenant_id.clone(),
+            client_id: self.client_id.clone(),
+            login_time: system_time_rfc3339(),
+        };
+        save_account(&info)?;
+        Ok(info)
+    }
+
+    /// The address (primary mail, else sign-in name, in lower case) and
+    /// display name of the account an access token belongs to.
+    async fn signed_in_profile(&self, access_token: &str) -> Result<(String, String)> {
         let response = self
             .http
             .get(self.graph_me_url.clone())
-            .bearer_auth(&token.access_token)
+            .bearer_auth(access_token)
             .send()
             .await?;
         let status = response.status();
@@ -684,34 +892,7 @@ impl Authenticator {
                 "profile response contained no mail or userPrincipalName",
             ));
         }
-        // Checked before the token is stored, so a refused address never
-        // leaves a credential with no account file to find it by.
-        account_file_path(&email)?;
-        self.store_token(
-            &email,
-            &TokenData {
-                access_token: token.access_token,
-                refresh_token: token.refresh_token,
-                expires_at: (chrono::Utc::now()
-                    + chrono::Duration::seconds(safe_expires_in(token.expires_in)))
-                .to_rfc3339(),
-                email: email.clone(),
-                scope: if token.scope.is_empty() {
-                    requested_scopes.join(" ")
-                } else {
-                    token.scope
-                },
-            },
-        )?;
-        let info = AccountInfo {
-            email,
-            display_name: me.display_name,
-            tenant_id: self.tenant_id.clone(),
-            client_id: self.client_id.clone(),
-            login_time: system_time_rfc3339(),
-        };
-        save_account(&info)?;
-        Ok(info)
+        Ok((email, me.display_name))
     }
 
     fn load_token(&self, email: &str) -> Result<TokenData> {
@@ -722,6 +903,7 @@ impl Authenticator {
                 "stored token data contains empty refresh token",
             ));
         }
+        refuse_everyday_grant(email, &data.scope)?;
         Ok(data)
     }
 
@@ -786,6 +968,20 @@ impl Authenticator {
             )));
         }
         Ok(())
+    }
+}
+
+/// Refuses an everyday token whose granted scope includes an audit scope.
+/// It can arrive only if the audit permission was consented on the everyday
+/// registration, because the identity platform may return every consented
+/// scope whatever the sign-in asked for.
+fn refuse_everyday_grant(email: &str, granted: &str) -> Result<()> {
+    match audit_scopes_in([granted]).into_iter().next() {
+        Some(scope) => Err(EntraError::AuditScopeInEverydayToken {
+            email: email.to_owned(),
+            scope,
+        }),
+        None => Ok(()),
     }
 }
 
@@ -1736,5 +1932,274 @@ mod tests {
         assert!(error
             .to_string()
             .contains("simulated keyring write failure"));
+    }
+
+    #[test]
+    fn audit_scopes_are_recognised_in_every_spelling() {
+        for scope in [
+            "AuditLogsQuery.Read.All",
+            "auditlogsquery.read.all",
+            "AuditLogsQuery-Exchange.Read.All",
+            "https://graph.microsoft.com/AuditLogsQuery.Read.All",
+            "HTTPS://GRAPH.MICROSOFT.COM/auditlogsquery-entra.read.all",
+            "00000003-0000-0000-c000-000000000000/AuditLogsQuery.Read.All",
+            " AuditLogsQuery.Read.All ",
+        ] {
+            assert!(is_audit_scope(scope), "{scope}");
+        }
+        for scope in [
+            SCOPE_AUDIT_LOG_READ_ALL,
+            "https://graph.microsoft.com/AuditLog.Read.All",
+            "User.Read",
+            "",
+        ] {
+            assert!(!is_audit_scope(scope), "{scope}");
+        }
+        assert!(directory_scopes()
+            .iter()
+            .all(|scope| !is_audit_scope(scope)));
+        assert_eq!(
+            audit_scopes_in(["User.Read AuditLogsQuery.Read.All", "offline_access"]),
+            ["AuditLogsQuery.Read.All"]
+        );
+    }
+
+    #[test]
+    fn requested_audit_scopes_are_refused_with_a_typed_error() {
+        let error = refuse_audit_scopes(&["User.Read".into(), "auditlogsquery.read.all".into()])
+            .unwrap_err();
+        assert_eq!(error.metadata().0, "AuditScopeRefused");
+        assert!(refuse_audit_scopes(&directory_scopes()).is_ok());
+    }
+
+    #[test]
+    fn only_the_all_services_permission_counts_as_granted() {
+        assert!(grants_audit_permission("User.Read AuditLogsQuery.Read.All"));
+        assert!(grants_audit_permission(
+            "https://graph.microsoft.com/auditlogsquery.read.all"
+        ));
+        assert!(!grants_audit_permission("AuditLogsQuery-Exchange.Read.All"));
+        assert!(!grants_audit_permission(""));
+    }
+
+    fn mock_base(server: &MockServer) -> Url {
+        Url::parse(&format!("{}/", server.uri())).unwrap()
+    }
+
+    async fn mount_device_code_sign_in(server: &MockServer, token: serde_json::Value) {
+        Mock::given(method("POST"))
+            .and(path(
+                "/00000000-0000-4000-8000-000000000009/oauth2/v2.0/devicecode",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code": "device",
+                "user_code": "USER",
+                "verification_uri": "https://example.test/device",
+                "interval": 1
+            })))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/00000000-0000-4000-8000-000000000009/oauth2/v2.0/token",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(token))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "mail": "Person@Example.test",
+                "displayName": "Person"
+            })))
+            .mount(server)
+            .await;
+    }
+
+    fn tenant_authenticator(store: Arc<MemoryStore>, base: Url) -> Authenticator {
+        Authenticator::new(
+            store,
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000009",
+        )
+        .unwrap()
+        .with_endpoints(base.clone(), base)
+    }
+
+    #[tokio::test]
+    async fn an_everyday_login_refuses_a_requested_audit_scope_before_any_request() {
+        let server = MockServer::start().await;
+        let auth = tenant_authenticator(Arc::new(MemoryStore::default()), mock_base(&server));
+        let scopes = merge_scopes(default_scopes(), &["AuditLogsQuery.Read.All".into()]);
+        let error = auth.login_device_code(&scopes, false).await.unwrap_err();
+        assert_eq!(error.metadata().0, "AuditScopeRefused");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_everyday_login_granted_an_audit_scope_stores_nothing() {
+        let server = MockServer::start().await;
+        mount_device_code_sign_in(
+            &server,
+            serde_json::json!({
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "scope": "User.Read https://graph.microsoft.com/AuditLogsQuery.Read.All"
+            }),
+        )
+        .await;
+        let store = Arc::new(MemoryStore::default());
+        let auth = tenant_authenticator(store.clone(), mock_base(&server));
+        let error = auth
+            .login_device_code(&default_scopes(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.metadata().0, "AuditScopeInEverydayToken");
+        assert!(error.to_string().contains("entra auth logout"), "{error}");
+        assert!(store.keys().is_empty(), "{:?}", store.keys());
+    }
+
+    #[tokio::test]
+    async fn an_audit_sign_in_requests_only_the_audit_scopes_and_stores_nothing() {
+        let server = MockServer::start().await;
+        mount_device_code_sign_in(
+            &server,
+            serde_json::json!({
+                "access_token": "access",
+                "refresh_token": "audit-refresh",
+                "scope": "User.Read AuditLogsQuery.Read.All"
+            }),
+        )
+        .await;
+        let store = Arc::new(MemoryStore::default());
+        let auth = tenant_authenticator(store.clone(), mock_base(&server));
+        let signed_in = auth
+            .sign_in_audit(SignInFlow::DeviceCode, false)
+            .await
+            .unwrap();
+        assert_eq!(signed_in.email, "person@example.test");
+        assert_eq!(signed_in.refresh_token, "audit-refresh");
+        assert_eq!(signed_in.granted_scope, "User.Read AuditLogsQuery.Read.All");
+        assert!(store.keys().is_empty(), "{:?}", store.keys());
+        let requests = server.received_requests().await.unwrap();
+        let device = String::from_utf8_lossy(&requests[0].body).into_owned();
+        assert!(
+            device.contains("scope=offline_access+User.Read+AuditLogsQuery.Read.All&"),
+            "{device}"
+        );
+        assert!(!format!("{signed_in:?}").contains("audit-refresh"));
+    }
+
+    #[tokio::test]
+    async fn an_audit_redemption_reports_a_rotated_refresh_token_only_when_it_changed() {
+        for (returned, rotated) in [("same", None), ("", None), ("new", Some("new"))] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(
+                    "/00000000-0000-4000-8000-000000000009/oauth2/v2.0/token",
+                ))
+                .and(body_string_contains("refresh_token=same"))
+                .and(body_string_contains("AuditLogsQuery.Read.All"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "access",
+                    "refresh_token": returned,
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let auth = tenant_authenticator(Arc::new(MemoryStore::default()), mock_base(&server));
+            let redeemed = auth.redeem_audit("same", false).await.unwrap();
+            assert_eq!(redeemed.access_token, "access");
+            assert_eq!(redeemed.rotated_refresh_token.as_deref(), rotated);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_everyday_credential_with_an_audit_scope_is_not_used() {
+        let account = "person@example.test";
+        let store = Arc::new(MemoryStore::default());
+        store
+            .set_password(
+                &token_key(account),
+                &serde_json::json!({
+                    "access_token": "usable",
+                    "refresh_token": "refresh",
+                    "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                    "email": account,
+                    "scope": "User.Read AuditLogsQuery.Read.All"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let auth =
+            Authenticator::new(store, "00000000-0000-4000-8000-000000000001", "common").unwrap();
+        let error = auth.access_token(account, false).await.unwrap_err();
+        assert_eq!(error.metadata().0, "AuditScopeInEverydayToken");
+    }
+
+    #[tokio::test]
+    async fn a_background_refresh_granted_an_audit_scope_is_refused_not_swallowed() {
+        let server = MockServer::start().await;
+        let account = "person@example.test";
+        let store = Arc::new(MemoryStore::default());
+        let original = serde_json::json!({
+            "access_token": "still-usable",
+            "refresh_token": "old-refresh",
+            "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+            "email": account,
+            "scope": "User.Read offline_access"
+        })
+        .to_string();
+        store.set_password(&token_key(account), &original).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/common/oauth2/v2.0/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "new-access",
+                "refresh_token": "new-refresh",
+                "scope": "User.Read AuditLogsQuery.Read.All"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let base = mock_base(&server);
+        let auth = Authenticator::new(
+            store.clone(),
+            "00000000-0000-4000-8000-000000000001",
+            "common",
+        )
+        .unwrap()
+        .with_endpoints(base.clone(), base);
+        let error = auth.access_token(account, false).await.unwrap_err();
+        assert_eq!(error.metadata().0, "AuditScopeInEverydayToken");
+        assert_eq!(
+            get_value(store.as_ref(), &token_key(account)).unwrap(),
+            original
+        );
+
+        let error = auth
+            .refresh(account, Some(&["User.Read".to_owned()]), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.metadata().0, "AuditScopeInEverydayToken");
+        assert_eq!(
+            get_value(store.as_ref(), &token_key(account)).unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_refresh_refuses_a_requested_audit_scope_before_any_request() {
+        let store = Arc::new(MemoryStore::default());
+        let auth =
+            Authenticator::new(store, "00000000-0000-4000-8000-000000000001", "common").unwrap();
+        let error = auth
+            .refresh(
+                "person@example.test",
+                Some(&["https://graph.microsoft.com/AuditLogsQuery.Read.All".to_owned()]),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.metadata().0, "AuditScopeRefused");
     }
 }

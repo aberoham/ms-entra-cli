@@ -17,6 +17,11 @@ pub struct Config {
     pub clients: BTreeMap<String, ClientConfig>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub timezone: String,
+    /// The audit app registration for each account that has signed in with
+    /// `auth login --audit`. It is separate from `clients` so that the
+    /// everyday sign-in never selects the audit registration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audit_clients: BTreeMap<String, ClientConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -62,6 +67,30 @@ impl Config {
             client.tenant_id = DEFAULT_TENANT_ID.to_owned();
         }
         client
+    }
+}
+
+impl Config {
+    /// The audit registration saved for an account, if it has one.
+    pub fn audit_client_for(&self, email: &str) -> Option<&ClientConfig> {
+        self.audit_clients
+            .iter()
+            .find(|(account, _)| account.eq_ignore_ascii_case(email))
+            .map(|(_, client)| client)
+    }
+
+    /// Whether any account saved this client id as its audit registration.
+    pub fn is_audit_client(&self, client_id: &str) -> bool {
+        self.audit_clients
+            .values()
+            .any(|client| client.client_id.eq_ignore_ascii_case(client_id.trim()))
+    }
+
+    /// Whether any account saved this client id as its everyday registration.
+    pub fn is_everyday_client(&self, client_id: &str) -> bool {
+        self.clients
+            .values()
+            .any(|client| client.client_id.eq_ignore_ascii_case(client_id.trim()))
     }
 }
 
@@ -174,6 +203,32 @@ mod tests {
         let config = Config::load_from(&path).unwrap();
         assert_eq!(config.default_account, "person@example.test");
         assert_eq!(config.client_for("person@example.test").client_id, "client");
+    }
+
+    #[test]
+    fn audit_clients_are_optional_and_round_trip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, br#"{"default_account":"person@example.test"}"#).unwrap();
+        let mut config = Config::load_from(&path).unwrap();
+        assert!(config.audit_clients.is_empty());
+        assert!(!serde_json::to_string(&config)
+            .unwrap()
+            .contains("audit_clients"));
+
+        config.audit_clients.insert(
+            "person@example.test".into(),
+            ClientConfig {
+                client_id: "00000000-0000-4000-8000-000000000002".into(),
+                tenant_id: "00000000-0000-4000-8000-000000000001".into(),
+            },
+        );
+        let reloaded: Config =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        let audit = reloaded.audit_client_for("Person@Example.test").unwrap();
+        assert_eq!(audit.client_id, "00000000-0000-4000-8000-000000000002");
+        assert!(reloaded.is_audit_client("00000000-0000-4000-8000-000000000002"));
+        assert!(!reloaded.is_everyday_client("00000000-0000-4000-8000-000000000002"));
     }
 
     #[cfg(unix)]

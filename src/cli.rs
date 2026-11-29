@@ -5,13 +5,20 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use clap::{error::ErrorKind, Args, Parser, Subcommand};
+use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::attributes::{
     all_properties, group_properties, AttributeGroup, ATTRIBUTE_GROUPS, SIGN_IN_ACTIVITY_GROUP,
 };
-use crate::auth::{requested_scopes, AccountInfo, Authenticator, ScopeFlags};
+use crate::audit_credential::{
+    audit_permission_warning, platform_store, remove_audit_credential, store_audit_sign_in,
+    AuditCredential, ProtectedStore,
+};
+use crate::auth::{
+    refuse_audit_scopes, requested_scopes, AccountInfo, Authenticator, ScopeFlags, SignInFlow,
+};
 use crate::config::{ClientConfig, Config, DEFAULT_TENANT_ID};
 use crate::error::{EntraError, Result};
 use crate::graph::{
@@ -337,12 +344,17 @@ Both are saved with the account, and later sign-ins reuse them.
 Without scope flags you get basic profile reads. Add --directory for \
 managers, direct reports, chains, full records and sign-in activity. \
 --lifecycle, --groups, --licences and --reports each add User.Read.All as \
-well as their own permission.",
+well as their own permission.
+
+--audit signs in through a separate audit app registration instead, for the \
+audit commands. It needs the signed macOS release build and an everyday \
+sign-in for the same account, and keeps the credential behind Touch ID.",
         after_help = "\
 Examples:
   entra auth login --client-id <application-client-id> --tenant-id <tenant-id>
   entra auth login --directory
-  entra auth login --directory --groups --browser"
+  entra auth login --directory --groups --browser
+  entra auth login --audit --audit-client-id <audit-application-client-id>"
     )]
     Login(AuthLogin),
     #[command(
@@ -361,11 +373,12 @@ Examples:
     )]
     Refresh(AuthRefresh),
     #[command(
-        about = "Remove an account's stored credentials",
+        about = "Remove an account's stored credentials, including its audit sign-in",
         after_help = "\
 Examples:
   entra auth logout
-  entra auth logout jane.doe@example.com"
+  entra auth logout jane.doe@example.com
+  entra auth logout --audit"
     )]
     Logout {
         #[arg(
@@ -374,6 +387,11 @@ Examples:
 (default: --account, else the default account)"
         )]
         email: Option<String>,
+        #[arg(
+            long,
+            help = "Remove only the account's audit sign-in, and keep its everyday sign-in"
+        )]
+        audit: bool,
     },
     #[command(
         about = "List the signed-in accounts; * marks the default",
@@ -486,6 +504,21 @@ can read usage reports (needs administrator consent and a supported role)"
         help = "Additional OAuth scope to request (repeatable)"
     )]
     scope: Vec<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["directory", "lifecycle", "groups", "licences", "reports", "scope"],
+        help = "Sign in through the separate audit app registration, for 'entra audit'. Needs \
+the signed macOS release build and Touch ID; the credential is kept behind Touch ID"
+    )]
+    audit: bool,
+    #[arg(
+        long,
+        env = "ENTRA_AUDIT_CLIENT_ID",
+        value_name = "ID",
+        help = "With --audit, the application (client) id of the audit app registration; \
+saved for later audit sign-ins"
+    )]
+    audit_client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1160,6 +1193,7 @@ async fn run_auth(
     match command {
         AuthCommand::Login(login) => run_login(cli, output, store, login).await,
         AuthCommand::Refresh(refresh) => {
+            refuse_audit_scopes(&refresh.scope)?;
             let config = Config::load().map_err(|error| error.context("loading config"))?;
             let account = select_account(cli, store.clone(), &config, None).await?;
             let email = account.email.clone();
@@ -1197,44 +1231,45 @@ async fn run_auth(
             println!("Expires: {}", sanitize(&token.expires_at));
             Ok(())
         }
-        AuthCommand::Logout { email } => {
-            let config = Config::load().map_err(|error| error.context("loading config"))?;
-            let account = select_account(cli, store.clone(), &config, email.as_deref()).await?;
-            let email = account.email;
-            let auth = Authenticator::new(store, "", DEFAULT_TENANT_ID)?;
-            auth.logout(&email)?;
-            if config.default_account.eq_ignore_ascii_case(&email) {
-                let mut config = config;
-                config.default_account = next_default_account(auth.list_accounts()?, &email);
-                config
-                    .save()
-                    .map_err(|error| error.context("saving config"))?;
-            }
-            if output.format == OutputFormat::Json {
-                let result = json!({"account": email, "signedOut": true});
-                return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?);
-            }
-            println!("Signed out {}", sanitize(&email));
-            Ok(())
+        AuthCommand::Logout { email, audit } => {
+            let protected = platform_store();
+            run_logout(
+                cli,
+                output,
+                store,
+                protected.as_ref(),
+                email.as_deref(),
+                audit,
+            )
+            .await
         }
         AuthCommand::List => {
             let auth = Authenticator::new(store, "", DEFAULT_TENANT_ID)?;
             let accounts = auth.list_accounts()?;
             let config = Config::load().map_err(|error| error.context("loading config"))?;
+            let listed: Vec<_> = accounts
+                .into_iter()
+                .map(|account| ListedAccount {
+                    audit: config.audit_client_for(&account.email).is_some(),
+                    account,
+                })
+                .collect();
             if output.format == OutputFormat::Json {
-                return write_pretty_json(
-                    io::stdout(),
-                    &output.json_value(&accounts, accounts.len())?,
-                );
+                return write_pretty_json(io::stdout(), &output.json_value(&listed, listed.len())?);
             }
-            let rows: Vec<_> = accounts
+            let rows: Vec<_> = listed
                 .iter()
-                .map(|account| {
+                .map(|listed| {
                     vec![
-                        account.email.clone(),
-                        account.display_name.clone(),
-                        if account.email == config.default_account {
+                        listed.account.email.clone(),
+                        listed.account.display_name.clone(),
+                        if listed.account.email == config.default_account {
                             "*".into()
+                        } else {
+                            String::new()
+                        },
+                        if listed.audit {
+                            "yes".into()
                         } else {
                             String::new()
                         },
@@ -1246,6 +1281,97 @@ async fn run_auth(
         AuthCommand::Status => run_auth_status(cli, output, store).await,
         #[cfg(all(target_os = "macos", feature = "keychain-selftest"))]
         AuthCommand::KeychainSelftest(selftest) => run_keychain_selftest(cli, &selftest),
+    }
+}
+
+/// One row of `auth list`: the stored account record, and whether an audit
+/// sign-in is configured for it. Both come from files, so listing never
+/// reads a credential or raises a Touch ID prompt.
+#[derive(Debug, Serialize)]
+struct ListedAccount {
+    #[serde(flatten)]
+    account: AccountInfo,
+    audit: bool,
+}
+
+/// Signs an account out. Without `--audit` it removes both credentials;
+/// with it, only the audit credential. The audit credential goes first, so
+/// a keychain refusal leaves everything as it was.
+async fn run_logout(
+    cli: &Cli,
+    output: &OutputOptions,
+    store: Arc<dyn CredentialStore>,
+    protected: &dyn ProtectedStore,
+    requested: Option<&str>,
+    audit_only: bool,
+) -> Result<()> {
+    if audit_only {
+        protected.check_entitled()?;
+    }
+    let config = Config::load().map_err(|error| error.context("loading config"))?;
+    let account = select_account(cli, store.clone(), &config, requested).await?;
+    let email = account.email;
+    let audit_removed = remove_audit_sign_in(protected, &config, &email)?;
+    let mut config = config;
+    let mut changed = config
+        .audit_clients
+        .keys()
+        .find(|account| account.eq_ignore_ascii_case(&email))
+        .cloned()
+        .and_then(|key| config.audit_clients.remove(&key))
+        .is_some();
+    if !audit_only {
+        let auth = Authenticator::new(store, "", DEFAULT_TENANT_ID)?;
+        auth.logout(&email)?;
+        if config.default_account.eq_ignore_ascii_case(&email) {
+            config.default_account = next_default_account(auth.list_accounts()?, &email);
+            changed = true;
+        }
+    }
+    if changed {
+        config
+            .save()
+            .map_err(|error| error.context("saving config"))?;
+    }
+    if output.format == OutputFormat::Json {
+        let result = json!({
+            "account": email,
+            "signedOut": !audit_only,
+            "auditSignedOut": audit_removed,
+        });
+        return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?);
+    }
+    if !audit_only {
+        println!("Signed out {}", sanitize(&email));
+    }
+    if audit_removed {
+        println!("Removed the audit sign-in for {}", sanitize(&email));
+    } else if audit_only {
+        println!("No audit sign-in was stored for {}", sanitize(&email));
+    }
+    Ok(())
+}
+
+/// Deletes the account's audit credential when this build can reach the
+/// protected store, returning whether one existed. A build that cannot, such
+/// as a source build, warns when an audit sign-in is configured, because its
+/// item stays in the keychain.
+fn remove_audit_sign_in(
+    protected: &dyn ProtectedStore,
+    config: &Config,
+    email: &str,
+) -> Result<bool> {
+    match protected.check_entitled() {
+        Ok(()) => remove_audit_credential(protected, email),
+        Err(error) => {
+            if config.audit_client_for(email).is_some() {
+                eprintln!(
+                    "warning: {}. Its stored audit sign-in, if any, stays in the keychain; remove it with the release build ('entra auth logout --audit') or in Keychain Access",
+                    sanitize(&error.to_string())
+                );
+            }
+            Ok(false)
+        }
     }
 }
 
@@ -1306,23 +1432,37 @@ async fn run_auth_status(
         .me()
         .await
         .map_err(|error| error.context(format!("token for {email} is not usable")))?;
+    // From config alone: the audit credential is never read here, so
+    // status never raises a Touch ID prompt.
+    let audit = config.audit_client_for(&email).is_some();
     if output.format != OutputFormat::Json {
         println!(
-            "Account: {}\nStatus: Authenticated as {}",
+            "Account: {}\nStatus: Authenticated as {}\nAudit sign-in: {}",
             sanitize(&email),
-            sanitize(&me.display_name)
+            sanitize(&me.display_name),
+            if audit {
+                "configured"
+            } else {
+                "not configured"
+            }
         );
         return Ok(());
     }
     write_pretty_json(
         io::stdout(),
-        &status_json(output, &me, &email, &token.expires_at)?,
+        &status_json(output, &me, &email, &token.expires_at, audit)?,
     )
 }
 
 /// The `whoami` envelope with the account address and token expiry added.
 /// `--results-only` has no envelope, so it carries only the profile.
-fn status_json(output: &OutputOptions, me: &User, email: &str, expires_at: &str) -> Result<Value> {
+fn status_json(
+    output: &OutputOptions,
+    me: &User,
+    email: &str,
+    expires_at: &str,
+    audit: bool,
+) -> Result<Value> {
     let mut value = output.user_json_value(me)?;
     if output.results_only {
         return Ok(value);
@@ -1330,6 +1470,7 @@ fn status_json(output: &OutputOptions, me: &User, email: &str, expires_at: &str)
     if let Some(envelope) = value.as_object_mut() {
         envelope.insert("account".into(), Value::from(email));
         envelope.insert("expiresAt".into(), Value::from(expires_at));
+        envelope.insert("audit".into(), Value::from(audit));
     }
     Ok(value)
 }
@@ -1368,6 +1509,15 @@ async fn run_login(
             "login is interactive and --no-input was given",
         ));
     }
+    if login.audit {
+        return run_audit_login(cli, output, store, &login).await;
+    }
+    if given_on_command_line(login.audit_client_id.as_deref(), "ENTRA_AUDIT_CLIENT_ID") {
+        return Err(EntraError::message(
+            "--audit-client-id names the audit app registration and needs --audit",
+        ));
+    }
+    refuse_audit_scopes(&login.scope)?;
     let stored = Config::load().map_err(|error| error.context("loading config"))?;
     let registration = login_registration(
         login.client_id.as_deref(),
@@ -1375,6 +1525,14 @@ async fn run_login(
         &stored,
         cli.account.as_deref(),
     )?;
+    if stored.is_audit_client(&registration.client_id) {
+        return Err(EntraError::AuditClientConflict {
+            detail: format!(
+                "app registration {} is saved as an audit registration; the everyday sign-in must use its own registration, or it could carry the audit permission",
+                sanitize(&registration.client_id)
+            ),
+        });
+    }
     let scopes = requested_scopes(
         ScopeFlags {
             directory: login.directory,
@@ -1430,6 +1588,199 @@ async fn run_login(
         println!("{note}");
     }
     Ok(())
+}
+
+/// Whether a flag that can also come from an environment variable was given
+/// on the command line. Clap reports both sources the same way, so a value
+/// equal to the variable's is taken to have come from it; repeating the
+/// variable's value on the command line changes nothing either way.
+fn given_on_command_line(value: Option<&str>, variable: &str) -> bool {
+    value.is_some_and(|value| std::env::var(variable).ok().as_deref() != Some(value))
+}
+
+/// Signs in through the audit app registration and stores the result in
+/// the protected store. Every refusal comes before the sign-in starts, so
+/// nobody completes a sign-in that cannot be stored.
+async fn run_audit_login(
+    cli: &Cli,
+    output: &OutputOptions,
+    store: Arc<dyn CredentialStore>,
+    login: &AuthLogin,
+) -> Result<()> {
+    if given_on_command_line(login.client_id.as_deref(), "ENTRA_CLIENT_ID") {
+        return Err(EntraError::message(
+            "--client-id names the everyday app registration and cannot be used with --audit; pass the audit registration with --audit-client-id",
+        ));
+    }
+    let config = Config::load().map_err(|error| error.context("loading config"))?;
+    let email = audit_login_account(
+        cli.account.as_deref(),
+        &config,
+        &crate::auth::list_accounts()?,
+    )?;
+    let registration = audit_registration(
+        login.audit_client_id.as_deref(),
+        login.tenant_id.as_deref(),
+        &config,
+        &email,
+    )?;
+    let protected = platform_store();
+    protected.check_entitled()?;
+    protected.check_biometry()?;
+    eprintln!(
+        "Signing in {} through the audit app registration {} in tenant {}",
+        sanitize(&email),
+        sanitize(&registration.client_id),
+        sanitize(&registration.tenant_id)
+    );
+    let flow = if login.browser {
+        SignInFlow::Browser
+    } else {
+        SignInFlow::DeviceCode
+    };
+    let signed_in = Authenticator::new(store, &registration.client_id, &registration.tenant_id)?
+        .sign_in_audit(flow, cli.verbose)
+        .await
+        .map_err(|error| error.context("audit login failed"))?;
+    if !signed_in.email.eq_ignore_ascii_case(&email) {
+        return Err(EntraError::AuditAccountMismatch {
+            expected: email,
+            signed_in: signed_in.email,
+        });
+    }
+    if let Some(warning) = audit_permission_warning(&signed_in.granted_scope) {
+        eprintln!("{warning}");
+    }
+    store_audit_sign_in(
+        protected.as_ref(),
+        &AuditCredential::new(
+            &email,
+            &registration.tenant_id,
+            &registration.client_id,
+            &signed_in.granted_scope,
+            &signed_in.refresh_token,
+        ),
+    )?;
+    let mut config = Config::load().map_err(|error| error.context("loading config"))?;
+    config.audit_clients.insert(email.clone(), registration);
+    config
+        .save()
+        .map_err(|error| error.context("saving config"))?;
+    if output.format == OutputFormat::Json {
+        let result = json!({"account": email, "audit": true, "scope": signed_in.granted_scope});
+        return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?);
+    }
+    println!(
+        "Audit sign-in stored for {} ({}), behind Touch ID",
+        sanitize(&signed_in.display_name),
+        sanitize(&email)
+    );
+    Ok(())
+}
+
+/// The account an audit sign-in is for: `--account` matched exactly against
+/// the stored everyday accounts, with no network call, else the default
+/// account. The audit sign-in always pairs with an existing everyday one.
+fn audit_login_account(
+    requested: Option<&str>,
+    config: &Config,
+    accounts: &[AccountInfo],
+) -> Result<String> {
+    if let Some(requested) = requested.map(str::trim) {
+        return accounts
+            .iter()
+            .find(|account| account.email.eq_ignore_ascii_case(requested))
+            .map(|account| account.email.clone())
+            .ok_or_else(|| EntraError::AuditNeedsEverydaySignIn {
+                email: requested.to_owned(),
+            });
+    }
+    ordered_accounts(accounts.to_vec(), &config.default_account)
+        .into_iter()
+        .next()
+        .map(|account| account.email)
+        .ok_or_else(|| {
+            EntraError::message(
+                "no authenticated accounts are available. Run 'entra auth login' first, then 'entra auth login --audit'",
+            )
+        })
+}
+
+/// The audit app registration for an account. The client id comes from
+/// `--audit-client-id`, else the account's saved audit registration, and
+/// never from the everyday settings. The tenant comes from `--tenant-id`,
+/// else the saved audit tenant, else the everyday sign-in's tenant, and must
+/// be a directory id: a single-tenant registration cannot sign in through
+/// `common`.
+fn audit_registration(
+    client_flag: Option<&str>,
+    tenant_flag: Option<&str>,
+    config: &Config,
+    email: &str,
+) -> Result<ClientConfig> {
+    let saved = config.audit_client_for(email);
+    let client_id = non_empty(client_flag)
+        .or_else(|| saved.and_then(|client| non_empty(Some(&client.client_id))))
+        .ok_or_else(|| {
+            EntraError::message(
+                "the audit sign-in needs its own app registration: pass --audit-client-id or set ENTRA_AUDIT_CLIENT_ID. contrib/create-entra-app.sh with AUDIT=1 creates one; see docs/auth.md",
+            )
+        })?
+        .to_owned();
+    if config.is_everyday_client(&client_id) {
+        return Err(EntraError::AuditClientConflict {
+            detail: format!(
+                "app registration {} is saved as an everyday registration; the audit sign-in needs its own registration, so that the everyday credential never carries the audit permission",
+                sanitize(&client_id)
+            ),
+        });
+    }
+    let everyday_tenant = config
+        .clients
+        .iter()
+        .find(|(account, _)| account.eq_ignore_ascii_case(email))
+        .and_then(|(_, client)| directory_tenant(&client.tenant_id));
+    let tenant_id = non_empty(tenant_flag)
+        .or_else(|| saved.and_then(|client| non_empty(Some(&client.tenant_id))))
+        .or(everyday_tenant)
+        .ok_or_else(|| {
+            EntraError::message(format!(
+                "the audit sign-in needs the directory (tenant) id, and the everyday sign-in for {} saved none; pass --tenant-id",
+                sanitize(email)
+            ))
+        })?
+        .to_owned();
+    if directory_tenant(&tenant_id).is_none() {
+        return Err(EntraError::message(format!(
+            "--tenant-id {:?} is not a directory id; the audit sign-in needs the tenant's own id, not common, organizations or consumers",
+            sanitize(&tenant_id)
+        )));
+    }
+    if let Some(everyday) =
+        everyday_tenant.filter(|everyday| !everyday.eq_ignore_ascii_case(&tenant_id))
+    {
+        return Err(EntraError::message(format!(
+            "tenant {} differs from the tenant {} of the everyday sign-in for {}; the audit sign-in must be in the same directory",
+            sanitize(&tenant_id),
+            sanitize(everyday),
+            sanitize(email)
+        )));
+    }
+    Ok(ClientConfig {
+        client_id,
+        tenant_id,
+    })
+}
+
+/// A tenant value that names one directory, rather than one of the generic
+/// authorities.
+fn directory_tenant(tenant: &str) -> Option<&str> {
+    let tenant = tenant.trim();
+    (!tenant.is_empty()
+        && !["common", "organizations", "consumers"]
+            .iter()
+            .any(|generic| tenant.eq_ignore_ascii_case(generic)))
+    .then_some(tenant)
 }
 
 /// Saves a completed sign-in's app registration, and makes the account the
@@ -2775,6 +3126,8 @@ mod tests {
         }
     }
 
+    use crate::audit_credential::test_support::MemoryProtectedStore;
+
     async fn sign_out(email: &str) {
         let cli = Cli::try_parse_from(["entra", "auth", "logout", email]).unwrap();
         let store: Arc<dyn CredentialStore> =
@@ -2785,10 +3138,228 @@ mod tests {
             store,
             AuthCommand::Logout {
                 email: Some(email.into()),
+                audit: false,
             },
         )
         .await
         .unwrap();
+    }
+
+    const AUDIT_CLIENT: &str = "00000000-0000-4000-8000-000000000003";
+    const EVERYDAY_CLIENT: &str = "00000000-0000-4000-8000-000000000002";
+    const TENANT: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn client(client_id: &str, tenant_id: &str) -> ClientConfig {
+        ClientConfig {
+            client_id: client_id.into(),
+            tenant_id: tenant_id.into(),
+        }
+    }
+
+    fn config_with_everyday(email: &str, tenant_id: &str) -> Config {
+        let mut config = Config::default();
+        config
+            .clients
+            .insert(email.into(), client(EVERYDAY_CLIENT, tenant_id));
+        config
+    }
+
+    #[test]
+    fn the_audit_registration_never_comes_from_the_everyday_settings() {
+        let email = "amy@example.test";
+        let config = config_with_everyday(email, TENANT);
+        let error = audit_registration(None, None, &config, email).unwrap_err();
+        assert!(error.to_string().contains("--audit-client-id"), "{error}");
+
+        let chosen = audit_registration(Some(AUDIT_CLIENT), None, &config, email).unwrap();
+        assert_eq!(chosen.client_id, AUDIT_CLIENT);
+        assert_eq!(chosen.tenant_id, TENANT);
+
+        let mut saved = config.clone();
+        saved
+            .audit_clients
+            .insert(email.into(), client(AUDIT_CLIENT, TENANT));
+        let reused = audit_registration(None, None, &saved, email).unwrap();
+        assert_eq!(reused.client_id, AUDIT_CLIENT);
+
+        let error = audit_registration(Some(EVERYDAY_CLIENT), None, &config, email).unwrap_err();
+        assert_eq!(error.metadata().0, "AuditClientConflict");
+    }
+
+    #[test]
+    fn the_audit_tenant_must_be_one_directory_and_match_the_everyday_one() {
+        let email = "amy@example.test";
+        let generic = config_with_everyday(email, "common");
+        let error = audit_registration(Some(AUDIT_CLIENT), None, &generic, email).unwrap_err();
+        assert!(error.to_string().contains("--tenant-id"), "{error}");
+        let chosen = audit_registration(Some(AUDIT_CLIENT), Some(TENANT), &generic, email).unwrap();
+        assert_eq!(chosen.tenant_id, TENANT);
+
+        let config = config_with_everyday(email, TENANT);
+        for tenant in ["common", "Organizations", "consumers"] {
+            let error =
+                audit_registration(Some(AUDIT_CLIENT), Some(tenant), &config, email).unwrap_err();
+            assert!(error.to_string().contains("not a directory id"), "{error}");
+        }
+        let error = audit_registration(
+            Some(AUDIT_CLIENT),
+            Some("00000000-0000-4000-8000-000000000099"),
+            &config,
+            email,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("same directory"), "{error}");
+    }
+
+    #[test]
+    fn the_audit_account_is_an_exact_stored_address_or_the_default() {
+        let accounts = [account("amy@example.test"), account("bob@example.test")];
+        let config = Config {
+            default_account: "bob@example.test".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            audit_login_account(Some(" AMY@example.test "), &config, &accounts).unwrap(),
+            "amy@example.test"
+        );
+        assert_eq!(
+            audit_login_account(None, &config, &accounts).unwrap(),
+            "bob@example.test"
+        );
+        let error = audit_login_account(Some("amy"), &config, &accounts).unwrap_err();
+        assert_eq!(error.metadata().0, "AuditNeedsEverydaySignIn");
+        let error = audit_login_account(None, &config, &[]).unwrap_err();
+        assert!(error.to_string().contains("'entra auth login'"), "{error}");
+    }
+
+    #[test]
+    fn a_value_equal_to_its_environment_variable_did_not_come_from_the_command_line() {
+        let variable = "ENTRA_TEST_GIVEN_ON_COMMAND_LINE";
+        std::env::remove_var(variable);
+        assert!(given_on_command_line(Some("value"), variable));
+        assert!(!given_on_command_line(None, variable));
+        std::env::set_var(variable, "value");
+        assert!(!given_on_command_line(Some("value"), variable));
+        assert!(given_on_command_line(Some("other"), variable));
+        std::env::remove_var(variable);
+    }
+
+    fn save_audit_client(email: &str) {
+        let mut config = Config::load().unwrap();
+        config
+            .audit_clients
+            .insert(email.into(), client(AUDIT_CLIENT, TENANT));
+        config.save().unwrap();
+    }
+
+    fn protected_with_item(email: &str) -> MemoryProtectedStore {
+        let protected = MemoryProtectedStore::entitled();
+        store_audit_sign_in(
+            &protected,
+            &AuditCredential::new(email, TENANT, AUDIT_CLIENT, "", "refresh"),
+        )
+        .unwrap();
+        protected
+    }
+
+    async fn logout_with(
+        protected: &MemoryProtectedStore,
+        email: &str,
+        audit_only: bool,
+    ) -> Result<()> {
+        let cli = Cli::try_parse_from(["entra", "auth", "logout", email]).unwrap();
+        let store: Arc<dyn CredentialStore> =
+            Arc::new(crate::secrets::test_support::MemoryStore::default());
+        run_logout(
+            &cli,
+            &json_output(false),
+            store,
+            protected,
+            Some(email),
+            audit_only,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn logout_removes_both_sign_ins() {
+        let _config = ConfigDir::new(&["amy@example.test"], "amy@example.test");
+        save_audit_client("amy@example.test");
+        let protected = protected_with_item("amy@example.test");
+        logout_with(&protected, "amy@example.test", false)
+            .await
+            .unwrap();
+        assert!(protected.items.borrow().is_empty());
+        let config = Config::load().unwrap();
+        assert!(config.audit_clients.is_empty());
+        assert!(crate::auth::list_accounts().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn logout_audit_removes_only_the_audit_sign_in() {
+        let _config = ConfigDir::new(&["amy@example.test"], "amy@example.test");
+        save_audit_client("amy@example.test");
+        let protected = protected_with_item("amy@example.test");
+        logout_with(&protected, "amy@example.test", true)
+            .await
+            .unwrap();
+        assert!(protected.items.borrow().is_empty());
+        let config = Config::load().unwrap();
+        assert!(config.audit_clients.is_empty());
+        assert_eq!(config.default_account, "amy@example.test");
+        assert_eq!(crate::auth::list_accounts().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn logout_deletes_an_audit_item_even_without_a_config_entry() {
+        let _config = ConfigDir::new(&["amy@example.test"], "amy@example.test");
+        let protected = protected_with_item("amy@example.test");
+        logout_with(&protected, "amy@example.test", false)
+            .await
+            .unwrap();
+        assert!(protected.items.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn logout_on_a_build_without_the_keychain_still_signs_out_the_everyday_account() {
+        let _config = ConfigDir::new(&["amy@example.test"], "amy@example.test");
+        save_audit_client("amy@example.test");
+        let protected = MemoryProtectedStore {
+            entitled: Some("a source build".into()),
+            ..MemoryProtectedStore::default()
+        };
+        logout_with(&protected, "amy@example.test", false)
+            .await
+            .unwrap();
+        assert!(Config::load().unwrap().audit_clients.is_empty());
+        assert!(crate::auth::list_accounts().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn logout_audit_on_a_build_without_the_keychain_changes_nothing() {
+        let _config = ConfigDir::new(&["amy@example.test"], "amy@example.test");
+        save_audit_client("amy@example.test");
+        let protected = MemoryProtectedStore {
+            entitled: Some("a source build".into()),
+            ..MemoryProtectedStore::default()
+        };
+        let error = logout_with(&protected, "amy@example.test", true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.metadata().0, "ProtectedStoreUnavailable");
+        assert_eq!(Config::load().unwrap().audit_clients.len(), 1);
+    }
+
+    #[test]
+    fn listed_accounts_add_the_audit_flag_to_the_account_record() {
+        let listed = ListedAccount {
+            account: account("amy@example.test"),
+            audit: true,
+        };
+        let value = serde_json::to_value(&listed).unwrap();
+        assert_eq!(value["email"], "amy@example.test");
+        assert_eq!(value["display_name"], "Test Account");
+        assert_eq!(value["audit"], true);
     }
 
     #[tokio::test]
@@ -5322,15 +5893,19 @@ mod tests {
             ..User::default()
         };
         let expiry = "2026-11-07T14:00:00Z";
-        let enveloped = status_json(&json_output(false), &me, "alex@example.test", expiry).unwrap();
+        let enveloped =
+            status_json(&json_output(false), &me, "alex@example.test", expiry, true).unwrap();
         assert_eq!(enveloped["account"], "alex@example.test");
+        assert_eq!(enveloped["audit"], true);
         assert_eq!(enveloped["expiresAt"], expiry);
         assert_eq!(enveloped["count"], 1);
         assert_eq!(enveloped["results"]["displayName"], "Alex Smith");
 
-        let bare = status_json(&json_output(true), &me, "alex@example.test", expiry).unwrap();
+        let bare =
+            status_json(&json_output(true), &me, "alex@example.test", expiry, false).unwrap();
         assert_eq!(bare["displayName"], "Alex Smith");
         assert!(bare.get("account").is_none() && bare.get("expiresAt").is_none());
+        assert!(bare.get("audit").is_none());
     }
 
     #[test]

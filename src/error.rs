@@ -86,6 +86,35 @@ pub enum EntraError {
         source: std::io::Error,
     },
 
+    #[error(
+        "{scope:?} is an audit scope, which only 'entra auth login --audit' requests, through its own app registration. Leave it out of --scope"
+    )]
+    AuditScopeRefused { scope: String },
+
+    #[error("{detail}")]
+    AuditClientConflict { detail: String },
+
+    #[error(
+        "the everyday credential for {email} carries the audit scope {scope:?}, so entra will not store or use it. Remove the audit permission and its consent from the everyday app registration, then run 'entra auth logout' and 'entra auth login'; docs/troubleshooting.md gives the steps"
+    )]
+    AuditScopeInEverydayToken { email: String, scope: String },
+
+    #[error(
+        "{email} has no everyday sign-in. Run 'entra auth login' for that account first, then 'entra auth login --audit'"
+    )]
+    AuditNeedsEverydaySignIn { email: String },
+
+    #[error(
+        "the audit sign-in was completed as {signed_in}, not {expected}; nothing was stored. Sign in as {expected}, or choose the other account with --account"
+    )]
+    AuditAccountMismatch { expected: String, signed_in: String },
+
+    #[error("the audit sign-in is not available here: {reason}")]
+    ProtectedStoreUnavailable { reason: String },
+
+    #[error("{}", protected_message(*.kind, *.status))]
+    Protected { kind: ProtectedFailure, status: i32 },
+
     #[error("{context}: {source}")]
     Context {
         context: String,
@@ -109,7 +138,75 @@ pub enum EntraError {
     Keyring(#[from] keyring::Error),
 }
 
+/// Why the protected keychain refused an operation on the audit credential.
+/// Only outcomes observed on a Mac get their own kind; every other status is
+/// `Refused`, with its number kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedFailure {
+    /// The person cancelled the Touch ID prompt (`-128`).
+    Cancelled,
+    /// No audit credential is stored for the account (`-25300`).
+    NotFound,
+    /// The keychain refused the access group (`-34018`): this copy is not the
+    /// signed release build.
+    MissingEntitlement,
+    /// Touch ID cannot be used now: no sensor, none enrolled, or locked out.
+    BiometryUnavailable,
+    /// Any other keychain status, including no desktop session (SSH) and a
+    /// changed set of enrolled fingers.
+    Refused,
+}
+
+impl ProtectedFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Cancelled => "ProtectedCredentialCancelled",
+            Self::NotFound => "ProtectedCredentialNotFound",
+            Self::MissingEntitlement => "ProtectedCredentialMissingEntitlement",
+            Self::BiometryUnavailable => "ProtectedCredentialBiometryUnavailable",
+            Self::Refused => "ProtectedCredentialRefused",
+        }
+    }
+
+    /// The kind for a keychain status.
+    pub fn from_status(status: i32) -> Self {
+        match status {
+            -128 => Self::Cancelled,
+            -25300 => Self::NotFound,
+            -34018 => Self::MissingEntitlement,
+            _ => Self::Refused,
+        }
+    }
+}
+
+fn protected_message(kind: ProtectedFailure, status: i32) -> String {
+    match kind {
+        ProtectedFailure::Cancelled => {
+            "the Touch ID prompt for the audit credential was cancelled; nothing was read".into()
+        }
+        ProtectedFailure::NotFound => {
+            "no audit credential is stored for this account; run 'entra auth login --audit'".into()
+        }
+        ProtectedFailure::MissingEntitlement => format!(
+            "the keychain refused this copy of entra access to the audit credential (OSStatus {status}). Only the signed release build can use it; a locally built or re-signed copy cannot"
+        ),
+        ProtectedFailure::BiometryUnavailable => {
+            "Touch ID is not available: it needs a Mac with a Touch ID sensor in reach, at least one enrolled finger, and no lockout. Unlock Touch ID with the login password, or use a Mac with a sensor".into()
+        }
+        ProtectedFailure::Refused => format!(
+            "the keychain refused the audit credential (OSStatus {status}). It needs Touch ID in a logged-in desktop session on this Mac, not SSH. If the enrolled fingers changed, the credential is no longer readable; run 'entra auth login --audit'"
+        ),
+    }
+}
+
 impl EntraError {
+    pub fn protected(status: i32) -> Self {
+        Self::Protected {
+            kind: ProtectedFailure::from_status(status),
+            status,
+        }
+    }
+
     pub fn message(value: impl Into<String>) -> Self {
         Self::Message(value.into())
     }
@@ -250,6 +347,13 @@ impl EntraError {
             Self::InexactName { .. } => ("InexactNameMatch", 0),
             Self::CredentialLockBusy { .. } => ("CredentialLockBusy", 0),
             Self::CredentialLockFailed { .. } => ("CredentialLockFailed", 0),
+            Self::AuditScopeRefused { .. } => ("AuditScopeRefused", 0),
+            Self::AuditClientConflict { .. } => ("AuditClientConflict", 0),
+            Self::AuditScopeInEverydayToken { .. } => ("AuditScopeInEverydayToken", 0),
+            Self::AuditNeedsEverydaySignIn { .. } => ("AuditNeedsEverydaySignIn", 0),
+            Self::AuditAccountMismatch { .. } => ("AuditAccountMismatch", 0),
+            Self::ProtectedStoreUnavailable { .. } => ("ProtectedStoreUnavailable", 0),
+            Self::Protected { kind, .. } => (kind.code(), 0),
             Self::Graph { status, code, .. } => {
                 if code.eq_ignore_ascii_case("Request_ResourceNotFound") {
                     ("ResourceNotFound", *status)

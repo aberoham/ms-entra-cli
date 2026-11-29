@@ -16,6 +16,7 @@ const MAX_CHUNKS: usize = 128;
 // short unless another process has stopped part way through one.
 const LOCK_FILE: &str = "credentials.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(10);
+const AUDIT_LOCK_WAIT: Duration = Duration::from_secs(120);
 const LOCK_POLL: Duration = Duration::from_millis(25);
 
 /// Windows Credential Manager limits one credential blob to 2560 bytes. Graph
@@ -226,11 +227,27 @@ fn lock_when_chunked(
 /// credential store, and two processes guarding the same credentials must
 /// always meet at the same lock.
 fn credential_lock_path() -> Result<std::path::PathBuf> {
+    lock_path(LOCK_FILE)
+}
+
+/// The lock that serialises reading, redeeming and updating one account's
+/// audit credential, and its removal by `auth logout`. A Touch ID prompt can
+/// keep it held for as long as the person takes to answer, so its wait is
+/// longer than the everyday lock's. The address is hashed so that it does
+/// not appear in a file name.
+pub fn audit_lock(email: &str) -> Result<CredentialLock> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(email.trim().to_ascii_lowercase().as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    CredentialLock::acquire(&lock_path(&format!("audit-{hex}.lock"))?, AUDIT_LOCK_WAIT)
+}
+
+fn lock_path(name: &str) -> Result<std::path::PathBuf> {
     dirs::data_local_dir()
-        .map(|root| root.join("entra").join(LOCK_FILE))
+        .map(|root| root.join("entra").join(name))
         .ok_or_else(|| EntraError::CredentialLockFailed {
             action: "find the folder for",
-            path: LOCK_FILE.to_owned(),
+            path: name.to_owned(),
             source: std::io::Error::other(
                 "this account has no local application data folder; check that the account running entra has a loaded user profile and that its AppData\\Local folder exists and is writable",
             ),
