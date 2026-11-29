@@ -65,20 +65,42 @@ set -f
 # create applications; admin consent additionally needs Cloud
 # Application Administrator, Application Administrator or a higher role.
 
+# entra_config_dir prints the directory that holds entra's config.json.
+entra_config_dir() {
+  if [ -n "${ENTRA_CONFIG_DIR:-}" ]; then
+    printf '%s\n' "$ENTRA_CONFIG_DIR"
+  elif [ "$(uname -s)" = Darwin ]; then
+    printf '%s\n' "$HOME/Library/Application Support/entra"
+  else
+    printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/entra"
+  fi
+}
+
+# saved_everyday_clients prints every everyday client_id entra saved, for any
+# account, from config.json and the account files.
+saved_everyday_clients() {
+  local dir
+  dir="$(entra_config_dir)"
+  command -v jq >/dev/null 2>&1 || return 0
+  [ -f "$dir/config.json" ] && jq -r '(.clients // {})[] | .client_id // empty' "$dir/config.json"
+  # The script runs with set -f; this one glob needs expansion.
+  set +f
+  local files=("$dir"/accounts/*.json)
+  set -f
+  local file
+  for file in "${files[@]}"; do
+    [ -f "$file" ] && jq -r '.client_id // empty' "$file"
+  done
+  return 0
+}
+
 # saved_registration prints a client_id or tenant_id that entra saved for
 # ENTRA_ACCOUNT, else for the default account, or nothing. The first argument
 # is the section: clients for the everyday sign-in, audit_clients for the
 # audit one.
 saved_registration() {
-  local dir file
-  if [ -n "${ENTRA_CONFIG_DIR:-}" ]; then
-    dir="$ENTRA_CONFIG_DIR"
-  elif [ "$(uname -s)" = Darwin ]; then
-    dir="$HOME/Library/Application Support/entra"
-  else
-    dir="${XDG_CONFIG_HOME:-$HOME/.config}/entra"
-  fi
-  file="$dir/config.json"
+  local file
+  file="$(entra_config_dir)/config.json"
   [ -f "$file" ] && command -v jq >/dev/null 2>&1 || return 0
   jq -r --arg section "$1" --arg field "$2" --arg account "${ENTRA_ACCOUNT:-}" '
     (if $account != "" then $account else (.default_account // "") end) as $who
@@ -143,13 +165,47 @@ with_retries() {
   done
 }
 
-# principal_grant prints the id and scope of the per-user consent grant that
-# the audit service principal holds for one user, or nothing.
+# require_guid stops the script unless a value read from the directory is a
+# GUID, because it is placed into request bodies, filters and queries.
+require_guid() {
+  if ! [[ "$2" =~ $uuid_pattern ]]; then
+    echo "error: $1 '$2' is not a GUID" >&2
+    exit 1
+  fi
+}
+
+# graph_scan prints, for every page of a Microsoft Graph list, what a JMESPath
+# expression returns for that page, following @odata.nextLink to the end. A
+# next link off graph.microsoft.com stops the script.
+graph_scan() {
+  local url="$1" expression="$2"
+  while [ -n "$url" ]; do
+    az rest --method GET --url "$url" --query "$expression" -o tsv --only-show-errors
+    url=$(az rest --method GET --url "$url" --query '"@odata.nextLink"' -o tsv --only-show-errors)
+    [ "$url" = None ] && url=""
+    if [ -n "$url" ] && [[ "$url" != https://graph.microsoft.com/* ]]; then
+      echo "error: Graph returned a next link off graph.microsoft.com" >&2
+      exit 1
+    fi
+  done
+}
+
+# graph_count sums, over every page of a Graph list, the entries of `value`
+# that a JMESPath filter selects.
+graph_count() {
+  graph_scan "$1" "length(value[?$2])" | awk '{ total += $1 } END { print total + 0 }'
+}
+
+audit_grants_url() {
+  printf '%s' "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$AUDIT_SP_ID'"
+}
+
+# principal_grant prints the id of the per-user consent grant that the audit
+# service principal holds for one user, a space, and its scope; or nothing.
 principal_grant() {
-  az rest --method GET \
-    --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$AUDIT_SP_ID'" \
-    --query "value[?consentType=='Principal' && principalId=='$1' && resourceId=='$GRAPH_SP_ID'] | [0].[id, scope]" \
-    -o tsv --only-show-errors
+  graph_scan "$(audit_grants_url)" \
+    "value[?consentType=='Principal' && principalId=='$1' && resourceId=='$GRAPH_SP_ID'].join(' ', [id, scope])" |
+    sed -n 1p
 }
 
 audit_mode() {
@@ -186,16 +242,22 @@ audit_mode() {
       echo "error: the audit client id '$audit_client' is not a GUID" >&2
       exit 1
     fi
-    if ! az ad app show --id "$audit_client" --query appId -o tsv >/dev/null 2>&1; then
+    # The lookup also accepts an application object id; keep the canonical
+    # application (client) id it returns, which is what entra saves.
+    if ! found=$(az ad app show --id "$audit_client" --query appId -o tsv 2>/dev/null); then
       echo "error: no app registration '$audit_client' in tenant $TENANT_ID." >&2
       exit 1
     fi
+    require_guid "application (client) id" "$found"
+    audit_client="$found"
     app_exists=true
   fi
 
   # The audit registration must never be the everyday one, whichever way
   # either was chosen.
-  for everyday in "${CLIENT_ID:-}" "${ENTRA_CLIENT_ID:-}" "$(saved_registration clients client_id)"; do
+  local everyday_clients
+  everyday_clients=$(saved_everyday_clients)
+  for everyday in "${CLIENT_ID:-}" "${ENTRA_CLIENT_ID:-}" $everyday_clients; do
     if same_id "$audit_client" "$everyday"; then
       echo "error: the audit registration $audit_client is also the everyday registration." >&2
       echo "The audit sign-in needs its own registration; unset AUDIT_CLIENT_ID to create one." >&2
@@ -204,6 +266,7 @@ audit_mode() {
   done
 
   GRAPH_SP_ID=$(az ad sp show --id "$GRAPH_SP" --query id -o tsv)
+  require_guid "Microsoft Graph service principal id" "$GRAPH_SP_ID"
   local wanted_ids=() scope perm_id
   for scope in $AUDIT_SCOPES; do
     perm_id=$(az ad sp show --id "$GRAPH_SP" \
@@ -239,14 +302,16 @@ audit_mode() {
     for perm_id in "${wanted_ids[@]}"; do
       printf '%s\n' "$held" | grep -qiF -- "$perm_id" || missing_ids+=("$perm_id")
     done
-    AUDIT_SP_ID=$(az ad sp list --filter "appId eq '$audit_client'" --query "[0].id" -o tsv 2>/dev/null || true)
+    # A failed lookup stops the script: treating it as "no service
+    # principal" would skip the tenant-wide consent check below.
+    if ! AUDIT_SP_ID=$(az ad sp list --filter "appId eq '$audit_client'" --query "[0].id" -o tsv); then
+      echo "error: could not look up the service principal of $audit_client" >&2
+      exit 1
+    fi
     [ "$AUDIT_SP_ID" = None ] && AUDIT_SP_ID=""
     if [ -n "$AUDIT_SP_ID" ]; then
-      local tenant_wide
-      tenant_wide=$(az rest --method GET \
-        --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$AUDIT_SP_ID'" \
-        --query "length(value[?consentType=='AllPrincipals'])" -o tsv --only-show-errors)
-      if [ "$tenant_wide" != 0 ]; then
+      require_guid "audit service principal id" "$AUDIT_SP_ID"
+      if [ "$(graph_count "$(audit_grants_url)" "consentType=='AllPrincipals'")" != 0 ]; then
         echo "error: registration $audit_client has tenant-wide (AllPrincipals) consent. Audit mode" >&2
         echo "consents per user only; revoke that grant first, or use a new registration." >&2
         exit 1
@@ -294,6 +359,7 @@ audit_mode() {
       --public-client-redirect-uris "http://localhost/callback" \
       --is-fallback-public-client true \
       --query appId -o tsv)
+    require_guid "new application (client) id" "$audit_client"
     echo "    appId: $audit_client"
   fi
   if [ "${#missing_ids[@]}" -gt 0 ]; then
@@ -306,6 +372,7 @@ audit_mode() {
   if [ -z "$AUDIT_SP_ID" ]; then
     echo "==> Creating service principal"
     AUDIT_SP_ID=$(az ad sp create --id "$audit_client" --query id -o tsv)
+    require_guid "new audit service principal id" "$AUDIT_SP_ID"
   fi
   # Assignment is required before any consent exists, so an interrupted run
   # cannot leave a consented app that anyone in the tenant may use.
@@ -318,12 +385,16 @@ audit_mode() {
     echo "==> ${user_names[$index]}: assignment and per-user consent"
     with_retries assign_principal_to "$AUDIT_SP_ID" "$user_id"
     grant=$(principal_grant "$user_id")
-    grant_id=$(printf '%s' "$grant" | cut -f1)
+    grant_id="${grant%% *}"
     if [ -z "$grant_id" ]; then
       with_retries az rest --method POST --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants" \
         --body "{\"clientId\":\"$AUDIT_SP_ID\",\"consentType\":\"Principal\",\"principalId\":\"$user_id\",\"resourceId\":\"$GRAPH_SP_ID\",\"scope\":\"$AUDIT_SCOPES\"}" \
         --only-show-errors >/dev/null
-    elif ! same_scope_set "$(printf '%s' "$grant" | cut -f2)" "$AUDIT_SCOPES"; then
+    elif ! same_scope_set "${grant#* }" "$AUDIT_SCOPES"; then
+      if [[ "$grant_id" =~ [^A-Za-z0-9_-] ]]; then
+        echo "error: unexpected grant id '$grant_id'" >&2
+        exit 1
+      fi
       az rest --method PATCH --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants/$grant_id" \
         --body "{\"scope\":\"$AUDIT_SCOPES\"}" --only-show-errors >/dev/null
     fi
@@ -338,22 +409,20 @@ audit_mode() {
   fi
   for index in "${!user_ids[@]}"; do
     user_id="${user_ids[$index]}"
-    assigned=$(az rest --method GET \
-      --url "https://graph.microsoft.com/v1.0/servicePrincipals/$AUDIT_SP_ID/appRoleAssignedTo" \
-      --query "length(value[?principalId=='$user_id'])" -o tsv --only-show-errors)
+    assigned=$(graph_count \
+      "https://graph.microsoft.com/v1.0/servicePrincipals/$AUDIT_SP_ID/appRoleAssignedTo" \
+      "principalId=='$user_id'")
     grant=$(principal_grant "$user_id")
     if [ "$assigned" = 0 ]; then
       echo "    FAILED: ${user_names[$index]} is not assigned" >&2
       failed=1
     fi
-    if ! same_scope_set "$(printf '%s' "$grant" | cut -f2)" "$AUDIT_SCOPES"; then
+    if [ -z "$grant" ] || ! same_scope_set "${grant#* }" "$AUDIT_SCOPES"; then
       echo "    FAILED: ${user_names[$index]} has no per-user grant of exactly $AUDIT_SCOPES" >&2
       failed=1
     fi
   done
-  if [ "$(az rest --method GET \
-    --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$AUDIT_SP_ID'" \
-    --query "length(value[?consentType=='AllPrincipals'])" -o tsv --only-show-errors)" != 0 ]; then
+  if [ "$(graph_count "$(audit_grants_url)" "consentType=='AllPrincipals'")" != 0 ]; then
     echo "    FAILED: the registration has tenant-wide consent" >&2
     failed=1
   fi
