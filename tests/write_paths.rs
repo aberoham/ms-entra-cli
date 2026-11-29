@@ -130,8 +130,11 @@ fn rust_files(root: &Path, directory: &Path, found: &mut Vec<String>) {
     }
 }
 
+/// A source file with line feeds only: a Windows checkout may have CRLF.
 fn source(name: &str) -> String {
-    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name)).unwrap()
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name))
+        .unwrap()
+        .replace("\r\n", "\n")
 }
 
 #[test]
