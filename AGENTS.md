@@ -40,6 +40,10 @@ cargo build --release
 - `src/auth.rs` implements device-code and browser authorization-code login,
   refresh, account metadata and the compatibility format for existing tokens.
 - `src/secrets.rs` stores refresh tokens in the operating-system keyring.
+- `src/protected.rs`, macOS only and compiled only with the
+  `keychain-selftest` cargo feature, reads the signature's entitlements and
+  implements `auth keychain-selftest` against the data protection keychain.
+  Pre-release builds enable the feature; stable builds must not.
 - `src/config.rs` stores non-secret account/app metadata as the existing JSON
   format under the platform config directory.
 - `src/output.rs` implements table, plain TSV, JSON envelopes, field selection,
@@ -51,7 +55,8 @@ cargo build --release
 - `.github/workflows/ci.yml` runs formatting, lint and tests on Linux, macOS
   and Windows. `.github/workflows/release.yml` builds the release archives
   when a `v*` tag is pushed; the tag must equal `v` plus the `Cargo.toml`
-  version. The Homebrew formula lives in the separate `aberoham/homebrew-tap`
+  version. macOS archives hold a signed `Entra.app` bundle and a relative
+  `bin/entra` link into it; `docs/macos-signing.md` explains why. The Homebrew formula lives in the separate `aberoham/homebrew-tap`
   repository, which reads new releases by itself.
 - `docs/` and the root `SKILL.md` describe the shipped command contract.
 

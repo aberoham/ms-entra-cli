@@ -247,7 +247,8 @@ codesign -dv "$(realpath "$(brew --prefix)/bin/entra")"
 
 A signed release shows `TeamIdentifier=2VLHJGU477`. **Do not run
 `contrib/resign.sh` on it**: that replaces the Developer ID signature, and the
-prompts return on every upgrade.
+prompts return on every upgrade. It also removes the release entitlements, so
+that copy can no longer use the Touch ID protected keychain.
 
 `cargo build` still produces an ad-hoc-signed binary whose identity changes
 with every build. For source builds, `contrib/resign.sh` explains how to create

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Ship the macOS release inside a signed and notarized app bundle, `Entra.app`, with `bin/entra` as a relative link to the executable inside it. The bundle carries a provisioning profile and keychain entitlements, which a later release needs to keep a sign-in behind Touch ID. Linux and Windows archives are unchanged.
+- Add `entra auth keychain-selftest` to pre-release builds only, to check on a Mac that the signed bundle can use the Touch ID protected keychain.
+
 ## v0.6.0 - 2026-11-14
 
 - Name the next enabled manager on every row of `entra user disabled-manager` and `entra user list --disabled-manager`. It is the first enabled account above the disabled manager in the reporting line, offered as a suggestion for whom those people could report to instead. Table and `--plain` output add `NEXT ENABLED MANAGER` and `NEXT ENABLED SIGN-IN NAME` columns after the existing columns, and `--json` adds a `nextEnabledManager` object. `nextEnabledManager` is `null` when the reporting line ends with no manager, loops, reaches a manager whose `accountEnabled` state Microsoft Graph omits, leads back to the person on that row, or walks ten levels without finding an enabled account. Resolving suggestions makes extra manager reads after the directory listing, and the command exits with an error without printing rows if any of those reads fails or if Microsoft Graph returns a manager without an `id`.

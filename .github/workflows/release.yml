@@ -87,6 +87,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.ref_name }}
       TARGET: ${{ matrix.target }}
+      PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
     # No build cache: a release artifact must not depend on state that an
     # earlier, less trusted workflow run could have written.
     steps:
@@ -115,9 +116,17 @@ jobs:
           echo "ENTRA_BUILD_COMMIT=${GITHUB_SHA}" >>"$GITHUB_ENV"
           echo "ENTRA_BUILD_DATE=$(git log -1 --format=%cI)" >>"$GITHUB_ENV"
 
+      # Pre-releases carry the keychain self-test, which a person runs on a
+      # Mac to check the signed bundle. A stable release never does.
       - name: Build
         shell: bash
-        run: cargo build --release --locked --target "$TARGET"
+        run: |
+          set -euo pipefail
+          features=()
+          if [[ "$PRERELEASE" == true ]]; then
+            features=(--features keychain-selftest)
+          fi
+          cargo build --release --locked --target "$TARGET" ${features[@]+"${features[@]}"}
 
       - name: Package (unix)
         if: matrix.archive == 'tar.gz'
@@ -126,7 +135,16 @@ jobs:
           set -euo pipefail
           package="entra-${RELEASE_TAG}-${TARGET}"
           mkdir -p "dist/${package}/bin" "dist/${package}/share/doc/entra/contrib"
-          cp "target/${TARGET}/release/entra" "dist/${package}/bin/entra"
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            # The protected keychain needs entitlements that a provisioning
+            # profile authorises, and only a bundle can carry the profile.
+            # The signing job adds Info.plist and the profile.
+            mkdir -p "dist/${package}/Entra.app/Contents/MacOS"
+            cp "target/${TARGET}/release/entra" "dist/${package}/Entra.app/Contents/MacOS/entra"
+            ln -s ../Entra.app/Contents/MacOS/entra "dist/${package}/bin/entra"
+          else
+            cp "target/${TARGET}/release/entra" "dist/${package}/bin/entra"
+          fi
           cp README.md LICENSE NOTICE "dist/${package}/share/doc/entra/"
           cp -R docs "dist/${package}/share/doc/entra/docs"
           # For source builds. Signed releases must not be re-signed; see
@@ -158,6 +176,14 @@ jobs:
           tar xzf "${package}.tar.gz" -C smoke
           "smoke/${package}/bin/entra" version
           "smoke/${package}/bin/entra" --help >/dev/null
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            test "$(readlink "smoke/${package}/bin/entra")" = ../Entra.app/Contents/MacOS/entra
+          fi
+          if [[ "$PRERELEASE" != true ]] &&
+            "smoke/${package}/bin/entra" auth keychain-selftest --help >/dev/null 2>&1; then
+            echo "A stable build must not contain auth keychain-selftest" >&2
+            exit 1
+          fi
           test -f "smoke/${package}/share/doc/entra/LICENSE"
           test -f "smoke/${package}/share/doc/entra/docs/auth.md"
           test -x "smoke/${package}/share/doc/entra/contrib/resign.sh"
@@ -228,20 +254,32 @@ jobs:
           MACOS_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: python3 .github/scripts/macos-signing.py prepare
-      - name: Sign, notarize and verify the packaged binary
+      # Unpacking and repacking run in steps of their own, so no process but
+      # the signing helper ever has the profile or the notary key in its
+      # environment.
+      - name: Unpack the archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/signed-package"
+          tar xzf "entra-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$RUNNER_TEMP/signed-package"
+      - name: Sign, notarize and verify the app bundle
         env:
+          MACOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PROVISIONING_PROFILE_BASE64 }}
           APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
           APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
         shell: bash
+        run: >-
+          exec python3 .github/scripts/macos-signing.py sign
+          "$RUNNER_TEMP/signed-package/entra-${RELEASE_TAG}-${TARGET}/Entra.app"
+          com.aberoham.entra --version "${RELEASE_TAG#v}" --notarize
+      - name: Repack the archive
+        shell: bash
         run: |
           set -euo pipefail
           package="entra-${RELEASE_TAG}-${TARGET}"
-          unpacked="$RUNNER_TEMP/signed-package"
-          mkdir -p "$unpacked"
-          tar xzf "${package}.tar.gz" -C "$unpacked"
-          python3 .github/scripts/macos-signing.py sign "$unpacked/$package/bin/entra" com.aberoham.entra --notarize
-          tar czf "${package}.tar.gz" -C "$unpacked" "$package"
+          tar czf "${package}.tar.gz" -C "$RUNNER_TEMP/signed-package" "$package"
       - name: Replace the unsigned artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -253,9 +291,55 @@ jobs:
         if: always()
         run: python3 .github/scripts/macos-signing.py cleanup
 
+  # The archive smoke test ran before signing. This unpacks the archive that
+  # will be published, on each architecture, and checks what signing added.
+  # It cannot show that the keychain honours the profile; a person checks
+  # that on a Mac with a pre-release build (docs/macos-signing.md).
+  verify-macos:
+    name: Verify signed macOS ${{ matrix.target }}
+    needs: sign-macos
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: entra-${{ matrix.target }}
+      - name: Check the signature, ticket and launch through the link
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="entra-${RELEASE_TAG}-${TARGET}"
+          mkdir signed
+          tar xzf "${package}.tar.gz" -C signed
+          app="signed/${package}/Entra.app"
+          test -f "${app}/Contents/Info.plist"
+          test -f "${app}/Contents/embedded.provisionprofile"
+          # Every user of a shared install must be able to read the bundle.
+          unreadable="$(find "$app" ! -perm -o+r)"
+          if [[ -n "$unreadable" ]]; then
+            echo "Not readable by other users:" >&2
+            echo "$unreadable" >&2
+            exit 1
+          fi
+          codesign --verify --strict --deep --verbose=2 "$app"
+          codesign -d --entitlements - --xml "$app" | plutil -p -
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          test "$(readlink "signed/${package}/bin/entra")" = ../Entra.app/Contents/MacOS/entra
+          "signed/${package}/bin/entra" version
+
   release:
     name: Create release
-    needs: [verify-tag, build, sign-macos]
+    needs: [verify-tag, build, sign-macos, verify-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the release and upload its assets

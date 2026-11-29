@@ -28,8 +28,19 @@ url = "2"
 uuid = "1"
 webbrowser = "1"
 
+[features]
+# Compiled into pre-release builds only, which use it to test the data
+# protection keychain on a Mac. The release workflow fails a stable build that
+# accepts its subcommand.
+keychain-selftest = ["dep:core-foundation", "dep:security-framework-sys"]
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
+# Already in the build through security-framework. The self-test calls the
+# data protection keychain and SecTask directly, which security-framework
+# does not wrap.
+core-foundation = { version = "0.10", optional = true }
+security-framework-sys = { version = "2", features = ["OSX_10_15"], optional = true }
 
 [dev-dependencies]
 assert_cmd = "2"
