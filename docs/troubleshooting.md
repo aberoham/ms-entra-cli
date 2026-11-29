@@ -282,6 +282,54 @@ entra auth refresh
 
 If the refresh token is no longer valid, sign in again with `entra auth login`.
 
+## `AuditScopeInEverydayToken`
+
+The everyday sign-in received, or had stored, an audit scope such as
+`AuditLogsQuery.Read.All`. `entra` never asks for one on the everyday sign-in,
+so this means the audit permission, and consent for it, were added to the
+everyday app registration. The identity platform can then return it on any
+ordinary sign-in. `entra` refuses to store or use that token.
+
+1. In the Microsoft Entra admin center, open the everyday app registration's
+   **API permissions** and remove every `AuditLogsQuery` permission.
+2. Under **Enterprise applications**, open the same application, then
+   **Permissions**, and revoke the consent for those permissions. With the
+   Azure CLI, `az ad app permission list-grants --id <application-client-id>
+   --show-resource-name -o table` shows the grants that remain.
+3. Sign in again:
+
+```bash
+entra auth logout
+entra auth login
+```
+
+The audit permission belongs on the separate audit registration; see
+[auth.md](auth.md#the-audit-sign-in).
+
+## `ProtectedStoreUnavailable`
+
+`auth login --audit` and `auth logout --audit` need the signed macOS release
+build, because only it may keep a credential behind Touch ID. A `cargo build`,
+a binary re-signed with `contrib/resign.sh` or `contrib/install.sh`, and the
+Linux and Windows builds refuse. Check the installed copy:
+
+```bash
+codesign -d --entitlements - "$(realpath "$(command -v entra)")"
+```
+
+A release shows the `keychain-access-groups` entitlement. Install a release
+from GitHub or Homebrew.
+
+## The audit sign-in is refused by Touch ID or the keychain
+
+| Error code | What to do |
+|---|---|
+| `ProtectedCredentialCancelled` | The Touch ID prompt was cancelled. Run the command again. |
+| `ProtectedCredentialNotFound` | No audit sign-in is stored for this account. Run `entra auth login --audit`. |
+| `ProtectedCredentialBiometryUnavailable` | The Mac has no Touch ID sensor in reach (for example, the lid is closed with no Magic Keyboard with Touch ID), no enrolled finger, or Touch ID is locked out after failed attempts. Unlock Touch ID with the login password, or use a Mac with a sensor. There is no password fallback. |
+| `ProtectedCredentialMissingEntitlement` | The keychain refused this copy of `entra` (`OSStatus` -34018). It is not the signed release; see `ProtectedStoreUnavailable`. |
+| `ProtectedCredentialRefused` | Any other refusal, with its `OSStatus`. The usual causes are a session with no desktop login, such as SSH, or a change to the enrolled fingers, which makes the stored item unreadable. Run the command in a desktop session; after a fingerprint change, sign in again with `entra auth login --audit`. |
+
 ## Rate limiting
 
 Graph throttles directory reads. `user chain` makes one request per level, so a

@@ -40,9 +40,13 @@ cargo build --release
 - `src/auth.rs` implements device-code and browser authorization-code login,
   refresh, account metadata and the compatibility format for existing tokens.
 - `src/secrets.rs` stores refresh tokens in the operating-system keyring.
-- `src/protected.rs`, macOS only and compiled only with the
-  `keychain-selftest` cargo feature, reads the signature's entitlements and
-  implements `auth keychain-selftest` against the data protection keychain.
+- `src/audit_credential.rs` defines the audit credential record, the
+  `ProtectedStore` trait, the in-memory test store, and the sequences that
+  store, remove and redeem the audit sign-in under its per-account lock.
+- `src/protected.rs`, macOS only, reads the signature's entitlements and
+  implements `ProtectedStore` on the data protection keychain behind Touch ID.
+  The `auth keychain-selftest` command inside it is compiled only with the
+  `keychain-selftest` cargo feature, and runs through the same store.
   Pre-release builds enable the feature; stable builds must not.
 - `src/config.rs` stores non-secret account/app metadata as the existing JSON
   format under the platform config directory.
@@ -199,6 +203,45 @@ not point the installed command into a build directory.
 
 Tests must use in-memory credentials and synthetic directory records. They
 must not touch the real keyring or Microsoft Graph.
+
+## The audit sign-in
+
+`auth login --audit` is a second sign-in, through its own app registration,
+for the audit commands. Its refresh token lives only in the data protection
+keychain, item `entra:audit-token:<lowercase-email>` in access group
+`2VLHJGU477.com.aberoham.entra`, with `biometryCurrentSet` and no password
+fallback. Preserve these rules:
+
+- An audit scope is any scope whose name after a resource prefix begins with
+  `auditlogsquery`, in any case. Everyday `auth login` and `auth refresh`
+  refuse one in `--scope` before any network call. An everyday token response
+  carrying one is neither stored nor used, and neither is a stored everyday
+  credential carrying one. Check the background-refresh response before its
+  fallback to the current token, so the fallback cannot swallow the refusal.
+- The audit client never comes from `--client-id`, `ENTRA_CLIENT_ID` or
+  `clients`; everyday login refuses a saved audit client and audit login
+  refuses a saved everyday client. Clap counts a value from an environment
+  variable as given, so the command-line check compares with the variable.
+- `config.json` `audit_clients[email]` holds the audit client and tenant.
+  `clients`, `default_account`, the account files and `entra:token:<email>`
+  do not change. `auth list` and `auth status` read `audit_clients` only and
+  never the protected item.
+- Every refusal of `auth login --audit` (account, registration, tenant,
+  entitlements, Touch ID availability) comes before the sign-in starts. The
+  audit account is a stored address matched exactly, with no network call.
+- The stored record holds no access token. A login deletes and adds; a
+  rotation updates in place and never creates an item, and a failed update
+  warns and continues. Store, read, redeem, update and delete run under the
+  per-account lock.
+- `auth logout` removes both credentials, the audit one first;
+  `auth logout --audit` only the audit one. A build without the release
+  entitlements warns and signs out the everyday account, but refuses
+  `--audit` before changing anything.
+- The audit sign-in warns when its granted scopes lack
+  `AuditLogsQuery.Read.All` or are not reported: every narrower audit
+  permission returns empty results without an error.
+- Tests use `MemoryProtectedStore`. They never touch the real keychain or
+  create a real lock file.
 
 ## Implementation conventions
 
