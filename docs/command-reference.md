@@ -33,8 +33,9 @@ See [auth.md](auth.md) for which fields fall on each side of that line.
 
 ```text
 entra auth login [--client-id ID] [--browser] [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--tenant-id ID] [--scope SCOPE]...
+entra auth login --audit [--audit-client-id ID] [--tenant-id ID] [--browser]
 entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--scope SCOPE]...
-entra auth logout [ACCOUNT]
+entra auth logout [ACCOUNT] [--audit]
 entra auth list
 entra auth status
 ```
@@ -64,6 +65,37 @@ It only ever adds scopes: with no flags it keeps the stored scope set, and
 flags add their scopes to that set once the matching consent has been granted.
 To narrow a session, sign in again with `auth login`.
 
+`auth login --audit` makes a second, separate sign-in for the account, through
+its own app registration, for the audit commands of a later release. It
+requests exactly `offline_access`, `User.Read` and `AuditLogsQuery.Read.All`,
+and keeps the refresh token in the macOS keychain behind Touch ID; see
+[auth.md](auth.md#the-audit-sign-in). It needs the signed macOS release build
+and an everyday sign-in for the same address: `--account` must name a stored
+account exactly, else the default account is used. The client ID comes from
+`--audit-client-id` or `ENTRA_AUDIT_CLIENT_ID`, else the audit registration
+saved at an earlier audit sign-in, never from `--client-id` or
+`ENTRA_CLIENT_ID`; `--client-id` on the command line is refused with
+`--audit`, and so are the scope flags. The tenant comes from `--tenant-id`,
+else the saved audit tenant, else the everyday sign-in's tenant, and must be a
+directory ID that matches the everyday sign-in's; an everyday sign-in made
+through `common` must first be repeated with `--tenant-id`. A sign-in whose granted
+scopes lack `AuditLogsQuery.Read.All` is stored with a warning, because every
+narrower audit permission returns empty results without an error.
+
+No everyday `auth login` or `auth refresh` requests an audit scope (any scope
+whose name begins with `AuditLogsQuery`), and none uses the audit
+registration. An everyday token that arrives with an audit scope anyway, or
+is stored with one, is refused with `AuditScopeInEverydayToken`; see
+[troubleshooting.md](troubleshooting.md#auditscopeineverydaytoken).
+
+`auth logout` removes both sign-ins of an account; `auth logout --audit`
+removes only the audit sign-in. Removing the audit sign-in needs no Touch ID.
+A build that cannot reach the protected keychain, such as a source build,
+still signs out the everyday account and warns that an audit sign-in it cannot
+remove stays in the keychain, to be removed in Keychain Access; with `--audit` it refuses before changing
+anything. `auth list` and `auth status` report whether an audit sign-in is
+configured from `config.json` alone, so they never raise a Touch ID prompt.
+
 Every `auth` command and `version` honour `--json`, returning the usual
 `{"results": ..., "count": ...}` envelope; `count` is the number of stored
 accounts for `auth list` and 1 for the others. With `--wrap-untrusted`, the
@@ -72,10 +104,11 @@ display name in `auth login` and `auth status` is marked as untrusted:
 | Command | `results` |
 |---|---|
 | `auth login` | `{"account", "displayName", "tenantId", "clientId"}`. Sign-in prompts and the `--directory` note go to standard error. |
+| `auth login --audit` | `{"account", "audit": true, "scope"}`, where `scope` is the granted scope string, empty when the identity platform reported none. |
 | `auth refresh` | `{"account", "expiresAt", "scope"}` |
-| `auth logout` | `{"account", "signedOut": true}` |
-| `auth list` | One `{"email", "display_name", "tenant_id", "client_id", "login_time"}` per stored account |
-| `auth status` | The signed-in account's profile, as `whoami --json` returns it. The envelope adds `"account"` and `"expiresAt"`, the expiry of the access token the check actually used, including a refreshed token that could not be stored; `--results-only` returns the profile alone. |
+| `auth logout` | `{"account", "signedOut", "auditSignedOut"}`; `signedOut` is `false` with `--audit`, and `auditSignedOut` says whether an audit sign-in was removed. |
+| `auth list` | One `{"email", "display_name", "tenant_id", "client_id", "login_time", "audit"}` per stored account; `audit` says whether an audit sign-in is configured. The table adds an `AUDIT` column. |
+| `auth status` | The signed-in account's profile, as `whoami --json` returns it. The envelope adds `"account"`, `"audit"` (whether an audit sign-in is configured) and `"expiresAt"`, the expiry of the access token the check actually used, including a refreshed token that could not be stored; `--results-only` returns the profile alone. |
 | `version` | `{"version", "commit", "built"}`; `commit` and `built` are `null` in a local build. |
 
 Account files are keyed by the primary email shown by `entra auth list`, but

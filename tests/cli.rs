@@ -398,3 +398,243 @@ fn version_honours_json() {
     let value: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
     assert_eq!(value["results"]["version"], env!("CARGO_PKG_VERSION"));
 }
+
+fn config_with_account(email: &str, config: serde_json::Value) -> tempfile::TempDir {
+    let temporary = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temporary.path().join("accounts")).unwrap();
+    std::fs::write(
+        temporary
+            .path()
+            .join("accounts")
+            .join(format!("{email}.json")),
+        serde_json::json!({
+            "email": email,
+            "display_name": "Test Account",
+            "tenant_id": "00000000-0000-4000-8000-000000000001",
+            "client_id": "00000000-0000-4000-8000-000000000002",
+            "login_time": "2026-11-29T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(temporary.path().join("config.json"), config.to_string()).unwrap();
+    temporary
+}
+
+fn entra(config_dir: &std::path::Path) -> Command {
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_CONFIG_DIR", config_dir)
+        .env_remove("ENTRA_CLIENT_ID")
+        .env_remove("ENTRA_TENANT_ID")
+        .env_remove("ENTRA_AUDIT_CLIENT_ID");
+    command
+}
+
+fn json_error_code(command: &mut Command) -> String {
+    let output = command.assert().failure().get_output().clone();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    value["error"]["code"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn everyday_login_and_refresh_refuse_an_audit_scope() {
+    let temporary = tempfile::tempdir().unwrap();
+    for args in [
+        &[
+            "auth",
+            "login",
+            "--scope",
+            "AuditLogsQuery.Read.All",
+            "--json",
+        ][..],
+        &[
+            "auth",
+            "refresh",
+            "--scope",
+            "https://graph.microsoft.com/auditlogsquery-exchange.read.all",
+            "--json",
+        ],
+    ] {
+        let code = json_error_code(entra(temporary.path()).args(args));
+        assert_eq!(code, "AuditScopeRefused", "{args:?}");
+    }
+}
+
+#[test]
+fn everyday_login_refuses_the_saved_audit_registration() {
+    let temporary = config_with_account(
+        "amy@example.test",
+        serde_json::json!({
+            "default_account": "amy@example.test",
+            "audit_clients": {"amy@example.test": {
+                "client_id": "00000000-0000-4000-8000-000000000003",
+                "tenant_id": "00000000-0000-4000-8000-000000000001"
+            }}
+        }),
+    );
+    let code = json_error_code(entra(temporary.path()).args([
+        "auth",
+        "login",
+        "--client-id",
+        "00000000-0000-4000-8000-000000000003",
+        "--json",
+    ]));
+    assert_eq!(code, "AuditClientConflict");
+}
+
+#[test]
+fn audit_login_refuses_the_everyday_client_flag_but_not_its_environment_variable() {
+    let temporary = tempfile::tempdir().unwrap();
+    entra(temporary.path())
+        .args([
+            "auth",
+            "login",
+            "--audit",
+            "--client-id",
+            "00000000-0000-4000-8000-000000000002",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--audit-client-id"));
+    entra(temporary.path())
+        .env("ENTRA_CLIENT_ID", "00000000-0000-4000-8000-000000000002")
+        .args(["auth", "login", "--audit"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with --audit").not())
+        .stderr(predicate::str::contains("'entra auth login' first"));
+    entra(temporary.path())
+        .env("ENTRA_CLIENT_ID", "00000000-0000-4000-8000-000000000002")
+        .args([
+            "auth",
+            "login",
+            "--audit",
+            "--client-id",
+            "00000000-0000-4000-8000-000000000002",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with --audit"));
+}
+
+#[test]
+fn audit_client_id_without_audit_is_refused_unless_it_came_from_the_environment() {
+    let temporary = tempfile::tempdir().unwrap();
+    entra(temporary.path())
+        .args([
+            "auth",
+            "login",
+            "--audit-client-id",
+            "00000000-0000-4000-8000-000000000003",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("needs --audit"));
+    entra(temporary.path())
+        .env(
+            "ENTRA_AUDIT_CLIENT_ID",
+            "00000000-0000-4000-8000-000000000003",
+        )
+        .args(["auth", "login"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("needs --audit").not());
+}
+
+#[test]
+fn audit_login_conflicts_with_the_everyday_scope_flags() {
+    let temporary = tempfile::tempdir().unwrap();
+    for flag in [
+        "--directory",
+        "--groups",
+        "--licences",
+        "--reports",
+        "--lifecycle",
+    ] {
+        entra(temporary.path())
+            .args(["auth", "login", "--audit", flag])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+}
+
+#[test]
+fn audit_login_needs_an_everyday_sign_in_for_the_account() {
+    let temporary = config_with_account(
+        "amy@example.test",
+        serde_json::json!({"default_account": "amy@example.test"}),
+    );
+    let code = json_error_code(entra(temporary.path()).args([
+        "--account",
+        "bob@example.test",
+        "auth",
+        "login",
+        "--audit",
+        "--json",
+    ]));
+    assert_eq!(code, "AuditNeedsEverydaySignIn");
+}
+
+#[test]
+fn audit_login_from_a_build_without_the_keychain_is_refused_before_sign_in() {
+    let temporary = config_with_account(
+        "amy@example.test",
+        serde_json::json!({
+            "default_account": "amy@example.test",
+            "clients": {"amy@example.test": {
+                "client_id": "00000000-0000-4000-8000-000000000002",
+                "tenant_id": "00000000-0000-4000-8000-000000000001"
+            }}
+        }),
+    );
+    let output = entra(temporary.path())
+        .args([
+            "auth",
+            "login",
+            "--audit",
+            "--audit-client-id",
+            "00000000-0000-4000-8000-000000000003",
+            "--json",
+        ])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "ProtectedStoreUnavailable");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("Signing in"), "{stderr}");
+    let config = std::fs::read_to_string(temporary.path().join("config.json")).unwrap();
+    assert!(!config.contains("audit_clients"), "{config}");
+}
+
+#[test]
+fn auth_list_reports_the_audit_sign_in_from_config_alone() {
+    let temporary = config_with_account(
+        "amy@example.test",
+        serde_json::json!({
+            "default_account": "amy@example.test",
+            "audit_clients": {"amy@example.test": {
+                "client_id": "00000000-0000-4000-8000-000000000003",
+                "tenant_id": "00000000-0000-4000-8000-000000000001"
+            }}
+        }),
+    );
+    let output = entra(temporary.path())
+        .args(["auth", "list", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["results"][0]["email"], "amy@example.test");
+    assert_eq!(value["results"][0]["audit"], true);
+    entra(temporary.path())
+        .args(["auth", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("AUDIT"))
+        .stdout(predicate::str::contains("yes"));
+}

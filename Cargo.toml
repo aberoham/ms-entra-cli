@@ -32,15 +32,21 @@ webbrowser = "1"
 # Compiled into pre-release builds only, which use it to test the data
 # protection keychain on a Mac. The release workflow fails a stable build that
 # accepts its subcommand.
-keychain-selftest = ["dep:core-foundation", "dep:security-framework-sys"]
+keychain-selftest = []
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
-# Already in the build through security-framework. The self-test calls the
-# data protection keychain and SecTask directly, which security-framework
+# Already in the build through security-framework. The audit credential uses
+# the data protection keychain and SecTask directly, which security-framework
 # does not wrap.
-core-foundation = { version = "0.10", optional = true }
-security-framework-sys = { version = "2", features = ["OSX_10_15"], optional = true }
+core-foundation = "0.10"
+security-framework-sys = { version = "2", features = ["OSX_10_15"] }
+# The authentication context that carries the Touch ID prompt's reason text
+# and checks that Touch ID can be asked for. objc2 and objc2-foundation are
+# already in the build through the webbrowser crate.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext"] }
 
 [dev-dependencies]
 assert_cmd = "2"

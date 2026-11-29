@@ -129,6 +129,11 @@ entra auth login|refresh|logout|list|status
 refusal; pass `--account` to choose. Holders include disabled accounts and
 guests. A holder count measures assignment, not use.
 
+`auth login --audit` is a separate, Touch ID protected sign-in for the audit
+commands of a later release; it needs the signed macOS release build and a
+person at the Mac, so an agent cannot complete it. `auth list` and
+`auth status` show whether one is configured without prompting.
+
 `reports` commands also run as one account. Copilot usage covers people who
 hold, or recently held, a Microsoft 365 Copilot licence; unlicensed Copilot
 Chat use is not in it. If `reports settings` says names are concealed, rows
@@ -144,7 +149,7 @@ person.
 picks table and `--plain` columns by header name, such as `NAME,EMAIL`; it has
 no effect on `--json`. `--json`
 applies to every command, including `auth status`, whose envelope adds
-`"account"` and `"expiresAt"` so you can check sign-in before a run. Set
+`"account"`, `"audit"` and `"expiresAt"` so you can check sign-in before a run. Set
 `--wrap-untrusted` when output feeds a language model: display names and job
 titles are free text that people control.
 

@@ -1116,6 +1116,9 @@ dependencies = [
  "dirs",
  "getrandom 0.3.4",
  "keyring",
+ "objc2",
+ "objc2-foundation",
+ "objc2-local-authentication",
  "predicates",
  "reqwest",
  "security-framework 3.7.0",
@@ -1209,6 +1212,16 @@ dependencies = [
  "bitflags",
  "objc2",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-local-authentication"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48e0b8b339e0d9d2ed4416b7f93f9d4daadff7d4dd797f89867cde11aeac607"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]

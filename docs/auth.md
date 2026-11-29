@@ -615,7 +615,9 @@ entra auth logout jane.doe@example.com
 the same way as `--account`.
 
 Logout deletes the credential from the operating system (OS) store and removes
-`accounts/<lowercase-email>.json`. Removing the current `default_account`
+`accounts/<lowercase-email>.json`. It also removes the account's audit
+sign-in, if any; `auth logout --audit` removes only that (see
+[Status, listing and sign-out](#status-listing-and-sign-out)). Removing the current `default_account`
 moves `default_account` to the first remaining stored account in
 case-insensitive email order, or clears it when none remain. Logout does not
 revoke Microsoft sessions or remove saved registration entries from
@@ -676,8 +678,10 @@ Non-secret metadata is stored under the platform configuration directory
 
 Metadata files:
 
-- `config.json`: holds `default_account` and the `clients` map of `client_id`
-  and `tenant_id` per account. Loading `config.json` rejects symlinks and, on
+- `config.json`: holds `default_account`, the `clients` map of `client_id`
+  and `tenant_id` per account, and, for accounts with an audit sign-in, the
+  `audit_clients` map of the audit registration's `client_id` and
+  `tenant_id`. Loading `config.json` rejects symlinks and, on
   Unix-like systems, repairs file permissions broader than `0600`.
 - `accounts/<lowercase-email>.json`: holds `email`, `display_name`,
   `tenant_id`, `client_id` and `login_time` for each signed-in account.
@@ -698,6 +702,171 @@ expiry (`expires_at`). When background refresh runs:
   failure only in `--verbose` output.
 - Explicit `entra auth refresh` requires both the network refresh and
   credential-store persistence to succeed.
+
+## The audit sign-in
+
+The audit commands of a later release read the Microsoft 365 unified audit
+log, for example to see who created an eDiscovery case or ran an export. That
+needs the delegated permission `AuditLogsQuery.Read.All`, which reads audit
+records from every service on behalf of the signed-in user. `entra` keeps it
+out of the everyday sign-in entirely: the audit sign-in has its own app
+registration, its own credential, and a keychain item that macOS releases only
+after Touch ID.
+
+### Which permission
+
+`AuditLogsQuery.Read.All` is the only permission that returns eDiscovery audit
+records. Each single-service permission (`AuditLogsQuery-Exchange.Read.All`,
+`-Entra`, `-SharePoint`, `-OneDrive`, `-CRM` and `-Endpoint`) creates audit
+queries that succeed and return no records, so a narrower permission fails
+silently. This was observed on 29 November 2026 in one tenant, with one
+registration per permission and a token that carried that permission alone,
+for the `discovery` and `aeD` record types; Microsoft does not document it. For
+that reason `auth login --audit` warns when the granted scopes lack
+`AuditLogsQuery.Read.All`, or when the identity platform reports no scopes.
+
+### Why a second registration
+
+The identity platform can return every scope a user has consented to on a
+registration, whatever the sign-in asked for. If the audit permission were
+consented on the everyday registration, the everyday token would carry it
+after the next ordinary sign-in. So:
+
+- The audit registration requests only `offline_access`, `User.Read` and
+  `AuditLogsQuery.Read.All`, requires assignment, and has per-user consent for
+  each assigned person, never tenant-wide consent.
+- No everyday `auth login` or `auth refresh` requests an audit scope (any
+  scope whose name, after a resource prefix, begins with `AuditLogsQuery`, in
+  any case). `--scope` with one is refused with `AuditScopeRefused` before any
+  network call.
+- Everyday `auth login` refuses a client ID saved as an audit registration,
+  and `auth login --audit` refuses one saved as an everyday registration, with
+  `AuditClientConflict`.
+- An everyday token response that carries an audit scope is not stored or
+  used, and neither is an everyday credential stored with one. Both fail with
+  `AuditScopeInEverydayToken`; see
+  [troubleshooting](troubleshooting.md#auditscopeineverydaytoken) for the
+  recovery.
+- These checks read the scopes the identity platform reports. When a response
+  reports none, `entra` cannot tell what the token grants, so two rules do not
+  depend on that list: the audit routes are only ever called with a token
+  redeemed from the audit credential, and the setup script's audit mode never
+  grants anything on the everyday registration.
+
+### Create the audit registration
+
+Run the setup script in audit mode. It prints its plan and changes nothing
+unless `APPLY=1` is set:
+
+```bash
+export TENANT_ID=<tenant-id>
+az login --tenant "$TENANT_ID"
+AUDIT=1 AUDIT_USERS="you@example.com" ./contrib/create-entra-app.sh
+AUDIT=1 AUDIT_USERS="you@example.com" APPLY=1 ./contrib/create-entra-app.sh
+```
+
+| Variable | Effect |
+|---|---|
+| `AUDIT=1` | Run audit mode. The everyday variables (`CLIENT_ID`, `APP_NAME`, `SCOPES`, `GROUP_OBJECT_ID`, `ASSIGN_USERS`, `ALLOW_ALL_TENANT_USERS`) do not apply; the last three are refused. |
+| `AUDIT_USERS` | Required. Space-separated UPNs or user object IDs to assign and consent for. A name that does not resolve stops the run before any change. |
+| `AUDIT_CLIENT_ID` | The audit registration. Falls back to the audit registration saved in `config.json` (`audit_clients`), then to the one registration named `AUDIT_APP_NAME`; when none exists the script creates one, and when several do it stops. |
+| `AUDIT_APP_NAME` | Display name to find or create. Defaults to `Entra CLI (audit log queries)`. |
+| `APPLY=1` | Make the changes in the plan. |
+
+Audit mode needs `jq`, and stops without it. Before any change the script
+refuses a registration that is also an everyday one (`CLIENT_ID`,
+`ENTRA_CLIENT_ID`, or the client of any account in `config.json` or the
+account files), that is not a single-tenant public client with the redirect
+URI `http://localhost/callback`, that requests any permission besides the
+three above, or that has a tenant-wide (`AllPrincipals`) consent grant. With
+`APPLY=1` it creates what is missing, requires assignment before any consent
+exists, assigns each named user, and creates or corrects one per-user
+(`Principal`) grant of exactly the three scopes for each. It never runs
+`az ad app permission admin-consent`. It reads every page of each Microsoft
+Graph list it checks, and stops if any read fails. It then reads back the
+assignment requirement, each user's assignment and each grant, and fails if
+any differs from the plan.
+
+Granting consent on behalf of another person needs Privileged Role
+Administrator, Application Administrator or Cloud Application Administrator;
+see Microsoft's guide on
+[granting consent on behalf of a single user](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/grant-consent-single-user).
+
+### Sign in
+
+```bash
+entra auth login --audit --audit-client-id <audit-application-client-id> --tenant-id <tenant-id>
+```
+
+- It needs the signed macOS release build (from GitHub or Homebrew) on a Mac
+  with Touch ID and at least one enrolled finger. A source build, a re-signed
+  copy, Linux and Windows refuse with `ProtectedStoreUnavailable` before the
+  sign-in starts.
+- It needs an everyday sign-in for the same address. `--account` must name a
+  stored account exactly, with no alias lookup; without it the default account
+  is used. Signing in as anyone else stores nothing and fails with
+  `AuditAccountMismatch`.
+- The client ID comes from `--audit-client-id` or `ENTRA_AUDIT_CLIENT_ID`,
+  else the audit registration saved at an earlier audit sign-in. `--client-id`
+  and `ENTRA_CLIENT_ID` are never used; `--client-id` on the command line is
+  refused with `--audit`.
+- The tenant comes from `--tenant-id`, else the saved audit tenant, else the
+  everyday sign-in's tenant. It must be a directory ID, not `common`,
+  `organizations` or `consumers`, and must match the everyday sign-in's. An
+  everyday sign-in made through `common` has no directory ID to compare, so
+  the audit sign-in is refused until the everyday one is repeated with
+  `entra auth login --tenant-id <tenant-id>`.
+- The audit registration must differ from every everyday registration that
+  `config.json` or an account file records, for any account.
+- The sign-in raises no Touch ID prompt. Signing in again replaces the stored
+  audit credential.
+- `config.json` gains `audit_clients`, with the audit client ID and tenant ID
+  for the account. `clients`, `default_account`, the account files and the
+  everyday credential do not change.
+
+### What Touch ID protects
+
+The audit credential is a generic-password item in the macOS data protection
+keychain: service `entra`, account `entra:audit-token:<lowercase-email>`,
+label `entra — audit — <lowercase-email>`, in the access group
+`2VLHJGU477.com.aberoham.entra`. It is readable only on this Mac while it is
+unlocked (`WhenUnlockedThisDeviceOnly`), and only after Touch ID for the
+fingers enrolled when it was stored (`biometryCurrentSet`), with no password
+fallback. It holds a version, the address, the tenant and client IDs, the
+granted scope and the refresh token; no access token is stored.
+
+- Only a program signed with the release bundle's identity and provisioning
+  profile can ask for the item. A locally built or re-signed copy of the same
+  code is refused by the keychain.
+- Adding or removing an enrolled finger makes the item unreadable; sign in
+  again with `auth login --audit`.
+- Each audit command reads the item once, with a Touch ID prompt that names
+  the command, redeems the refresh token for an access token held in memory,
+  and replaces the stored refresh token in place when the identity platform
+  issues a new one. These steps run under a per-account lock file in the
+  per-user local data directory, which `auth login --audit` and
+  `auth logout` also hold while they change the item and `config.json`.
+- A cancelled prompt, Touch ID being unavailable or locked out, a session with
+  no desktop login such as SSH, and any other keychain refusal end the command
+  with an error. Nothing falls back to an unprotected copy.
+- The protection covers the refresh token stored by this installation. It
+  does not stop the same person signing in afresh through another program,
+  and it does not shorten the life of an access token already issued.
+
+### Status, listing and sign-out
+
+`auth list` (an `AUDIT` column, `audit` in JSON) and `auth status`
+(`Audit sign-in:`, `audit` in JSON) report whether an audit sign-in is
+configured, from `config.json` alone. They never read the protected item, so
+they never raise a prompt. `auth refresh` never touches the audit credential.
+
+`auth logout` removes both sign-ins and the `audit_clients` entry;
+`auth logout --audit` removes only the audit sign-in and its entry. Deleting
+the item needs no Touch ID. A build that cannot reach the protected keychain
+still signs out the everyday account, removes the `audit_clients` entry, and
+warns that the item stays in the keychain. Remove it in Keychain Access, or
+sign in again and run `auth logout --audit` with the release build; `auth logout --audit` on such a build refuses before
+changing anything.
 
 ## Diagnostics
 
@@ -723,12 +892,13 @@ All `auth` commands honour `--json`, returning `{"results": ..., "count":
 - `auth login --json`: `{"account", "displayName", "tenantId", "clientId"}`
   (`displayName` honours `--wrap-untrusted`).
 - `auth refresh --json`: `{"account", "expiresAt", "scope"}`.
-- `auth logout --json`: `{"account", "signedOut": true}`.
+- `auth login --audit --json`: `{"account", "audit": true, "scope"}`.
+- `auth logout --json`: `{"account", "signedOut", "auditSignedOut"}`.
 - `auth list --json`: array of `{"email", "display_name", "tenant_id",
-  "client_id", "login_time"}` objects.
+  "client_id", "login_time", "audit"}` objects.
 - `auth status --json`: the `whoami` user profile in `results`, with
-  `"account"` and `"expiresAt"` (the actual expiry of the token used, even if
-  persistence failed) added to the envelope.
+  `"account"`, `"audit"` and `"expiresAt"` (the actual expiry of the token
+  used, even if persistence failed) added to the envelope.
 
 In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 "message": ...}}` on standard output and exit `1`:
@@ -737,8 +907,19 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 |---|---|
 | `Authorization_RequestDenied` | HTTP 403 missing-permission error classified by `entra` |
 | `Authentication_RequestFromUnsupportedUserRole` | HTTP 403 unsupported Entra role for `signInActivity` |
-| `CredentialLockBusy` | Windows `credentials.lock` timed out after 10 seconds (`status` 0) |
-| `CredentialLockFailed` | Windows `credentials.lock` could not be found, opened or locked (`status` 0) |
+| `CredentialLockBusy` | Windows `credentials.lock` timed out after 10 seconds, or an audit credential's lock after 120 seconds (`status` 0) |
+| `CredentialLockFailed` | Windows `credentials.lock`, or an audit credential's lock, could not be found, opened or locked (`status` 0) |
+| `AuditScopeRefused` | An audit scope was passed to everyday `auth login` or `auth refresh` |
+| `AuditClientConflict` | The everyday and audit sign-ins named the same registration |
+| `AuditScopeInEverydayToken` | An everyday token was granted, or stored with, an audit scope; it was not stored or used |
+| `AuditNeedsEverydaySignIn` | `auth login --audit --account` names an address with no everyday sign-in (with no stored account at all, the error is `CommandFailed`) |
+| `AuditAccountMismatch` | The audit sign-in completed as a different account; nothing was stored |
+| `ProtectedStoreUnavailable` | This build or platform cannot use the protected keychain |
+| `ProtectedCredentialCancelled` | The Touch ID prompt was cancelled |
+| `ProtectedCredentialNotFound` | No audit credential is stored for the account |
+| `ProtectedCredentialMissingEntitlement` | The keychain refused this copy of `entra` (`OSStatus` -34018) |
+| `ProtectedCredentialBiometryUnavailable` | Touch ID is unavailable, not enrolled or locked out |
+| `ProtectedCredentialRefused` | Any other keychain refusal; the message keeps the `OSStatus` |
 | Preserved Graph or OAuth code | Server error code (such as `S2SUnauthorized`) with HTTP status. Exceptions return `CommandFailed` with `status` 0: device-code `access_denied` and `invalid_grant`, browser callback errors, and a failed profile request during sign-in |
 | `CommandFailed` | Local validation, keyring or wrapped error (`status` 0); `consent_required` / `AADSTS65001` on `auth refresh` is converted to `CommandFailed` with remedial guidance |
 
@@ -750,6 +931,7 @@ Every global flag and login ID flag has an environment variable equivalent:
 |---|---|---|
 | `ENTRA_CLIENT_ID` | `auth login --client-id` | Read by `auth login` and `create-entra-app.sh`; ignored by post-login commands |
 | `ENTRA_TENANT_ID` | `auth login --tenant-id` | Read by `auth login` and `create-entra-app.sh`; ignored by post-login commands |
+| `ENTRA_AUDIT_CLIENT_ID` | `auth login --audit-client-id` | Read by `auth login --audit` only; ignored by everyday sign-ins |
 | `ENTRA_ACCOUNT` | `--account` | Selects stored identity (or saved registration at `auth login`); also read by `create-entra-app.sh` |
 | `ENTRA_JSON` | `--json` | Boolean (`true` or `false`) |
 | `ENTRA_PLAIN` | `--plain` | Tab-separated or plain output |

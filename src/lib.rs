@@ -1,4 +1,5 @@
 pub mod attributes;
+pub mod audit_credential;
 pub mod auth;
 pub mod cli;
 pub mod config;
@@ -6,7 +7,7 @@ pub mod error;
 pub mod graph;
 pub mod model;
 pub mod output;
-#[cfg(all(target_os = "macos", feature = "keychain-selftest"))]
+#[cfg(target_os = "macos")]
 pub mod protected;
 pub mod secrets;
 pub mod succession;

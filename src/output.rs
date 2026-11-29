@@ -210,7 +210,7 @@ pub mod columns {
     pub const COPILOT_APPS: &[&str] = &["APP", "ACTIVE", "ENABLED", "ACTIVE %"];
     pub const COPILOT_TREND: &[&str] = &["DATE", "ACTIVE", "ENABLED", "PROMPTS"];
     pub const REPORT_SETTINGS: &[&str] = &["SETTING", "VALUE"];
-    pub const ACCOUNTS: &[&str] = &["EMAIL", "NAME", "DEFAULT"];
+    pub const ACCOUNTS: &[&str] = &["EMAIL", "NAME", "DEFAULT", "AUDIT"];
     pub const SIGN_IN_ACTIVITY: &[&str] = &[
         "ACTIVITY",
         "ENTRA TIMESTAMP",
