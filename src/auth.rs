@@ -831,8 +831,10 @@ impl Authenticator {
                 "no refresh token returned; ensure the offline_access scope was granted",
             ));
         }
+        // Refused before the profile request, so an audit-scoped token is
+        // never sent anywhere. The address is not known yet.
+        refuse_everyday_grant("the account signing in", &token.scope)?;
         let (email, display_name) = self.signed_in_profile(&token.access_token).await?;
-        refuse_everyday_grant(&email, &token.scope)?;
         // Checked before the token is stored, so a refused address never
         // leaves a credential with no account file to find it by.
         account_file_path(&email)?;
@@ -2057,6 +2059,13 @@ mod tests {
         assert_eq!(error.metadata().0, "AuditScopeInEverydayToken");
         assert!(error.to_string().contains("entra auth logout"), "{error}");
         assert!(store.keys().is_empty(), "{:?}", store.keys());
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.method.as_str() != "GET"),
+            "the audit-scoped token reached the profile request"
+        );
     }
 
     #[tokio::test]

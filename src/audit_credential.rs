@@ -200,9 +200,11 @@ pub fn platform_store() -> Box<dyn ProtectedStore> {
 
 /// Stores a new audit sign-in, replacing any earlier one for the account.
 /// A new sign-in is explicit, so the earlier item is deleted (which needs no
-/// Touch ID) and the new one added, rather than updated in place.
+/// Touch ID) and the new one added, rather than updated in place. The caller
+/// holds the account's lock from `ProtectedStore::lock` across this call and
+/// the matching `config.json` update, so the two cannot interleave with a
+/// concurrent logout.
 pub fn store_audit_sign_in(store: &dyn ProtectedStore, credential: &AuditCredential) -> Result<()> {
-    let _lock = store.lock(&credential.email)?;
     let key = audit_token_key(&credential.email);
     store.delete(&key)?;
     store.add(
@@ -212,10 +214,9 @@ pub fn store_audit_sign_in(store: &dyn ProtectedStore, credential: &AuditCredent
     )
 }
 
-/// Removes an account's audit credential under its lock, returning whether
-/// one existed.
+/// Removes an account's audit credential, returning whether one existed. As
+/// for `store_audit_sign_in`, the caller holds the account's lock.
 pub fn remove_audit_credential(store: &dyn ProtectedStore, email: &str) -> Result<bool> {
-    let _lock = store.lock(email)?;
     store.delete(&audit_token_key(email))
 }
 
@@ -472,7 +473,6 @@ mod tests {
         store_audit_sign_in(&store, &credential("first")).unwrap();
         store_audit_sign_in(&store, &credential("second")).unwrap();
         assert_eq!(stored(&store).refresh_token, "second");
-        assert_eq!(store.locks.get(), 2);
     }
 
     #[test]
@@ -504,7 +504,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(token.secret(), "access-secret");
-        assert_eq!(store.locks.get(), 2);
+        assert_eq!(store.locks.get(), 1);
         let reasons = store.reasons.borrow();
         assert_eq!(reasons.len(), 1);
         assert!(

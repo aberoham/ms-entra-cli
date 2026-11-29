@@ -504,6 +504,18 @@ fn audit_login_refuses_the_everyday_client_flag_but_not_its_environment_variable
         .failure()
         .stderr(predicate::str::contains("cannot be used with --audit").not())
         .stderr(predicate::str::contains("'entra auth login' first"));
+    entra(temporary.path())
+        .env("ENTRA_CLIENT_ID", "00000000-0000-4000-8000-000000000002")
+        .args([
+            "auth",
+            "login",
+            "--audit",
+            "--client-id",
+            "00000000-0000-4000-8000-000000000002",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with --audit"));
 }
 
 #[test]
