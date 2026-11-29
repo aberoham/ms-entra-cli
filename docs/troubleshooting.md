@@ -286,29 +286,48 @@ If the refresh token is no longer valid, sign in again with `entra auth login`.
 
 The everyday sign-in received, or had stored, an audit scope such as
 `AuditLogsQuery.Read.All`. `entra` never asks for one on the everyday sign-in,
-so this means the audit permission, and consent for it, were added to the
-everyday app registration. The identity platform can then return it on any
-ordinary sign-in. `entra` refuses to store or use that token.
+so the audit permission was consented on the everyday app registration,
+now or when the stored credential was issued. The identity platform can then
+return it on any ordinary sign-in, and a credential issued while that consent
+existed keeps the scope after the consent is removed. `entra` refuses to
+store or use that token.
 
 1. In the Microsoft Entra admin center, open the everyday app registration's
    **API permissions** and remove every `AuditLogsQuery` permission.
 2. Under **Enterprise applications**, open the same application, then
-   **Permissions**, and revoke the consent for those permissions. With the
-   Azure CLI, `az ad app permission list-grants --id <application-client-id>
+   **Permissions**, and revoke the consent for those permissions, including
+   any granted to one user only. With the Azure CLI,
+   `az ad app permission list-grants --id <application-client-id>
    --show-resource-name -o table` shows the grants that remain.
-3. Sign in again:
+3. Sign in again, even if the first two steps found nothing to remove: the
+   stored credential still carries the scope. Signing out also removes the
+   account's audit sign-in, so sign in to that again too:
 
 ```bash
-entra auth logout
-entra auth login
+entra auth logout <email>
+entra auth login --account <email>
+entra auth login --audit --account <email>
 ```
 
 The audit permission belongs on the separate audit registration; see
 [auth.md](auth.md#the-audit-sign-in).
 
+## `AuditQueryOutcomeUnknown`
+
+`entra audit query create` sent its request, but the answer was lost: no
+answer came, it timed out, Graph answered with a 5xx status, or the reply
+could not be read. The query may or may not exist. `entra` listed the queries
+once, did not find the name it gave this one, and did not send the request
+again, because a second request could create a second query that cannot be
+deleted.
+
+Wait a few minutes, then run `entra audit query list` and look for the name
+in the error. If it is there, use its id with `entra audit query get`. Create
+another query only once you are sure the first does not exist.
+
 ## `ProtectedStoreUnavailable`
 
-`auth login --audit` and `auth logout --audit` need the signed macOS release
+`auth login --audit`, `auth logout --audit` and the `audit` commands need the signed macOS release
 build, because only it may keep a credential behind Touch ID. A `cargo build`,
 a binary re-signed with `contrib/resign.sh` or `contrib/install.sh`, and the
 Linux and Windows builds refuse. Check the installed copy:

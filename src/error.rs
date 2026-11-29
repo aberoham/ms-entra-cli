@@ -95,7 +95,7 @@ pub enum EntraError {
     AuditClientConflict { detail: String },
 
     #[error(
-        "the everyday credential for {email} carries the audit scope {scope:?}, so entra will not store or use it. Remove the audit permission and its consent from the everyday app registration, then run 'entra auth logout' and 'entra auth login'; docs/troubleshooting.md gives the steps"
+        "the everyday credential for {email} carries the audit scope {scope:?}, so entra will not store or use it. Make sure the everyday app registration does not request the audit permission and that no consent grants it, then run 'entra auth logout' and 'entra auth login' (and 'entra auth login --audit' again, because logout removes the audit sign-in too): a credential issued while such consent existed keeps the scope after the consent is removed. docs/troubleshooting.md gives the steps"
     )]
     AuditScopeInEverydayToken { email: String, scope: String },
 
@@ -111,6 +111,34 @@ pub enum EntraError {
 
     #[error("the audit sign-in is not available here: {reason}")]
     ProtectedStoreUnavailable { reason: String },
+
+    #[error(
+        "--no-write refuses 'entra audit query create', which creates a query in the tenant. The other audit commands only read"
+    )]
+    WriteRefused,
+
+    #[error(
+        "whether the audit query was created is unknown: {reason}. entra did not send it again. {found}Before creating another, look for a query named {name:?} with 'entra audit query list'"
+    )]
+    AuditQueryOutcomeUnknown {
+        name: String,
+        reason: String,
+        found: String,
+    },
+
+    #[error(
+        "audit query {id} ended with status {status:?}, so it has no records to read. Create a new query to try again"
+    )]
+    AuditQueryEnded { id: String, status: String },
+
+    #[error(
+        "audit query {id} is still {status:?} after {minutes} minutes of waiting. It keeps running; run 'entra audit query get {id} --wait' to wait again"
+    )]
+    AuditQueryWaitTimeout {
+        id: String,
+        status: String,
+        minutes: u64,
+    },
 
     #[error("{}", protected_message(*.kind, *.status))]
     Protected { kind: ProtectedFailure, status: i32 },
@@ -353,6 +381,14 @@ impl EntraError {
             Self::AuditNeedsEverydaySignIn { .. } => ("AuditNeedsEverydaySignIn", 0),
             Self::AuditAccountMismatch { .. } => ("AuditAccountMismatch", 0),
             Self::ProtectedStoreUnavailable { .. } => ("ProtectedStoreUnavailable", 0),
+            Self::WriteRefused => ("WriteRefused", 0),
+            Self::AuditQueryOutcomeUnknown { .. } => ("AuditQueryOutcomeUnknown", 0),
+            Self::AuditQueryEnded { status, .. } => match status.as_str() {
+                "failed" => ("AuditQueryFailed", 0),
+                "cancelled" => ("AuditQueryCancelled", 0),
+                _ => ("AuditQueryStatusUnknown", 0),
+            },
+            Self::AuditQueryWaitTimeout { .. } => ("AuditQueryWaitTimeout", 0),
             Self::Protected { kind, .. } => (kind.code(), 0),
             Self::Graph { status, code, .. } => {
                 if code.eq_ignore_ascii_case("Request_ResourceNotFound") {

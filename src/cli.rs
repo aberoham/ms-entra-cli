@@ -15,9 +15,10 @@ use uuid::Uuid;
 use crate::attributes::{
     all_properties, group_properties, AttributeGroup, ATTRIBUTE_GROUPS, SIGN_IN_ACTIVITY_GROUP,
 };
+use crate::audit::{AuditArgs, AuditCommand, QueryCommand, QueryRequest};
 use crate::audit_credential::{
-    audit_permission_warning, platform_store, remove_audit_credential, store_audit_sign_in,
-    AuditCredential, ProtectedStore,
+    audit_access_token, audit_permission_warning, platform_store, remove_audit_credential,
+    store_audit_sign_in, AuditCredential, ProtectedStore,
 };
 use crate::auth::{
     refuse_audit_scopes, requested_scopes, AccountInfo, Authenticator, ScopeFlags, SignInFlow,
@@ -198,7 +199,7 @@ It has no effect on --json output, on the 'user chain' tree, or on the \
         global = true,
         env = "ENTRA_NO_WRITE",
         hide_short_help = true,
-        help = "Refuse any command that would change the directory (none does today)"
+        help = "Refuse any command that would create or change anything in the tenant; today that is only 'audit query create'"
     )]
     no_write: bool,
     #[arg(
@@ -295,6 +296,25 @@ Examples:
   entra reports settings"
     )]
     Reports(ReportsArgs),
+    #[command(
+        about = "Query the Microsoft 365 unified audit log, with the Touch ID protected audit sign-in",
+        long_about = "\
+Query the Microsoft 365 unified audit log through Microsoft Graph.
+
+These commands need the audit sign-in from 'entra auth login --audit', which \
+only the signed macOS release build can keep, and they ask for Touch ID once \
+per command. They use one account: the default, or the one named by \
+--account, matched exactly. They do not retry with other accounts.
+
+'audit query create' is the only command that creates anything in the \
+tenant; --no-write refuses it.",
+        after_help = "\
+Examples:
+  entra audit query create --days 7 --preset ediscovery
+  entra audit query get <query-id> --wait
+  entra audit query list"
+    )]
+    Audit(AuditArgs),
     #[command(
         about = "Show the profile of the account you are signed in as",
         after_help = "\
@@ -1067,7 +1087,6 @@ async fn run(mut cli: Cli) -> Result<()> {
         );
         cli.timeout = 600;
     }
-    let _capability_guard = cli.no_write;
     let _color_contract = &cli.color;
     let output = OutputOptions {
         format: if cli.json {
@@ -1106,7 +1125,97 @@ async fn run(mut cli: Cli) -> Result<()> {
                 .await
                 .map_err(|error| suggest_account_on_refusal(error, explicit_account))
         }
+        Command::Audit(args) => run_audit(&cli, &output, store, args.command).await,
     }
+}
+
+/// Runs an audit command. The order is fixed: check the arguments, refuse
+/// `create` under `--no-write`, find the account with no network call, and
+/// only then read the audit sign-in, which asks for Touch ID.
+async fn run_audit(
+    cli: &Cli,
+    output: &OutputOptions,
+    store: Arc<dyn CredentialStore>,
+    command: AuditCommand,
+) -> Result<()> {
+    let AuditCommand::Query(query) = command;
+    let command = query.command;
+    let request = match &command {
+        QueryCommand::Create(args) => Some(QueryRequest::build(
+            args,
+            Utc::now(),
+            &crate::audit::name_suffix()?,
+        )?),
+        QueryCommand::Get(args) => {
+            crate::audit::check_query_id(&args.id)?;
+            None
+        }
+        QueryCommand::List => None,
+    };
+    if request.is_some() && cli.no_write {
+        return Err(EntraError::WriteRefused);
+    }
+    let protected = platform_store();
+    let graph = audit_graph_client(cli, store, protected.as_ref(), command.label()).await?;
+    match (&command, request) {
+        (QueryCommand::Create(_), Some(request)) => {
+            crate::audit::create(io::stdout(), output, &graph, &request).await
+        }
+        (QueryCommand::Get(args), _) => {
+            crate::audit::get(
+                io::stdout(),
+                output,
+                &graph,
+                args,
+                crate::audit::POLL_INTERVAL,
+            )
+            .await
+        }
+        _ => crate::audit::list(io::stdout(), output, &graph).await,
+    }
+}
+
+/// A Graph client that carries the audit access token. The account is the
+/// default or `--account`, matched exactly against the stored accounts with
+/// no network call and no fallback. The everyday token is never loaded, so
+/// a problem with it cannot block or leak into an audit command.
+async fn audit_graph_client(
+    cli: &Cli,
+    store: Arc<dyn CredentialStore>,
+    protected: &dyn ProtectedStore,
+    command: &str,
+) -> Result<GraphClient> {
+    let config = Config::load().map_err(|error| error.context("loading config"))?;
+    let accounts = crate::auth::list_accounts()?;
+    let account = audit_login_account(cli.account.as_deref(), &config, &accounts)?;
+    if config.audit_client_for(&account.email).is_none() {
+        return Err(EntraError::message(format!(
+            "{} has no audit sign-in; run 'entra auth login --audit' first",
+            sanitize(&account.email)
+        )));
+    }
+    let verbose = cli.verbose;
+    let token = audit_access_token(
+        protected,
+        &account.email,
+        command,
+        async |credential: &AuditCredential| {
+            Authenticator::new(store, &credential.client_id, &credential.tenant_id)?
+                .redeem_audit(&credential.refresh_token, verbose)
+                .await
+        },
+    )
+    .await
+    .map_err(|error| error.context(format!("reading the audit sign-in for {}", account.email)))?;
+    let graph = GraphClient::new(
+        token.secret(),
+        Duration::from_secs(cli.timeout),
+        cli.verbose,
+    )?;
+    Ok(match terminal_progress() {
+        Some(sink) => graph.with_progress(sink),
+        None => graph,
+    })
 }
 
 fn validate_command(command: &Command, json: bool) -> Result<()> {
@@ -1184,6 +1293,12 @@ fn table_columns(command: &Command, plain: bool) -> Option<&'static [&'static st
             ReportsCommand::CopilotSummary(_) => Some(columns::COPILOT_APPS),
             ReportsCommand::CopilotTrend(_) => Some(columns::COPILOT_TREND),
             ReportsCommand::Settings => Some(columns::REPORT_SETTINGS),
+        },
+        Command::Audit(AuditArgs {
+            command: AuditCommand::Query(query),
+        }) => match query.command {
+            QueryCommand::List => Some(columns::AUDIT_QUERIES),
+            QueryCommand::Create(_) | QueryCommand::Get(_) => Some(columns::AUDIT_QUERY),
         },
     }
 }

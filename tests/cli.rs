@@ -638,3 +638,60 @@ fn auth_list_reports_the_audit_sign_in_from_config_alone() {
         .stdout(predicate::str::contains("AUDIT"))
         .stdout(predicate::str::contains("yes"));
 }
+
+#[test]
+fn no_write_refuses_an_audit_query_before_any_account_lookup() {
+    let temporary = tempfile::tempdir().unwrap();
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args([
+            "--no-write",
+            "--json",
+            "audit",
+            "query",
+            "create",
+            "--days",
+            "7",
+            "--preset",
+            "ediscovery",
+        ])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "WriteRefused");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn audit_arguments_are_checked_before_no_write_and_sign_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args([
+            "--no-write",
+            "audit",
+            "query",
+            "create",
+            "--from",
+            "2026-11-02",
+            "--to",
+            "2026-11-01",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--from must be before --to"));
+}
+
+#[test]
+fn audit_reads_still_run_under_no_write() {
+    let temporary = tempfile::tempdir().unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args(["--no-write", "audit", "query", "list"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("WriteRefused").not())
+        .stderr(predicate::str::contains("--no-write").not());
+}

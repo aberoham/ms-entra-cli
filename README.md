@@ -14,8 +14,10 @@ users can follow the [Windows](#windows) install instructions below. Setup
 requires your own app registration with administrator consent
 ([docs/auth.md](docs/auth.md)).
 
-Read-only. There is no write path: changing a person's manager belongs in the
-systems of record that feed the directory, not in a lookup tool.
+It never changes the directory: changing a person's manager belongs in the
+systems of record that feed the directory, not in a lookup tool. The one
+command that creates anything is `entra audit query create`, which submits a
+unified audit log query; `--no-write` refuses it.
 
 ## What it finds
 
@@ -184,12 +186,15 @@ identity. An explicit `--account` is strict:
 entra --account alex.smith@login.example.test user get someone@example.com
 ```
 
-The audit commands of a later release need a second sign-in,
+The audit commands, `entra audit query create`, `list` and `get`, query the
+Microsoft 365 unified audit log, for example for who opened an eDiscovery case
+or requested an export. They need a second sign-in,
 `entra auth login --audit`, through its own app registration with
 `AuditLogsQuery.Read.All`. That permission reads audit records from every
 service, so it never reaches the everyday sign-in, and the macOS release keeps
-its refresh token behind Touch ID. See
-[docs/auth.md](docs/auth.md#the-audit-sign-in).
+its refresh token behind Touch ID, asking for a fingerprint once per audit
+command. See [docs/auth.md](docs/auth.md#the-audit-sign-in) and
+[docs/command-reference.md](docs/command-reference.md#audit-log-queries).
 
 ## Documentation
 

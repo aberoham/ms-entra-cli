@@ -482,8 +482,8 @@ audit_mode() {
   fi
   echo "    assignment required, ${#user_ids[@]} user(s) assigned, per-user grants exact"
   echo
-  echo "==> Each assigned person signs in with:"
-  echo "    entra auth login --audit --audit-client-id $audit_client --tenant-id $TENANT_ID"
+  echo "==> Each assigned person signs in with their own address in place of <email>:"
+  echo "    entra auth login --audit --account <email> --audit-client-id $audit_client --tenant-id $TENANT_ID"
   exit 0
 }
 

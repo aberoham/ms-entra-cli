@@ -705,8 +705,10 @@ expiry (`expires_at`). When background refresh runs:
 
 ## The audit sign-in
 
-The audit commands of a later release read the Microsoft 365 unified audit
-log, for example to see who created an eDiscovery case or ran an export. That
+The audit commands
+([command reference](command-reference.md#audit-log-queries)) query the
+Microsoft 365 unified audit log, for example to see who created an eDiscovery
+case or requested an export. That
 needs the delegated permission `AuditLogsQuery.Read.All`, which reads audit
 records from every service on behalf of the signed-in user. `entra` keeps it
 out of the everyday sign-in entirely: the audit sign-in has its own app
@@ -795,8 +797,11 @@ see Microsoft's guide on
 ### Sign in
 
 ```bash
-entra auth login --audit --audit-client-id <audit-application-client-id> --tenant-id <tenant-id>
+entra auth login --audit --account <email> --audit-client-id <audit-application-client-id> --tenant-id <tenant-id>
 ```
+
+The setup script prints this command with the IDs filled in. Pass
+`--account` unless the person signing in is the default account.
 
 - It needs the signed macOS release build (from GitHub or Homebrew) on a Mac
   with Touch ID and at least one enrolled finger. A source build, a re-signed
@@ -843,7 +848,9 @@ granted scope and the refresh token; no access token is stored.
 - Each audit command reads the item once, with a Touch ID prompt that names
   the command, redeems the refresh token for an access token held in memory,
   and replaces the stored refresh token in place when the identity platform
-  issues a new one. These steps run under a per-account lock file in the
+  issues a new one. The in-place update reuses the read's Touch ID approval,
+  so a command asks for one fingerprint; the prompt reads "Entra is trying to
+  use the audit sign-in of <email> for 'entra <command>'". These steps run under a per-account lock file in the
   per-user local data directory, which `auth login --audit` and
   `auth logout` also hold while they change the item and `config.json`.
 - A cancelled prompt, Touch ID being unavailable or locked out, a session with
@@ -920,6 +927,10 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 | `ProtectedCredentialMissingEntitlement` | The keychain refused this copy of `entra` (`OSStatus` -34018) |
 | `ProtectedCredentialBiometryUnavailable` | Touch ID is unavailable, not enrolled or locked out |
 | `ProtectedCredentialRefused` | Any other keychain refusal; the message keeps the `OSStatus` |
+| `WriteRefused` | `--no-write` refused `audit query create` before sign-in |
+| `AuditQueryOutcomeUnknown` | The answer to `audit query create` was lost and the query was not found by its name; it was not sent again |
+| `AuditQueryFailed`, `AuditQueryCancelled`, `AuditQueryStatusUnknown` | `audit query get --wait` read a final status other than `succeeded` |
+| `AuditQueryWaitTimeout` | `audit query get --wait` reached `--wait-timeout`; the query keeps running |
 | Preserved Graph or OAuth code | Server error code (such as `S2SUnauthorized`) with HTTP status. Exceptions return `CommandFailed` with `status` 0: device-code `access_denied` and `invalid_grant`, browser callback errors, and a failed profile request during sign-in |
 | `CommandFailed` | Local validation, keyring or wrapped error (`status` 0); `consent_required` / `AADSTS65001` on `auth refresh` is converted to `CommandFailed` with remedial guidance |
 

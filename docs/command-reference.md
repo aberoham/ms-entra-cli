@@ -3,9 +3,11 @@
 A practical map of the current surface. Run `entra <command> --help` for the
 exact generated help on the installed binary.
 
-Every command reads. There is no write path: changing a person's manager or
-attributes belongs in the systems of record — the human-resources system that
-feeds the directory — not in a lookup tool.
+Every command reads the directory and none changes it: changing a person's
+manager or attributes belongs in the systems of record — the human-resources
+system that feeds the directory — not in a lookup tool. One command creates
+something in the tenant: `entra audit query create` adds an audit log query,
+which `--no-write` refuses; see [Audit log queries](#audit-log-queries).
 
 ## Permissions per command
 
@@ -25,6 +27,7 @@ feeds the directory — not in a lookup tool.
 | `entra licences holders` | `User.Read.All`; a licence name in `--sku` also needs what `licences list` needs |
 | `entra reports copilot-*` | `Reports.Read.All`, and a role such as Reports Reader or AI Administrator (Global Reader cannot read per-person rows); `copilot-usage` also needs `User.Read.All` |
 | `entra reports settings` | `ReportSettings.Read.All`, and a role as for `copilot-*` |
+| `entra audit query *` | The audit sign-in (`entra auth login --audit`) with `AuditLogsQuery.Read.All`; the account may also need the Audit Logs or View-Only Audit Logs role in Microsoft Purview |
 | `entra auth *` | none beyond sign-in |
 
 See [auth.md](auth.md) for which fields fall on each side of that line.
@@ -66,7 +69,7 @@ flags add their scopes to that set once the matching consent has been granted.
 To narrow a session, sign in again with `auth login`.
 
 `auth login --audit` makes a second, separate sign-in for the account, through
-its own app registration, for the audit commands of a later release. It
+its own app registration, for the [audit commands](#audit-log-queries). It
 requests exactly `offline_access`, `User.Read` and `AuditLogsQuery.Read.All`,
 and keeps the refresh token in the macOS keychain behind Touch ID; see
 [auth.md](auth.md#the-audit-sign-in). It needs the signed macOS release build
@@ -195,6 +198,88 @@ be matched to the directory: `copilot-usage` leaves company empty and
 The report routes are read from Graph's beta endpoint, because v1.0 serves
 them only as CSV. Like `licences`, `reports` commands run as one account and
 do not move to another on a refusal.
+
+## Audit log queries
+
+```text
+entra audit query create (--from TIME --to TIME | --days N)
+                         [--operation NAME]... [--record-type TYPE]...
+                         [--user SIGN-IN-NAME]... [--ip ADDRESS]... [--object-id ID]...
+                         [--keyword TEXT] [--preset ediscovery] [--name TEXT]
+entra audit query list
+entra audit query get QUERY-ID [--wait] [--wait-timeout MINUTES]
+```
+
+These query the Microsoft 365 unified audit log through Microsoft Graph. They
+need the audit sign-in from `entra auth login --audit`
+([auth.md](auth.md#the-audit-sign-in)), so they run only from the signed
+macOS release build, and each command asks for Touch ID once. They use the
+default account, or the one named by `--account` matched exactly against the
+stored accounts, and never move to another account.
+
+A query runs in the background, often for half an hour or more, so the work
+takes three steps: `create` submits a query and prints its id, `get --wait`
+waits for it, and a later release reads its records. A stopped session
+resumes from the id.
+
+**`create`** sends one request that adds a query object to the tenant. It
+counts against the tenant's limit on submissions in a rolling 24 hours, is
+itself audited, and cannot be deleted. `--no-write` refuses it before
+sign-in. Arguments are checked first:
+
+- The range is `--from` and `--to`, each an RFC 3339 time with an offset
+  (`2026-11-01T09:00:00Z`, `2026-11-01T10:00:00+01:00`) or a date read as
+  midnight UTC (`2026-11-01`), with `--from` before `--to`. Or it is
+  `--days N`, the N days ending now, from 1 to 365.
+- `--record-type` is one of Graph's audit record types
+  ([the `auditLogRecordType` list](https://learn.microsoft.com/en-us/graph/api/security-auditcoreroot-post-auditlogqueries?view=graph-rest-1.0#request-body)),
+  in any case.
+- `--user` is a sign-in name, `--ip` an IPv4 or IPv6 address. `--operation`
+  (up to 128 characters), `--object-id` (up to 400), `--keyword` and `--name`
+  are printable text.
+- Values of one filter match any of them; different filters must all match.
+- An error about a filter value names the flag and the value's position,
+  never the value, because filter values are directory data. `--verbose`
+  logs each filter's name and number of values only.
+
+`--preset ediscovery` adds the `Discovery` and `AeD` record types, which hold
+the activity of Microsoft Purview eDiscovery: cases, searches, statistics,
+samples and exports. Further `--record-type` values are added to them;
+`--operation` values narrow the result to those operations. The audit log
+records who requested an export and who opened its status, not who fetched
+the file.
+
+The query's name is `--name`, or `entra` and the UTC time, followed by a
+random suffix. The request is sent once. If its answer is lost (no answer, a
+timeout, a 5xx status or an unreadable reply), `create` lists the queries once
+and looks for that exact name. Found, it prints the query; not found, it fails
+with `AuditQueryOutcomeUnknown` and the name to look for later. It never sends
+the request again. A 429 means the tenant reached its limit on submissions or
+on queries running at once; nothing was created, and the error gives any wait
+Graph asked for.
+
+**`list`** shows every query in the tenant, with id, name, status and range.
+Graph records neither who created a query nor when.
+
+**`get`** shows one query's status and filters, the approximate number of
+records once it has run, and whether it passed its record limit. Without
+`--wait` it succeeds whatever the status. With `--wait` it reads the status
+every 30 seconds and prints each change on stderr. It succeeds on
+`succeeded`, and fails with `AuditQueryFailed`, `AuditQueryCancelled`,
+`AuditQueryStatusUnknown` or, after `--wait-timeout` minutes (default 60, at
+most 240), `AuditQueryWaitTimeout`. The access token is not renewed while
+waiting, because that would ask for Touch ID again; if it expires, the error
+says to run `get --wait` again.
+
+Names and filters of queries are text that other administrators typed. Tables
+sanitise them, and `--json --wrap-untrusted` wraps every one except the id,
+status, times and record types.
+
+| Command | JSON result |
+|---|---|
+| `audit query create` | The created query, as `get` returns it |
+| `audit query list` | One query object per query |
+| `audit query get` | `{"id", "displayName", "status", "filterStartDateTime", "filterEndDateTime", "recordTypeFilters", "operationFilters", "userPrincipalNameFilters", "ipAddressFilters", "objectIdFilters", "serviceFilters", "administrativeUnitIdFilters", "keywordFilter", "approximateReturnedRecordCount", "isRecordCountLimitExceeded", "recordCountLimit"}` |
 
 ## User lookups
 
@@ -460,7 +545,7 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 | `--timeout N` | Request timeout in seconds; 0 means 60, and values above 600 are clamped to 600 |
 | `--verbose` | Underlying request detail on stderr |
 | `--color auto\|never\|always` | Accepted for compatibility; output is not coloured |
-| `--no-write` | Refuse any mutating operation; every command is read-only today |
+| `--no-write` | Refuse any command that creates or changes anything in the tenant; today that is only `audit query create`, refused before sign-in |
 | `--no-input` | Fail rather than prompt; use in automation |
 | `--wrap-untrusted` | Mark directory free-text as untrusted content |
 
