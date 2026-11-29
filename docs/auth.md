@@ -773,8 +773,9 @@ AUDIT=1 AUDIT_USERS="you@example.com" APPLY=1 ./contrib/create-entra-app.sh
 | `AUDIT_APP_NAME` | Display name to find or create. Defaults to `Entra CLI (audit log queries)`. |
 | `APPLY=1` | Make the changes in the plan. |
 
-Before any change the script refuses a registration that is also the everyday
-one (`CLIENT_ID`, `ENTRA_CLIENT_ID` or the saved everyday client), that
+Before any change the script refuses a registration that is also an everyday
+one (`CLIENT_ID`, `ENTRA_CLIENT_ID`, or the client of any account in
+`config.json` or the account files, which needs `jq`), that
 requests any permission besides the three above, or that has a tenant-wide
 (`AllPrincipals`) consent grant. With `APPLY=1` it creates what is missing,
 requires assignment before any consent exists, assigns each named user, and
@@ -808,7 +809,12 @@ entra auth login --audit --audit-client-id <audit-application-client-id> --tenan
   refused with `--audit`.
 - The tenant comes from `--tenant-id`, else the saved audit tenant, else the
   everyday sign-in's tenant. It must be a directory ID, not `common`,
-  `organizations` or `consumers`, and must match the everyday sign-in's.
+  `organizations` or `consumers`, and must match the everyday sign-in's. An
+  everyday sign-in made through `common` has no directory ID to compare, so
+  the audit sign-in is refused until the everyday one is repeated with
+  `entra auth login --tenant-id <tenant-id>`.
+- The audit registration must differ from every everyday registration that
+  `config.json` or an account file records, for any account.
 - The sign-in raises no Touch ID prompt. Signing in again replaces the stored
   audit credential.
 - `config.json` gains `audit_clients`, with the audit client ID and tenant ID
@@ -835,7 +841,8 @@ granted scope and the refresh token; no access token is stored.
   the command, redeems the refresh token for an access token held in memory,
   and replaces the stored refresh token in place when the identity platform
   issues a new one. These steps run under a per-account lock file in the
-  per-user local data directory.
+  per-user local data directory, which `auth login --audit` and
+  `auth logout` also hold while they change the item and `config.json`.
 - A cancelled prompt, Touch ID being unavailable or locked out, a session with
   no desktop login such as SSH, and any other keychain refusal end the command
   with an error. Nothing falls back to an unprotected copy.
@@ -854,8 +861,8 @@ they never raise a prompt. `auth refresh` never touches the audit credential.
 `auth logout --audit` removes only the audit sign-in and its entry. Deleting
 the item needs no Touch ID. A build that cannot reach the protected keychain
 still signs out the everyday account, removes the `audit_clients` entry, and
-warns that the item stays in the keychain until the release build or Keychain
-Access removes it; `auth logout --audit` on such a build refuses before
+warns that the item stays in the keychain. Remove it in Keychain Access, or
+sign in again and run `auth logout --audit` with the release build; `auth logout --audit` on such a build refuses before
 changing anything.
 
 ## Diagnostics
@@ -902,7 +909,7 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 | `AuditScopeRefused` | An audit scope was passed to everyday `auth login` or `auth refresh` |
 | `AuditClientConflict` | The everyday and audit sign-ins named the same registration |
 | `AuditScopeInEverydayToken` | An everyday token was granted, or stored with, an audit scope; it was not stored or used |
-| `AuditNeedsEverydaySignIn` | `auth login --audit` for an account with no everyday sign-in |
+| `AuditNeedsEverydaySignIn` | `auth login --audit --account` names an address with no everyday sign-in (with no stored account at all, the error is `CommandFailed`) |
 | `AuditAccountMismatch` | The audit sign-in completed as a different account; nothing was stored |
 | `ProtectedStoreUnavailable` | This build or platform cannot use the protected keychain |
 | `ProtectedCredentialCancelled` | The Touch ID prompt was cancelled |

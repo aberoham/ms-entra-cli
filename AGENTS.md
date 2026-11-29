@@ -220,19 +220,28 @@ fallback. Preserve these rules:
   fallback to the current token, so the fallback cannot swallow the refusal.
 - The audit client never comes from `--client-id`, `ENTRA_CLIENT_ID` or
   `clients`; everyday login refuses a saved audit client and audit login
-  refuses a saved everyday client. Clap counts a value from an environment
-  variable as given, so the command-line check compares with the variable.
+  refuses any everyday client in `clients` or an account file. Clap reports
+  an environment value like a typed one, and its conflicts fire on both, so
+  `record_flag_sources` reads `ValueSource` to refuse only a typed flag.
+- The audit tenant must equal the everyday sign-in's directory id, from
+  `clients` or the account file. An everyday sign-in through a generic
+  authority is refused, because the match cannot be checked.
 - `config.json` `audit_clients[email]` holds the audit client and tenant.
   `clients`, `default_account`, the account files and `entra:token:<email>`
   do not change. `auth list` and `auth status` read `audit_clients` only and
   never the protected item.
 - Every refusal of `auth login --audit` (account, registration, tenant,
-  entitlements, Touch ID availability) comes before the sign-in starts. The
+  entitlements, Touch ID availability) comes before the sign-in starts. An
+  everyday token response with an audit scope is refused before the profile
+  request, so the token is never sent anywhere. The
   audit account is a stored address matched exactly, with no network call.
 - The stored record holds no access token. A login deletes and adds; a
   rotation updates in place and never creates an item, and a failed update
   warns and continues. Store, read, redeem, update and delete run under the
-  per-account lock.
+  per-account lock, and login and logout hold it across their `config.json`
+  update. `store_audit_sign_in` and `remove_audit_credential` expect the
+  caller to hold it; the lock is a file lock, so taking it twice in one
+  process would block.
 - `auth logout` removes both credentials, the audit one first;
   `auth logout --audit` only the audit one. A build without the release
   entitlements warns and signs out the everyday account, but refuses

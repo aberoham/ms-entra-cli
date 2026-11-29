@@ -77,7 +77,8 @@ saved at an earlier audit sign-in, never from `--client-id` or
 `ENTRA_CLIENT_ID`; `--client-id` on the command line is refused with
 `--audit`, and so are the scope flags. The tenant comes from `--tenant-id`,
 else the saved audit tenant, else the everyday sign-in's tenant, and must be a
-directory ID that matches the everyday sign-in's. A sign-in whose granted
+directory ID that matches the everyday sign-in's; an everyday sign-in made
+through `common` must first be repeated with `--tenant-id`. A sign-in whose granted
 scopes lack `AuditLogsQuery.Read.All` is stored with a warning, because every
 narrower audit permission returns empty results without an error.
 
@@ -91,7 +92,7 @@ is stored with one, is refused with `AuditScopeInEverydayToken`; see
 removes only the audit sign-in. Removing the audit sign-in needs no Touch ID.
 A build that cannot reach the protected keychain, such as a source build,
 still signs out the everyday account and warns that an audit sign-in it cannot
-remove stays in the keychain; with `--audit` it refuses before changing
+remove stays in the keychain, to be removed in Keychain Access; with `--audit` it refuses before changing
 anything. `auth list` and `auth status` report whether an audit sign-in is
 configured from `config.json` alone, so they never raise a Touch ID prompt.
 
