@@ -192,6 +192,12 @@ graph_scan() {
       echo "error: could not read a Microsoft Graph list; nothing more was checked or changed" >&2
       return 1
     fi
+    # jq accepts an empty body without complaint, so check the page's shape
+    # before reading it.
+    if ! jq -e 'type == "object" and (.value | type) == "array"' <<<"$page" >/dev/null 2>&1; then
+      echo "error: a Microsoft Graph list page had no value array; nothing more was checked or changed" >&2
+      return 1
+    fi
     jq -r "$@" "$filter" <<<"$page" || return 1
     url=$(jq -r '.["@odata.nextLink"] // empty' <<<"$page") || return 1
     if [ -n "$url" ] && [[ "$url" != https://graph.microsoft.com/* ]]; then
@@ -314,8 +320,8 @@ audit_mode() {
         ((.publicClient.redirectUris // []) | index("http://localhost/callback") != null)] | @tsv')
     if [ "$shape" != $'AzureADMyOrg\ttrue\ttrue' ]; then
       echo "error: registration $audit_client is not a single-tenant public client with the" >&2
-      echo "redirect URI http://localhost/callback (found: $shape). Fix it, or unset" >&2
-      echo "AUDIT_CLIENT_ID so the script creates one." >&2
+      echo "redirect URI http://localhost/callback (found: $shape). Fix the registration," >&2
+      echo "or set AUDIT_CLIENT_ID to one that has those settings." >&2
       exit 1
     fi
     local other held
