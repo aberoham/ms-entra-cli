@@ -10,7 +10,10 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::error::{EntraError, Result};
-use crate::model::{AuditQuery, Group, ManagedUser, Page, ReportSettings, SubscribedSku, User};
+use crate::model::{
+    AuditQuery, DirectoryObject, GraphGroup, Group, ManagedUser, Page, ReportSettings,
+    SubscribedSku, User,
+};
 use crate::output::sanitize;
 
 pub const GRAPH_V1: &str = "https://graph.microsoft.com/v1.0/";
@@ -114,6 +117,52 @@ const GROUP_FIELDS: &[&str] = &[
     "groupTypes",
     "onPremisesSyncEnabled",
 ];
+
+/// The properties `group get` and `group search` read: the classifying
+/// fields plus the group's description, addresses and on-premises name.
+const GROUP_RECORD_FIELDS: &[&str] = &[
+    "id",
+    "displayName",
+    "description",
+    "mail",
+    "mailEnabled",
+    "securityEnabled",
+    "groupTypes",
+    "onPremisesSyncEnabled",
+    "onPremisesSamAccountName",
+    "proxyAddresses",
+    "createdDateTime",
+];
+
+/// The largest `$top` Graph accepts for a directory collection page.
+const MAX_PAGE_SIZE: usize = 999;
+
+/// The properties read for a group's members and owners. Graph fills those
+/// each object type has and leaves the rest out.
+const MEMBER_FIELDS: &[&str] = &["id", "displayName", "mail", "userPrincipalName"];
+
+/// Names the permission a refused group read needs. `GroupMember.Read.All`
+/// is the least-privileged delegated permission Graph documents for reading
+/// a group, its members and its owners.
+pub(crate) fn group_read_permission(error: EntraError, action: &str) -> EntraError {
+    error.permission_with_scope(
+        action,
+        "GroupMember.Read.All",
+        "Have an administrator grant it, then run 'entra auth refresh --groups' (or sign in again with 'entra auth login --directory --groups')",
+    )
+}
+
+fn group_read_error(error: EntraError, key: &str, action: &str) -> EntraError {
+    if error.is_permission() {
+        group_read_permission(error, action)
+    } else if error.is_not_found() {
+        EntraError::GroupNotFound {
+            key: key.to_owned(),
+        }
+    } else {
+        error.context(format!("trying to {action} for {key:?}"))
+    }
+}
 
 fn group_permission(error: EntraError) -> EntraError {
     error.permission_with_scope(
@@ -569,6 +618,126 @@ impl GraphClient {
             )));
         }
         Ok((transitive, direct))
+    }
+
+    /// Reads one group by object id or by any of its SMTP addresses. An
+    /// address is matched against the primary mail and every proxy address;
+    /// both filters are default Graph queries, so no `ConsistencyLevel`
+    /// header is needed.
+    pub async fn get_group(&self, key: &str) -> Result<GraphGroup> {
+        let group = if key.contains('@') {
+            self.find_group_by_address(key).await?
+        } else {
+            let mut url = self.group_url(key)?;
+            url.query_pairs_mut()
+                .append_pair("$select", &GROUP_RECORD_FIELDS.join(","));
+            self.get_json(url)
+                .await
+                .map_err(|error| group_read_error(error, key, "read the group"))?
+        };
+        if group.group.id.is_empty() {
+            return Err(EntraError::message(
+                "Graph returned the group without its object id, so its members and owners cannot be read",
+            ));
+        }
+        Ok(group)
+    }
+
+    async fn find_group_by_address(&self, address: &str) -> Result<GraphGroup> {
+        let escaped = odata_literal(address)?;
+        let filter = format!(
+            "mail eq '{escaped}' or proxyAddresses/any(p:p eq 'smtp:{}')",
+            escaped.to_ascii_lowercase()
+        );
+        let mut url = self.collection_url("groups")?;
+        url.query_pairs_mut()
+            .append_pair("$select", &GROUP_RECORD_FIELDS.join(","))
+            .append_pair("$filter", &filter)
+            .append_pair("$top", "2");
+        let found: Vec<GraphGroup> = self
+            .get_all_pages(url, Some(2))
+            .await
+            .map_err(|error| group_read_error(error, address, "read the group"))?;
+        if found.len() > 1 {
+            return Err(EntraError::AmbiguousGroup {
+                key: address.to_owned(),
+                candidates: found
+                    .iter()
+                    .map(|group| {
+                        format!(
+                            "{} ({})",
+                            sanitize(&group.group.display_name),
+                            sanitize(&group.group.id)
+                        )
+                    })
+                    .collect(),
+            });
+        }
+        found
+            .into_iter()
+            .next()
+            .ok_or_else(|| EntraError::GroupNotFound {
+                key: address.to_owned(),
+            })
+    }
+
+    /// Reads a group's members, every one including those that belong
+    /// through a nested group, and the direct ones, so each can be marked.
+    pub async fn get_group_members(
+        &self,
+        group_id: &str,
+        key: &str,
+    ) -> Result<(Vec<DirectoryObject>, Vec<DirectoryObject>)> {
+        let action = "read group members";
+        let transitive = self.group_relation(group_id, "transitiveMembers").await;
+        let transitive = transitive.map_err(|error| group_read_error(error, key, action))?;
+        let direct = self.group_relation(group_id, "members").await;
+        let direct = direct.map_err(|error| group_read_error(error, key, action))?;
+        Ok((transitive, direct))
+    }
+
+    pub async fn get_group_owners(
+        &self,
+        group_id: &str,
+        key: &str,
+    ) -> Result<Vec<DirectoryObject>> {
+        self.group_relation(group_id, "owners")
+            .await
+            .map_err(|error| group_read_error(error, key, "read group owners"))
+    }
+
+    /// Finds groups whose display name, primary mail or any SMTP address
+    /// starts with the text, case ignored.
+    pub async fn search_groups(&self, query: &str, top: usize) -> Result<Vec<GraphGroup>> {
+        let escaped = odata_literal(query)?;
+        let filter = format!(
+            "startswith(displayName,'{escaped}') or startswith(mail,'{escaped}') or proxyAddresses/any(p:startswith(p,'smtp:{}'))",
+            escaped.to_ascii_lowercase()
+        );
+        let mut url = self.collection_url("groups")?;
+        url.query_pairs_mut()
+            .append_pair("$select", &GROUP_RECORD_FIELDS.join(","))
+            .append_pair("$filter", &filter)
+            .append_pair("$top", &top.clamp(1, MAX_PAGE_SIZE).to_string());
+        self.get_all_pages(url, Some(top.max(1)))
+            .await
+            .map_err(|error| {
+                if error.is_permission() {
+                    group_read_permission(error, "search groups")
+                } else {
+                    error.context(format!("searching groups for {query:?}"))
+                }
+            })
+    }
+
+    async fn group_relation(&self, group_id: &str, relation: &str) -> Result<Vec<DirectoryObject>> {
+        let mut url = self.group_url(group_id)?;
+        url.path_segments_mut()
+            .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?
+            .push(relation);
+        url.query_pairs_mut()
+            .append_pair("$select", &MEMBER_FIELDS.join(","));
+        self.get_all_pages(url, None).await
     }
 
     pub async fn get_chain(&self, key: &str, max_depth: usize) -> Result<Vec<User>> {
@@ -1120,6 +1289,19 @@ impl GraphClient {
             .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?
             .pop_if_empty()
             .push(segment);
+        Ok(url)
+    }
+
+    fn group_url(&self, key: &str) -> Result<Url> {
+        if matches!(key.trim(), "" | "." | "..") {
+            return Err(EntraError::GroupNotFound {
+                key: key.to_owned(),
+            });
+        }
+        let mut url = self.collection_url("groups")?;
+        url.path_segments_mut()
+            .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?
+            .push(key);
         Ok(url)
     }
 
@@ -2700,5 +2882,194 @@ mod tests {
             .unwrap();
         assert_eq!(query.status, "unknownFutureValue");
         assert!(query.record_type_filters.is_empty());
+    }
+
+    fn graph_group_json(id: &str, name: &str) -> Value {
+        json!({
+            "id": id,
+            "displayName": name,
+            "mail": "Example-List@example.test",
+            "mailEnabled": true,
+            "securityEnabled": false,
+            "groupTypes": [],
+            "onPremisesSyncEnabled": true,
+            "proxyAddresses": ["SMTP:Example-List@example.test", "smtp:Example-List@example.com"]
+        })
+    }
+
+    #[tokio::test]
+    async fn group_address_matches_mail_or_any_alias_without_advanced_queries() {
+        let server = MockServer::start().await;
+        let group_id = "00000000-0000-4000-8000-0000000000c1";
+        Mock::given(method("GET"))
+            .and(path("/v1.0/groups"))
+            .and(query_param(
+                "$filter",
+                "mail eq 'Example-List@example.com' or proxyAddresses/any(p:p eq 'smtp:example-list@example.com')",
+            ))
+            .and(query_param("$top", "2"))
+            .and(query_param("$select", GROUP_RECORD_FIELDS.join(",")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [graph_group_json(group_id, "Example List")]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let group = client(&server)
+            .await
+            .get_group("Example-List@example.com")
+            .await
+            .unwrap();
+        assert_eq!(group.group.id, group_id);
+        assert_eq!(group.proxy_addresses.len(), 2);
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|request| !request.headers.contains_key("consistencylevel")));
+        assert!(!requests[0]
+            .url
+            .query_pairs()
+            .any(|(name, _)| name == "$count"));
+    }
+
+    #[tokio::test]
+    async fn an_address_held_by_two_groups_is_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/groups"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [
+                    graph_group_json("00000000-0000-4000-8000-0000000000c2", "First"),
+                    graph_group_json("00000000-0000-4000-8000-0000000000c3", "Second")
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let error = client(&server)
+            .await
+            .get_group("list@example.test")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EntraError::AmbiguousGroup { .. }),
+            "{error}"
+        );
+        assert_eq!(error.metadata(), ("AmbiguousGroup", 0));
+    }
+
+    #[tokio::test]
+    async fn a_missing_group_is_group_not_found_by_address_and_by_id() {
+        let server = MockServer::start().await;
+        let group_id = "00000000-0000-4000-8000-0000000000c4";
+        Mock::given(method("GET"))
+            .and(path("/v1.0/groups"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{group_id}")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "error": {"code": "Request_ResourceNotFound", "message": "not found"}
+            })))
+            .mount(&server)
+            .await;
+
+        let graph = client(&server).await;
+        for key in ["nobody@example.test", group_id] {
+            let error = graph.get_group(key).await.unwrap_err();
+            assert!(
+                matches!(error, EntraError::GroupNotFound { .. }),
+                "{key}: {error}"
+            );
+            assert_eq!(error.metadata(), ("ResourceNotFound", 404));
+        }
+    }
+
+    #[tokio::test]
+    async fn group_members_read_both_relationships_by_object_id() {
+        let server = MockServer::start().await;
+        let group_id = "00000000-0000-4000-8000-0000000000c5";
+        for (relation, members) in [
+            (
+                "transitiveMembers",
+                json!([
+                    {"@odata.type": "#microsoft.graph.user", "id": "00000000-0000-4000-8000-0000000000d1", "displayName": "Direct Person"},
+                    {"@odata.type": "#microsoft.graph.user", "id": "00000000-0000-4000-8000-0000000000d2", "displayName": "Nested Person"}
+                ]),
+            ),
+            (
+                "members",
+                json!([
+                    {"@odata.type": "#microsoft.graph.user", "id": "00000000-0000-4000-8000-0000000000d1", "displayName": "Direct Person"}
+                ]),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v1.0/groups/{group_id}/{relation}")))
+                .and(query_param("$select", MEMBER_FIELDS.join(",")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": members})))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let (transitive, direct) = client(&server)
+            .await
+            .get_group_members(group_id, "list@example.test")
+            .await
+            .unwrap();
+        assert_eq!(transitive.len(), 2);
+        assert_eq!(direct.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refused_owner_read_names_the_group_scope() {
+        let server = MockServer::start().await;
+        let group_id = "00000000-0000-4000-8000-0000000000c6";
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{group_id}/owners")))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {"code": "Authorization_RequestDenied", "message": "Insufficient privileges"}
+            })))
+            .mount(&server)
+            .await;
+
+        let error = client(&server)
+            .await
+            .get_group_owners(group_id, "list@example.test")
+            .await
+            .unwrap_err();
+        assert!(error.is_authorization_failure());
+        assert!(
+            error.to_string().contains("GroupMember.Read.All"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn group_search_matches_name_mail_and_alias_prefixes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/groups"))
+            .and(query_param(
+                "$filter",
+                "startswith(displayName,'O''Brien') or startswith(mail,'O''Brien') or proxyAddresses/any(p:startswith(p,'smtp:o''brien'))",
+            ))
+            .and(query_param("$top", "5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [graph_group_json("00000000-0000-4000-8000-0000000000c7", "O'Brien List")]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let found = client(&server)
+            .await
+            .search_groups("O'Brien", 5)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
     }
 }

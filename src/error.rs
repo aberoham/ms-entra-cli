@@ -9,6 +9,18 @@ pub enum EntraError {
     #[error("no directory user matches {key:?} by sign-in name, object id, primary mail, proxy address or name")]
     UserNotFound { key: String },
 
+    #[error("no group matches {key:?} by object id, primary mail or proxy address")]
+    GroupNotFound { key: String },
+
+    #[error(
+        "{key:?} matches more than one group: {}. Pass the group's object id instead",
+        .candidates.join("; ")
+    )]
+    AmbiguousGroup {
+        key: String,
+        candidates: Vec<String>,
+    },
+
     #[error(
         "{key:?} matches more than one directory user: {}. Find the person with 'entra user search' (raise -n for more results), then pass their full address or object id",
         .candidates.join("; ")
@@ -265,6 +277,20 @@ fn protected_message(kind: ProtectedFailure, status: i32) -> String {
 }
 
 impl EntraError {
+    /// A suggestion for the person reading a human error, kept out of the
+    /// error's own text so JSON messages stay as they were. An address that
+    /// matched no person may be a distribution list or other group, which
+    /// `/users` never returns.
+    pub fn human_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::UserNotFound { key } if key.contains('@') => {
+                Some("If it is a group or distribution list, try 'entra group get'.")
+            }
+            Self::Context { source, .. } => source.human_hint(),
+            _ => None,
+        }
+    }
+
     pub fn protected(status: i32) -> Self {
         Self::Protected {
             kind: ProtectedFailure::from_status(status),
@@ -325,7 +351,7 @@ impl EntraError {
 
     pub fn is_not_found(&self) -> bool {
         match self {
-            Self::UserNotFound { .. } => true,
+            Self::UserNotFound { .. } | Self::GroupNotFound { .. } => true,
             Self::Graph { status, code, .. } => {
                 *status == 404
                     || code.eq_ignore_ascii_case("Request_ResourceNotFound")
@@ -407,8 +433,9 @@ impl EntraError {
 
     pub fn metadata(&self) -> (&str, u16) {
         match self {
-            Self::UserNotFound { .. } => ("ResourceNotFound", 404),
+            Self::UserNotFound { .. } | Self::GroupNotFound { .. } => ("ResourceNotFound", 404),
             Self::AmbiguousUser { .. } => ("AmbiguousUser", 0),
+            Self::AmbiguousGroup { .. } => ("AmbiguousGroup", 0),
             Self::InexactName { .. } => ("InexactNameMatch", 0),
             Self::CredentialLockBusy { .. } => ("CredentialLockBusy", 0),
             Self::CredentialLockFailed { .. } => ("CredentialLockFailed", 0),
@@ -592,5 +619,21 @@ mod tests {
             explained.metadata(),
             ("Authentication_RequestFromUnsupportedUserRole", 403)
         );
+    }
+
+    #[test]
+    fn an_address_that_matches_no_person_points_at_the_group_commands() {
+        let address = EntraError::UserNotFound {
+            key: "list@example.test".into(),
+        };
+        assert!(address.human_hint().unwrap().contains("entra group get"));
+        assert!(!address.to_string().contains("entra group"));
+        let wrapped = EntraError::UserNotFound {
+            key: "list@example.test".into(),
+        }
+        .context("reading the manager");
+        assert!(wrapped.human_hint().is_some());
+        let name = EntraError::UserNotFound { key: "Sam".into() };
+        assert!(name.human_hint().is_none());
     }
 }

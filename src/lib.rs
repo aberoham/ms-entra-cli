@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod graph;
+pub mod group;
 pub mod model;
 pub mod output;
 #[cfg(target_os = "macos")]

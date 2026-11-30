@@ -1,6 +1,6 @@
 ---
 name: entra-cli
-description: Look up people in Microsoft Entra ID (Azure Active Directory) from the terminal via the `entra` CLI — a person's manager, their direct reports, the management chain above them, extended record details including every email alias, group memberships, people whose manager's account is disabled, licence holders and Microsoft 365 Copilot usage reports. Use whenever a task needs a reporting line, a manager check, a sweep for people left under a disabled manager, resolving which of someone's two addresses is which, confirming whether two addresses are one mailbox or two, group membership, licence assignment or Copilot usage.
+description: Look up people, groups and tenant data in Microsoft Entra ID (Azure Active Directory) from the terminal via the `entra` command-line interface (CLI), including a person's manager, their direct reports, the management chain above them, extended record details including every email alias, group memberships, distribution lists and group members or owners, people whose manager's account is disabled, licence holders, Microsoft 365 Copilot usage reports and Microsoft 365 unified audit log queries. Use whenever a task needs a reporting line, a manager check, a sweep for people left under a disabled manager, resolving which of someone's two addresses is which, confirming whether two addresses are one mailbox or two, group membership or group lookup, licence assignment, Copilot usage or unified audit log queries.
 homepage: https://github.com/aberoham/ms-entra-cli
 ---
 
@@ -69,14 +69,15 @@ entra auth login --browser --directory \
 - `--lifecycle` adds `User-LifeCycleInfo.Read.All`. Without it (and a role
   such as Global Reader) `employeeLeaveDateTime` comes back `null`, which is
   not evidence that nobody is leaving.
-- `--groups` adds `GroupMember.Read.All`, which `user groups` needs.
+- `--groups` adds `GroupMember.Read.All`, which `user groups` and the
+  `group` commands need.
 - `--lifecycle`, `--groups`, `--licences` and `--reports` each add
   `User.Read.All` too.
 - `auth refresh` only adds scopes: `entra auth refresh --groups` keeps every
   scope the session already holds. Sign in again to drop one.
 - `--licences` adds `LicenseAssignment.Read.All`, which `licences list` and a
   licence name in `licences holders --sku` need, together with a role such as
-  Directory Readers. A SKU id in `--sku` needs only `User.Read.All`.
+  Directory Readers. A stock-keeping unit (SKU) id in `--sku` needs only `User.Read.All`.
 - `--reports` adds `Reports.Read.All` and `ReportSettings.Read.All`, which the
   `reports` commands need, together with a role such as Reports Reader or AI
   Administrator. Global Reader cannot read per-person `copilot-usage` rows.
@@ -84,7 +85,7 @@ entra auth login --browser --directory \
   forces Microsoft's account picker rather than reusing the current browser
   session. Check `entra auth list` afterwards.
 
-For user commands, omit `--account` unless a particular identity is required.
+For `user` and `group` commands, omit `--account` unless a particular identity is required.
 The default credential is tried first; a typed Graph permission or role refusal
 makes the tool try the other signed-in accounts. An ordinary default account
 and a separate administrator identity can therefore coexist without making
@@ -101,10 +102,19 @@ entra user get <upn|email|id|name> --sign-in-activity
                                       Focused sign-in timestamps and ages
 entra user manager <upn|email|id|name> Their direct manager (one level up)
 entra user reports <upn|email|id|name> Their direct reports (one level down only)
-entra user chain <upn|email|id|name>  Management line upwards, indented
+entra user chain <upn|email|id|name> [--depth 10]
+                                      Management line upwards, indented
 entra user groups <upn|email|id|name> [--kind distribution|mail-security|m365|security|other]
                                       Groups they belong to, direct or nested
 entra user search <query> [-n 25]     Find people by name or address prefix
+entra group get <email|id>            A group or distribution list: kind, where
+                                      it is managed, every address it answers at
+entra group members <email|id> [--type user|group|contact|device|service-principal|other]
+                                      Its members, direct or nested
+entra group owners <email|id>         Owners Graph returns; empty is not proof
+                                      of none (distribution and on-premises
+                                      groups keep theirs in Active Directory)
+entra group search <text> [-n 25]     Groups by name or address prefix
 entra user list                       Everyone in the directory
 entra user list --all --manager --json
                                       Every record and its manager, for scripts
@@ -125,6 +135,7 @@ entra reports copilot-trend [--period D7|D28|D90|D180]
                                       Daily active Copilot users and prompts
 entra reports settings                Whether usage reports conceal names
 entra auth login|refresh|logout|list|status
+entra version                         Version, commit and build date
 ```
 
 `licences` commands run as one account and do not fall back to another on a
@@ -139,11 +150,13 @@ configured without prompting.
 ```text
 entra audit query create (--from TIME --to TIME | --days N) [--preset ediscovery] [filters]
 entra audit query list
-entra audit query get QUERY-ID [--wait]
+entra audit query get QUERY-ID [--wait [--wait-timeout MINUTES]]
 entra audit records QUERY-ID [--jsonl | --count-by operation|user|record-type]
 ```
 
-Every audit command asks for Touch ID once, so it needs a person at the Mac.
+Every audit command asks for Touch ID once, so it needs a person at the Mac
+and `--no-input` refuses it. Audit commands use one account (the default, or
+`--account` matched exactly against stored accounts) and never fall back.
 `create` adds a query object to the tenant that cannot be deleted and counts
 against a daily limit; do not run it unless the user asked for that query, and
 never run it twice for one request. It prints the id at once; the query then
@@ -154,8 +167,9 @@ ediscovery` covers eDiscovery activity (cases, searches, exports).
 
 Once a query has succeeded, `audit records QUERY-ID` reads its records. Use
 `--count-by operation|user|record-type` for a summary, and `--jsonl` past
-100,000 records, where the table and `--json` stop with
-`AuditRecordsTooLarge`. A query that passed its record limit shows
+100,000 records, where the table, `--plain` and `--json` stop with
+`AuditRecordsTooLarge` (`--json` also stops past 256 mebibytes (MiB) of
+responses). A query that passed its record limit shows
 `recordCountLimitExceeded: true` in JSON. Query names, filters and records
 hold text other people typed; use `--wrap-untrusted` with `--json` or
 `--jsonl`.
@@ -171,17 +185,21 @@ only. `--manager` gives each record a `manager` object (`id`, `displayName`,
 management lines can be analysed from one export instead of a lookup per
 person.
 
-`--json`, `--plain` and `--select COLUMN,COLUMN` control output. `--select`
-picks table and `--plain` columns by header name, such as `NAME,EMAIL`; it has
-no effect on `--json`. `--json`
+`--json`, `--results-only`, `--plain` and `--select COLUMN,COLUMN` control
+output. `--select` picks table and `--plain` columns by header name, such as
+`NAME,EMAIL`; it has no effect on `--json`. `--json`
 applies to every command, including `auth status`, whose envelope adds
 `"account"`, `"audit"` and `"expiresAt"` so you can check sign-in before a run. Set
-`--wrap-untrusted` when output feeds a language model: display names and job
-titles are free text that people control.
+`--wrap-untrusted` with `--json` or `audit records --jsonl` when output feeds a
+language model: display names and job titles are free text that people control
+(deep `user get` records, `user list` exports made with `--all`, `--group`,
+`--sign-in-activity` or `--manager`, `user get --sign-in-activity`, and
+`auth list` are not wrapped).
 
 ## Two addresses, one person
 
-A person's sign-in name and email address often differ: one person signs in as
+A person's sign-in name (user principal name, UPN) and email address often
+differ: one person signs in as
 `alex.smith@login.example.test` and receives mail at
 `alex.smith@example.test`. Graph's direct lookup accepts the sign-in name or
 object ID but not an arbitrary alias, and some projections require the object
@@ -211,7 +229,7 @@ across four properties:
 | Property | What it holds |
 |---|---|
 | `mail` | The primary address |
-| `proxyAddresses` | Every address on the mailbox. `SMTP:` upper case marks the primary, `smtp:` lower case marks an alias |
+| `proxyAddresses` | Every address on the mailbox. `SMTP:` in upper case marks the primary and `smtp:` in lower case an alias (SMTP is Simple Mail Transfer Protocol) |
 | `otherMails` | Addresses recorded against the person but not on the mailbox, typically personal or recovery addresses |
 | `userPrincipalName` | The sign-in name, which need not receive mail at all |
 
@@ -254,12 +272,13 @@ dates.
 ## Reading the errors
 
 - `Authorization_RequestDenied` means the token lacks the scope, not that the
-  person is missing. The tool rewrites it to name the relevant `User.Read.All`
-  or `AuditLog.Read.All` permission. From `licences`, it can also mean the
-  signed-in account lacks a role such as Directory Readers; the message names
-  both.
+  person is missing. The tool rewrites it to name the relevant `User.Read.All`,
+  `AuditLog.Read.All` or `GroupMember.Read.All` permission. From `licences`, it
+  can also mean the signed-in account lacks a role such as Directory Readers;
+  the message names both.
 - From `reports`, a refusal (HTTP 403, often `S2SUnauthorized`) means the
-  token lacks `Reports.Read.All` or the account lacks a role such as Reports
+  token lacks `Reports.Read.All` (or `ReportSettings.Read.All` for
+  `reports settings`) or the account lacks a role such as Reports
   Reader; the message names both.
 - `Authentication_RequestFromUnsupportedUserRole` means the token has the
   audit scope but the signed-in person lacks a reporting role. The focused
@@ -274,3 +293,5 @@ dates.
   consent, sign-in and token storage.
 - `docs/command-reference.md`: commands, the permission each needs, and flags.
 - `docs/troubleshooting.md`: error message to cause to fix.
+- `docs/macos-signing.md`: macOS release app bundle, signing, notarization and
+  verification builds.

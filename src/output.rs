@@ -80,7 +80,7 @@ impl OutputOptions {
     /// Builds the result envelope for rows that carry directory free text.
     /// With `wrap_untrusted`, one marker id covers the whole response and the
     /// envelope explains it; `results_only` still returns the wrapped rows.
-    fn wrapped_rows_json_value<T: Clone + Serialize>(
+    pub fn wrapped_rows_json_value<T: Clone + Serialize>(
         &self,
         rows: &[T],
         wrap: impl Fn(&T, &str) -> T,
@@ -193,6 +193,9 @@ pub mod columns {
         "NEXT ENABLED SIGN-IN NAME",
     ];
     pub const GROUP_MEMBERSHIPS: &[&str] = &["NAME", "EMAIL", "KIND", "SOURCE", "MEMBERSHIP"];
+    pub const GROUPS: &[&str] = &["NAME", "EMAIL", "KIND", "SOURCE", "ID"];
+    pub const GROUP_MEMBERS: &[&str] = &["NAME", "EMAIL", "TYPE", "MEMBERSHIP", "ID"];
+    pub const GROUP_OWNERS: &[&str] = &["NAME", "EMAIL", "TYPE", "ID"];
     pub const SKUS: &[&str] = &["SKU", "ID", "ASSIGNED", "ENABLED"];
     pub const LICENCE_HOLDERS: &[&str] = &["NAME", "SIGN-IN NAME", "COMPANY", "DEPARTMENT"];
     pub const COMPANY_COUNTS: &[&str] = &["COMPANY", "HOLDERS"];

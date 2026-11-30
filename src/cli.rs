@@ -28,6 +28,7 @@ use crate::error::{EntraError, Result};
 use crate::graph::{
     is_name_key, odata_literal, person_label, GraphClient, NameMatch, NamedUser, PROFILE_FIELDS,
 };
+use crate::group::{run_group, GroupArgs, GroupCommand};
 use crate::model::{
     CompanyCount, CompanyUsage, CopilotUsage, GroupKind, GroupMembership, ManagedUser,
     SubscribedSku, User,
@@ -90,10 +91,12 @@ Read-only Microsoft Entra ID lookups through Microsoft Graph.
                            entra user reports (direct reports, one level down)
                            entra user chain (the management line upwards)
   Group memberships        entra user groups
+  Groups and lists         entra group get, members, owners, search
   Disabled managers        entra user disabled-manager
   Whole directory          entra user list
   Tenant licences          entra licences
   Copilot usage            entra reports
+  Unified audit log        entra audit query, entra audit records
 
 Sign in first with 'entra auth login'. Nothing in this tool changes the \
 directory.",
@@ -136,9 +139,10 @@ sentences."
 Signed-in account to use, by primary email, sign-in name or alias. \
 'entra auth list' shows the accounts.
 
-Without it, user commands start with the default account and retry with each \
-other signed-in account when one is refused. licences and reports use the \
-default account only."
+Without it, user and group commands start with the default account and retry \
+with each other signed-in account when one is refused. licences and reports use \
+the default account only. audit commands match --account exactly against a \
+stored address, and without it use the default or the only stored account."
     )]
     account: Option<String>,
     #[arg(
@@ -172,8 +176,8 @@ Show only these columns of a table or --plain list, in this order, by their \
 header names, such as NAME,EMAIL or \"NAME,SIGN-IN NAME\". Case is ignored. \
 A name the output has no column for is an error that lists its columns.
 
-It has no effect on --json output, on the 'user chain' tree, or on the \
-'user get' record and its --all or --group views. It does apply to the \
+It has no effect on --json output, on the 'user chain' tree, on the \
+'user get' record and its --all or --group views, or on the 'group get' record. It does apply to the \
 'user get --sign-in-activity' table."
     )]
     select: String,
@@ -262,6 +266,30 @@ Examples:
   entra user reports jane.doe@example.com"
     )]
     User(UserArgs),
+    #[command(
+        about = "Look up groups and distribution lists: record, addresses, members and owners",
+        long_about = "\
+Look up groups, including distribution lists, mail-enabled security groups \
+and Microsoft 365 groups.
+
+  get      One group's record and every address it answers at
+  members  Its members, direct or nested through another group
+  owners   The owners recorded on it in Entra ID
+  search   Groups whose name or address starts with some text
+
+get, members and owners take an email address, alias or object id. Group \
+names are not unique, so find a group by name with 'search'.
+
+These commands need GroupMember.Read.All: sign in with 'entra auth login \
+--directory --groups'. Without --account, a command refused for the default \
+account is retried with each other signed-in account.",
+        after_help = "\
+Examples:
+  entra group get sales-team@example.com
+  entra group members sales-team@example.com
+  entra group search sales"
+    )]
+    Group(GroupArgs),
     #[command(
         about = "List the tenant's licences and who holds them",
         long_about = "\
@@ -501,8 +529,8 @@ is populated (needs administrator consent and a supported role)"
     lifecycle: bool,
     #[arg(
         long,
-        help = "Request GroupMember.Read.All and User.Read.All so 'user groups' can read group \
-memberships (needs administrator consent)"
+        help = "Request GroupMember.Read.All and User.Read.All so 'user groups' and the 'group' \
+commands can read groups and their members (needs administrator consent)"
     )]
     groups: bool,
     #[arg(
@@ -1072,10 +1100,23 @@ pub async fn execute() -> i32 {
         }
     };
     let json_mode = cli.json;
+    let hints = !cli.json
+        && !cli.plain
+        && matches!(
+            cli.command,
+            Command::User(UserArgs {
+                command: UserCommand::Get(_)
+            })
+        );
     match run(cli).await {
         Ok(()) => 0,
         Err(error) => {
             write_command_error(json_mode, &error);
+            if hints {
+                if let Some(hint) = error.human_hint() {
+                    eprintln!("{hint}");
+                }
+            }
             1
         }
     }
@@ -1120,7 +1161,14 @@ async fn run(mut cli: Cli) -> Result<()> {
             let user = graph.me().await?;
             write_users(io::stdout(), &output, &[user])
         }
-        Command::User(args) => run_user_with_accounts(&cli, &output, store, args.command).await,
+        Command::User(args) => {
+            let command = DirectoryCommand::User(args.command);
+            run_directory_with_accounts(&cli, &output, store, command).await
+        }
+        Command::Group(args) => {
+            let command = DirectoryCommand::Group(args.command);
+            run_directory_with_accounts(&cli, &output, store, command).await
+        }
         Command::Licences(args) => {
             let graph = graph_client(&cli, store).await?;
             let explicit_account = cli.account.is_some();
@@ -1339,6 +1387,9 @@ fn validate_command(command: &Command, json: bool) -> Result<()> {
         }
         odata_literal(&holders.sku)?;
     }
+    if let Command::Group(GroupArgs { command }) = command {
+        return command.validate();
+    }
     let Command::User(UserArgs { command }) = command else {
         return Ok(());
     };
@@ -1389,6 +1440,7 @@ fn table_columns(command: &Command, plain: bool) -> Option<&'static [&'static st
             UserCommand::List(list) if list.disabled_manager => Some(columns::MANAGED_USERS),
             UserCommand::List(list) => (!list.is_deep()).then_some(columns::USERS),
         },
+        Command::Group(GroupArgs { command }) => command.columns(),
         Command::Licences(LicencesArgs { command }) => match command {
             LicencesCommand::List => Some(columns::SKUS),
             LicencesCommand::Holders(holders) if holders.by_company => {
@@ -2240,11 +2292,33 @@ fn tenant_or_default(tenant: Option<&str>) -> String {
     non_empty(tenant).unwrap_or(DEFAULT_TENANT_ID).to_owned()
 }
 
-async fn run_user_with_accounts(
+/// A command that reads the directory with the everyday sign-in and may be
+/// retried with another signed-in account when one is refused.
+#[derive(Debug, Clone)]
+enum DirectoryCommand {
+    User(UserCommand),
+    Group(GroupCommand),
+}
+
+async fn run_directory(
+    output: &OutputOptions,
+    graph: &GraphClient,
+    command: DirectoryCommand,
+    allow_sign_in_activity_fallback: bool,
+) -> Result<()> {
+    match command {
+        DirectoryCommand::User(command) => {
+            run_user(output, graph, command, allow_sign_in_activity_fallback).await
+        }
+        DirectoryCommand::Group(command) => run_group(output, graph, command).await,
+    }
+}
+
+async fn run_directory_with_accounts(
     cli: &Cli,
     output: &OutputOptions,
     store: Arc<dyn CredentialStore>,
-    command: UserCommand,
+    command: DirectoryCommand,
 ) -> Result<()> {
     let config = Config::load().map_err(|error| error.context("loading config"))?;
     let accounts = ordered_accounts(crate::auth::list_accounts()?, &config.default_account);
@@ -2258,14 +2332,14 @@ async fn run_user_with_accounts(
         let account =
             resolve_account_identifier(cli, store.clone(), &config, &accounts, requested).await?;
         let graph = graph_client_for_account(cli, store, &config, &account).await?;
-        return run_user(output, &graph, command, true).await;
+        return run_directory(output, &graph, command, true).await;
     }
 
     let mut refused_accounts = Vec::new();
     let mut last_refusal = None;
     for (index, account) in accounts.iter().enumerate() {
         let graph = graph_client_for_account(cli, store.clone(), &config, account).await?;
-        match run_user(output, &graph, command.clone(), false).await {
+        match run_directory(output, &graph, command.clone(), false).await {
             Ok(()) => return Ok(()),
             Err(error) if error.is_authorization_failure() => {
                 refused_accounts.push(account.email.clone());
@@ -2283,10 +2357,11 @@ async fn run_user_with_accounts(
         }
     }
 
-    if user_command_can_omit_sign_in_activity(&command) {
+    if matches!(&command, DirectoryCommand::User(user) if user_command_can_omit_sign_in_activity(user))
+    {
         let first = &accounts[0];
         let graph = graph_client_for_account(cli, store, &config, first).await?;
-        return run_user(output, &graph, command, true).await;
+        return run_directory(output, &graph, command, true).await;
     }
 
     let error = last_refusal.unwrap_or_else(|| {
@@ -2358,6 +2433,9 @@ async fn run_user(
         }
         UserCommand::Search { query, top } => {
             let found = graph.search_users(&query, top).await?;
+            if found.is_empty() && output.format == OutputFormat::Table {
+                eprintln!("No people match; groups are searched with 'entra group search'.");
+            }
             write_users(io::stdout(), output, &found)
         }
         UserCommand::DisabledManager(args) => args.run(io::stdout(), output, graph).await,
