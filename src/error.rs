@@ -155,7 +155,7 @@ pub enum EntraError {
     },
 
     #[error(
-        "audit query {id} has more records than entra holds for a table, --plain or --json (more than {max_records} records or {max_mib} MiB). Write them one per line with '{entra} audit records {id} --jsonl', or count them with --count-by"
+        "audit query {id} has more records than entra holds for a table, --plain or --json (more than {max_records} records, or for --json more than {max_mib} MiB of responses). Write them one per line with '{entra} audit records {id} --jsonl', or count them with --count-by"
     )]
     AuditRecordsTooLarge {
         id: String,

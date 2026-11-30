@@ -215,7 +215,7 @@ It has no effect on --json output, on the 'user chain' tree, or on the \
         global = true,
         env = "ENTRA_WRAP_UNTRUSTED",
         hide_short_help = true,
-        help = "With --json, mark directory free text with untrusted-content markers",
+        help = "With --json, or with 'audit records --jsonl', mark directory free text with untrusted-content markers",
         long_help = "\
 With --json, wrap free text from the directory, such as names and job titles, \
 in [UNTRUSTED:<id>]...[/UNTRUSTED:<id>] markers that identify it as untrusted \

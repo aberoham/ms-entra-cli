@@ -90,7 +90,8 @@ that has not finished is an error that says how to wait for it.
 The table shows each record's time, user, operation, record type and client \
 IP address. --plain and --json print the same records, and --json prints \
 Graph's records whole. These three hold every record until the last page \
-is read, so they stop with an error past 100000 records or 256 MiB.
+is read, so they stop with an error past 100000 records, and --json also \
+past 256 MiB of responses.
 
 --jsonl writes one Graph record per line as each page arrives, with no size \
 limit. If a later page fails, the lines already written are complete and \
@@ -101,10 +102,11 @@ or --results-only.
 operation, user or record type.
 
 When the query passed its record limit, the output says so: a WARNING line \
-in a table, a notice on stderr otherwise, and recordCountLimitExceeded in \
-the JSON envelope. The records hold text other people typed, such as search \
-names and file names; tables remove control and invisible characters from \
-it, and --wrap-untrusted marks it in JSON.",
+before a table, recordCountLimitExceeded in the JSON envelope, and a notice \
+on stderr for --plain, --jsonl and --results-only. The records hold text \
+other people typed, such as search names and file names; tables remove \
+control and invisible characters from it, and --wrap-untrusted marks it in \
+--json and --jsonl.",
         after_help = "\
 Examples:
   entra audit records <query-id>

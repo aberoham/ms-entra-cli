@@ -303,7 +303,7 @@ page's record count and size.
 - **`--json`** prints Graph's records whole, in the `{results, count}`
   envelope, with `recordCountLimitExceeded` beside them.
 - The table, `--plain` and `--json` hold every record until the last page is
-  read, so they print nothing if a page fails, and they stop with
+  read, so if a page fails they print only the error, and they stop with
   `AuditRecordsTooLarge` past 100,000 records, or for `--json` past 256 MiB of
   responses. Parsed JSON takes a few times its raw size in memory, so 256 MiB
   keeps a large read near 1 GiB.
@@ -328,10 +328,12 @@ and says to run `records` again.
 
 Records hold text other people typed, such as case names, search queries and
 file names. Tables and `--plain` remove control and invisible characters from
-it. With `--wrap-untrusted`, `--json` and `--jsonl` wrap every string under
-`auditData`, and `objectId` and `userPrincipalName`; `--jsonl` writes the
-notice that explains the markers to stderr, because it has no envelope.
-`--count-by user` wraps each user. Errors never quote a record.
+it. With `--wrap-untrusted`, `--json` and `--jsonl` wrap every non-empty
+string under `auditData`, and `objectId` and `userPrincipalName`; `--jsonl`
+writes the notice that explains the markers to stderr, because it has no envelope.
+`--count-by user` wraps each user. Errors never quote a record: a failed
+page keeps its HTTP status and Graph code but not Graph's message, and
+`--verbose` logs each page's path without its paging state.
 
 | Command | JSON result |
 |---|---|

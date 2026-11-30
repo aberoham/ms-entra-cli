@@ -198,6 +198,22 @@ impl Drop for PageProgress<'_> {
 /// records per query even at pages of 50 records.
 const MAX_AUDIT_RECORD_PAGES: usize = 20_000;
 
+/// Keeps a failed records read's HTTP status and Graph code but drops the
+/// text that came with it: Graph's message, or the whole body when it had no
+/// error envelope, and the URL in a transport error. A records response can
+/// hold record content, and a next link carries Graph's paging state.
+fn withhold_response_text(error: EntraError) -> EntraError {
+    match error {
+        EntraError::Graph { status, code, .. } => EntraError::Graph {
+            status,
+            code,
+            message: "Graph's message withheld, because it can contain record content".into(),
+        },
+        EntraError::Http(error) => EntraError::Http(error.without_url()),
+        other => other,
+    }
+}
+
 /// One page of audit records, with the size of the response that held it.
 pub struct AuditRecordPage {
     pub records: Vec<Value>,
@@ -235,12 +251,21 @@ impl AuditRecordPages<'_> {
                 "Graph pagination repeated a URL; refusing an infinite loop",
             ));
         }
-        let body = self.graph.get_bytes(url).await.map_err(|error| {
-            audit_refusal(
-                error,
-                &format!("reading page {number} of the audit records"),
-            )
-        })?;
+        // A next link's query string is Graph's own and opaque, so the log
+        // shows the path alone.
+        let mut shown = url.clone();
+        shown.set_query(None);
+        let shown = format!("{shown} (audit records page {number})");
+        let body = self
+            .graph
+            .get_bytes_shown(url, &shown)
+            .await
+            .map_err(|error| {
+                audit_refusal(
+                    withhold_response_text(error),
+                    &format!("reading page {number} of the audit records"),
+                )
+            })?;
         let page: Page<Value> = serde_json::from_slice(&body).map_err(|_| {
             EntraError::message(format!(
                 "{DECODE_FAILURE}: page {number} of the audit records did not have the expected shape (detail withheld, because it can contain record content)"
@@ -1131,9 +1156,15 @@ impl GraphClient {
     /// Sends a GET, retrying connection failures, timeouts, cut-off bodies,
     /// 429 and 5xx. Only reads may be retried, so this sends nothing else.
     async fn get_bytes(&self, url: Url) -> Result<Vec<u8>> {
+        let shown = url.to_string();
+        self.get_bytes_shown(url, &shown).await
+    }
+
+    /// `get_bytes`, logging `shown` in place of the URL under `--verbose`.
+    async fn get_bytes_shown(&self, url: Url, shown: &str) -> Result<Vec<u8>> {
         for attempt in 1..=MAX_ATTEMPTS {
             if self.verbose {
-                eprintln!("[verbose] GET {}", url);
+                eprintln!("[verbose] GET {shown}");
             }
             let response = match self
                 .http

@@ -196,8 +196,8 @@ impl Read<'_> {
             ""
         };
         error.context(format!(
-            "reading the records of audit query {}; {done}. {again}Run '{} audit records {}' again to read them all",
-            self.id, self.entra, self.id
+            "reading the records of audit query {}; {done}. {again}Run the same command again to read them all",
+            self.id
         ))
     }
 
@@ -643,7 +643,7 @@ mod tests {
         mount_pages(
             &server,
             ResponseTemplate::new(401).set_body_json(json!({
-                "error": {"code": "InvalidAuthenticationToken", "message": "Lifetime validation failed"}
+                "error": {"code": "InvalidAuthenticationToken", "message": SECRET_SEARCH}
             })),
         )
         .await;
@@ -662,7 +662,7 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["auditData"]["QueryText"], SECRET_SEARCH);
         let error = result.unwrap_err();
-        assert_eq!(error.metadata().1, 401);
+        assert_eq!(error.metadata(), ("InvalidAuthenticationToken", 401));
         let message = error.to_string();
         assert!(message.contains("2 records were written"), "{message}");
         assert!(message.contains("does not renew it"), "{message}");
@@ -679,7 +679,11 @@ mod tests {
         ] {
             let server = MockServer::start().await;
             mount_query(&server, "succeeded", false).await;
-            mount_pages(&server, ResponseTemplate::new(403)).await;
+            mount_pages(
+                &server,
+                ResponseTemplate::new(403).set_body_string(format!("<html>{SECRET_SEARCH}</html>")),
+            )
+            .await;
             let (text, result) = run(
                 &server,
                 &output(format),
@@ -687,7 +691,10 @@ mod tests {
                 Limits::DEFAULT,
             )
             .await;
-            let message = result.unwrap_err().to_string();
+            let error = result.unwrap_err();
+            assert_eq!(error.metadata(), ("HTTP_403", 403));
+            let message = error.to_string();
+            assert!(!message.contains(SECRET_SEARCH), "{message}");
             assert!(text.is_empty(), "{format:?} printed {text:?}");
             assert!(message.contains("nothing was printed"), "{message}");
             assert!(message.contains("AuditLogsQuery.Read.All"), "{message}");
@@ -858,11 +865,17 @@ mod tests {
     #[tokio::test]
     async fn unsafe_or_repeated_next_links_and_malformed_pages_fail_without_quoting_records() {
         let cases = [
-            json!({"value": [], "@odata.nextLink": "https://example.test/v1.0/next"}),
-            json!({"value": [record("a@example.test", "x", "")], "@odata.nextLink": "SELF"}),
-            json!({"value": SECRET_SEARCH}),
+            (
+                json!({"value": [], "@odata.nextLink": "https://example.test/v1.0/next"}),
+                "cross-origin",
+            ),
+            (
+                json!({"value": [record("a@example.test", "x", "")], "@odata.nextLink": "SELF"}),
+                "repeated a URL",
+            ),
+            (json!({"value": SECRET_SEARCH}), "expected shape"),
         ];
-        for body in cases {
+        for (body, expected) in cases {
             let server = MockServer::start().await;
             mount_query(&server, "succeeded", false).await;
             let body = if body["@odata.nextLink"] == "SELF" {
@@ -887,6 +900,7 @@ mod tests {
             .await;
             let message = result.unwrap_err().to_string();
             assert!(text.is_empty());
+            assert!(message.contains(expected), "{message}");
             assert!(!message.contains(SECRET_SEARCH), "{message}");
         }
     }

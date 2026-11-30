@@ -343,10 +343,13 @@ Preserve these rules:
   table, `notice:` on stderr for `--plain`, `--jsonl` and
   `--results-only`, and `recordCountLimitExceeded` in the JSON envelope.
 - The access token is not renewed during a read. A failed page's error says
-  how many records were read or written and to run the command again.
-- Records are directory data. Errors never quote a record or a page.
-  `--wrap-untrusted` wraps every string under `auditData`, `objectId` and
-  `userPrincipalName`, and with `--jsonl` uses one marker per run and
+  how many records were read or written and to run the same command again.
+- Records are directory data. Errors never quote a record or a page: a
+  failed page keeps its status and Graph code, through
+  `withhold_response_text`, but not Graph's message or the body, and
+  `--verbose` logs a page's path without its query string.
+  `--wrap-untrusted` wraps every non-empty string under `auditData`,
+  `objectId` and `userPrincipalName`, and with `--jsonl` uses one marker per run and
   writes its notice to stderr.
 
 ## Implementation conventions
