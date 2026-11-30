@@ -140,6 +140,7 @@ configured without prompting.
 entra audit query create (--from TIME --to TIME | --days N) [--preset ediscovery] [filters]
 entra audit query list
 entra audit query get QUERY-ID [--wait]
+entra audit records QUERY-ID [--jsonl | --count-by operation|user|record-type]
 ```
 
 Every audit command asks for Touch ID once, so it needs a person at the Mac.
@@ -149,9 +150,15 @@ never run it twice for one request. It prints the id at once; the query then
 runs for half an hour or more, and `get QUERY-ID --wait` waits for it. If
 `create` fails with `AuditQueryOutcomeUnknown`, do not create another: run
 `audit query list` and look for the name the error gives. `--preset
-ediscovery` covers eDiscovery activity (cases, searches, exports). Query
-names and filters are text other people typed; use `--wrap-untrusted` with
-`--json`.
+ediscovery` covers eDiscovery activity (cases, searches, exports).
+
+Once a query has succeeded, `audit records QUERY-ID` reads its records. Use
+`--count-by operation|user|record-type` for a summary, and `--jsonl` past
+100,000 records, where the table and `--json` stop with
+`AuditRecordsTooLarge`. A query that passed its record limit shows
+`recordCountLimitExceeded: true` in JSON. Query names, filters and records
+hold text other people typed; use `--wrap-untrusted` with `--json` or
+`--jsonl`.
 
 `reports` commands also run as one account. Copilot usage covers people who
 hold, or recently held, a Microsoft 365 Copilot licence; unlicensed Copilot

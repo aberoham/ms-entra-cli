@@ -208,6 +208,7 @@ entra audit query create (--from TIME --to TIME | --days N)
                          [--keyword TEXT] [--preset ediscovery] [--name TEXT]
 entra audit query list
 entra audit query get QUERY-ID [--wait] [--wait-timeout MINUTES]
+entra audit records QUERY-ID [--jsonl | --count-by operation|user|record-type]
 ```
 
 These query the Microsoft 365 unified audit log through Microsoft Graph. They
@@ -222,7 +223,7 @@ stored and none is the default.
 
 A query runs in the background, often for half an hour or more, so the work
 takes three steps: `create` submits a query and prints its id, `get --wait`
-waits for it, and a later release reads its records. A stopped session
+waits for it, and `records` reads its records. A stopped session
 resumes from the id.
 
 **`create`** sends one request that adds a query object to the tenant. It
@@ -286,11 +287,59 @@ Names and filters of queries are text that other administrators typed. Tables
 sanitise them, and `--json --wrap-untrusted` wraps every one except the id,
 status, times and record types.
 
+**`records`** reads the records of a query that has succeeded. It reads the
+query first: `notStarted` or `running` fails with `AuditQueryNotFinished`,
+which names `get --wait`, and `failed`, `cancelled` or an unknown status
+fails as `get --wait` does. No record is read in either case. The records
+arrive in pages; Graph documents no page size, and `--verbose` logs each
+page's record count and size.
+
+- The **table** shows each record's time, user, operation, record type and
+  client IP address. The user is the sign-in name, or Graph's user id when a
+  record has none. The client IP address comes from `auditData.ClientIP`
+  when the top-level `clientIp` is empty, as it is on eDiscovery records.
+  `--plain` prints the same columns as tab-separated rows, and `--select`
+  picks among them.
+- **`--json`** prints Graph's records whole, in the `{results, count}`
+  envelope, with `recordCountLimitExceeded` beside them.
+- The table, `--plain` and `--json` hold every record until the last page is
+  read, so they print nothing if a page fails, and they stop with
+  `AuditRecordsTooLarge` past 100,000 records, or for `--json` past 256 MiB of
+  responses. Parsed JSON takes a few times its raw size in memory, so 256 MiB
+  keeps a large read near 1 GiB.
+- **`--jsonl`** writes one Graph record per line as each page arrives, with
+  no size limit. If a later page fails, the lines already written are
+  complete, the error on stderr says how many, and the command exits 1. It
+  cannot be combined with `--json`, `--plain`, `--select` or
+  `--results-only`, including when they come from their environment
+  variables.
+- **`--count-by operation|user|record-type`** reads every record and prints
+  only how many records have each value, largest first. It prints nothing
+  if a page fails, and cannot be combined with `--jsonl`.
+
+When the query passed its record limit, so its records are not all that
+match, every mode says so: a `WARNING:` line before a table, a `notice:` on
+stderr for `--plain`, `--jsonl` and `--results-only`, and
+`recordCountLimitExceeded: true` in the JSON envelope.
+
+The access token is read once and not renewed, because renewing it would ask
+for Touch ID again. A read that outlasts it fails with the HTTP 401 status
+and says to run `records` again.
+
+Records hold text other people typed, such as case names, search queries and
+file names. Tables and `--plain` remove control and invisible characters from
+it. With `--wrap-untrusted`, `--json` and `--jsonl` wrap every string under
+`auditData`, and `objectId` and `userPrincipalName`; `--jsonl` writes the
+notice that explains the markers to stderr, because it has no envelope.
+`--count-by user` wraps each user. Errors never quote a record.
+
 | Command | JSON result |
 |---|---|
 | `audit query create` | The created query, as `get` returns it |
 | `audit query list` | One query object per query |
 | `audit query get` | `{"id", "displayName", "status", "filterStartDateTime", "filterEndDateTime", "recordTypeFilters", "operationFilters", "userPrincipalNameFilters", "ipAddressFilters", "objectIdFilters", "serviceFilters", "administrativeUnitIdFilters", "keywordFilter", "approximateReturnedRecordCount", "isRecordCountLimitExceeded", "recordCountLimit"}` |
+| `audit records` | Graph's audit records unchanged: `id`, `createdDateTime`, `userPrincipalName`, `userId`, `userType`, `operation`, `auditLogRecordType`, `service`, `clientIp`, `objectId`, `organizationId`, `administrativeUnits` and `auditData` |
+| `audit records --count-by` | `{"operation" \| "user" \| "recordType", "records"}` per value |
 
 ## User lookups
 

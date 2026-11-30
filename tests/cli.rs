@@ -768,3 +768,79 @@ fn a_parse_error_for_audit_query_create_does_not_repeat_the_arguments() {
         assert!(text.contains("could not be read"), "{text}");
     }
 }
+
+#[test]
+fn audit_records_refuses_conflicting_output_before_prompts_or_sign_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    let output = Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args([
+            "--no-input",
+            "--json",
+            "audit",
+            "records",
+            "00000000-0000-4000-8000-0000000000c3",
+            "--jsonl",
+        ])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("--jsonl"), "{message}");
+    assert!(!message.contains("Touch ID"), "{message}");
+}
+
+#[test]
+fn audit_records_jsonl_and_count_by_cannot_be_combined() {
+    Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .args([
+            "audit",
+            "records",
+            "00000000-0000-4000-8000-0000000000c3",
+            "--jsonl",
+            "--count-by",
+            "operation",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+#[test]
+fn audit_records_checks_select_against_its_columns_before_sign_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args([
+            "--select",
+            "OPERATION,NAME",
+            "audit",
+            "records",
+            "00000000-0000-4000-8000-0000000000c3",
+            "--count-by",
+            "operation",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("OPERATION, RECORDS"))
+        .stderr(predicate::str::contains("no authenticated accounts").not());
+}
+
+#[test]
+fn audit_records_runs_under_no_write() {
+    let temporary = tempfile::tempdir().unwrap();
+    Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args([
+            "--no-write",
+            "audit",
+            "records",
+            "00000000-0000-4000-8000-0000000000c3",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no authenticated accounts"))
+        .stderr(predicate::str::contains("--no-write").not());
+}

@@ -193,6 +193,79 @@ impl Drop for PageProgress<'_> {
     }
 }
 
+/// Graph does not document the page size of audit records or any parameter
+/// that sets it. The ceiling covers its documented limit of 1,000,000
+/// records per query even at pages of 50 records.
+const MAX_AUDIT_RECORD_PAGES: usize = 20_000;
+
+/// One page of audit records, with the size of the response that held it.
+pub struct AuditRecordPage {
+    pub records: Vec<Value>,
+    pub bytes: usize,
+}
+
+/// Reads an audit query's records one page at a time, so a caller can write
+/// or count each page before the next is read. The paging rules are those
+/// of every other paged read: next links only on the Graph host, no
+/// repeated link, and a page ceiling. Records stay unmapped JSON.
+pub struct AuditRecordPages<'a> {
+    graph: &'a GraphClient,
+    next: Option<Url>,
+    visited: std::collections::HashSet<String>,
+    pages: usize,
+    records: usize,
+    progress: PageProgress<'a>,
+}
+
+impl AuditRecordPages<'_> {
+    /// The next page, or `None` once the last page has been read. Errors
+    /// never quote the response, because records hold directory data.
+    pub async fn next_page(&mut self) -> Result<Option<AuditRecordPage>> {
+        let Some(url) = self.next.take() else {
+            return Ok(None);
+        };
+        let number = self.pages + 1;
+        if number > MAX_AUDIT_RECORD_PAGES {
+            return Err(EntraError::message(format!(
+                "Graph pagination exceeded the safety limit of {MAX_AUDIT_RECORD_PAGES} pages of audit records"
+            )));
+        }
+        if !self.visited.insert(url.as_str().to_owned()) {
+            return Err(EntraError::message(
+                "Graph pagination repeated a URL; refusing an infinite loop",
+            ));
+        }
+        let body = self.graph.get_bytes(url).await.map_err(|error| {
+            audit_refusal(
+                error,
+                &format!("reading page {number} of the audit records"),
+            )
+        })?;
+        let page: Page<Value> = serde_json::from_slice(&body).map_err(|_| {
+            EntraError::message(format!(
+                "{DECODE_FAILURE}: page {number} of the audit records did not have the expected shape (detail withheld, because it can contain record content)"
+            ))
+        })?;
+        self.pages = number;
+        self.records += page.value.len();
+        if self.graph.verbose {
+            eprintln!(
+                "[verbose] audit records page {number}: {} records, {} bytes",
+                page.value.len(),
+                body.len()
+            );
+        }
+        if let Some(next) = page.next_link {
+            self.next = Some(self.graph.validated_next_link(&next)?);
+            self.progress.report(self.records);
+        }
+        Ok(Some(AuditRecordPage {
+            records: page.value,
+            bytes: body.len(),
+        }))
+    }
+}
+
 /// Leaves the bearer token out, so a debug print can never leak it.
 impl std::fmt::Debug for GraphClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -795,18 +868,49 @@ impl GraphClient {
 
     /// Reads one audit log query. The id is sent as one URL path segment.
     pub async fn get_audit_query(&self, id: &str) -> Result<AuditQuery> {
+        let url = self.audit_query_url(id, None)?;
+        self.get_json(url)
+            .await
+            .map_err(|error| audit_refusal(error, &format!("reading audit query {id:?}")))
+    }
+
+    /// Starts reading a finished audit log query's records, one page at a
+    /// time. `progress` sends the running count to the progress sink, which
+    /// a caller writing records to the terminal as they arrive turns off.
+    pub fn audit_records(&self, id: &str, progress: bool) -> Result<AuditRecordPages<'_>> {
+        let next = self.audit_query_url(id, Some("records"))?;
+        Ok(AuditRecordPages {
+            graph: self,
+            next: Some(next),
+            visited: std::collections::HashSet::new(),
+            pages: 0,
+            records: 0,
+            progress: PageProgress {
+                sink: self.progress.as_ref().filter(|_| progress && !self.verbose),
+                reported: false,
+            },
+        })
+    }
+
+    /// The URL of one audit log query, or of one of its relationships. The
+    /// id is sent as one URL path segment.
+    fn audit_query_url(&self, id: &str, relation: Option<&str>) -> Result<Url> {
         if matches!(id.trim(), "" | "." | "..") {
             return Err(EntraError::message(format!(
                 "{id:?} is not an audit query id"
             )));
         }
         let mut url = self.audit_queries_url()?;
-        url.path_segments_mut()
-            .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?
-            .push(id);
-        self.get_json(url)
-            .await
-            .map_err(|error| audit_refusal(error, &format!("reading audit query {id:?}")))
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?;
+            segments.push(id);
+            if let Some(relation) = relation {
+                segments.push(relation);
+            }
+        }
+        Ok(url)
     }
 
     fn audit_queries_url(&self) -> Result<Url> {

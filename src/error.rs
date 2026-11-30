@@ -145,6 +145,25 @@ pub enum EntraError {
         entra: String,
     },
 
+    #[error(
+        "audit query {id} is still {status:?}, so its records are not ready. Run '{entra} audit query get {id} --wait' to wait for it, then read them again"
+    )]
+    AuditQueryNotFinished {
+        id: String,
+        status: String,
+        entra: String,
+    },
+
+    #[error(
+        "audit query {id} has more records than entra holds for a table, --plain or --json (more than {max_records} records or {max_mib} MiB). Write them one per line with '{entra} audit records {id} --jsonl', or count them with --count-by"
+    )]
+    AuditRecordsTooLarge {
+        id: String,
+        max_records: usize,
+        max_mib: usize,
+        entra: String,
+    },
+
     #[error("{}", protected_message(*.kind, *.status))]
     Protected { kind: ProtectedFailure, status: i32 },
 
@@ -407,6 +426,8 @@ impl EntraError {
                 _ => ("AuditQueryStatusUnknown", 0),
             },
             Self::AuditQueryWaitTimeout { .. } => ("AuditQueryWaitTimeout", 0),
+            Self::AuditQueryNotFinished { .. } => ("AuditQueryNotFinished", 0),
+            Self::AuditRecordsTooLarge { .. } => ("AuditRecordsTooLarge", 0),
             Self::Protected { kind, .. } => (kind.code(), 0),
             Self::Graph { status, code, .. } => {
                 if code.eq_ignore_ascii_case("Request_ResourceNotFound") {

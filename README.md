@@ -186,8 +186,8 @@ identity. An explicit `--account` is strict:
 entra --account alex.smith@login.example.test user get someone@example.com
 ```
 
-The audit commands, `entra audit query create`, `list` and `get`, query the
-Microsoft 365 unified audit log, for example for who opened an eDiscovery case
+The audit commands, `entra audit query create`, `list` and `get`, and
+`entra audit records`, query the Microsoft 365 unified audit log, for example for who opened an eDiscovery case
 or requested an export. They need a second sign-in,
 `entra auth login --audit`, through its own app registration with
 `AuditLogsQuery.Read.All`. That permission reads audit records from every
