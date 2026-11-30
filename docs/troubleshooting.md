@@ -36,9 +36,10 @@ entra auth login --browser --directory \
 For `GroupMember.Read.All`, add `--groups` to either command. For
 `LicenseAssignment.Read.All`, add `--licences`; if the token already holds it,
 the signed-in account also needs a role such as Directory Readers or Global
-Reader, or pass a SKU id to `licences holders --sku` instead of a name.
+Reader, or pass a stock-keeping unit (SKU) id to `licences holders --sku` instead of a name.
 For the `reports` commands, add `--reports`; if the token already holds
-`Reports.Read.All`, the signed-in account also needs a role such as Reports
+`Reports.Read.All` (or `ReportSettings.Read.All` for `reports settings`), the
+signed-in account also needs a role such as Reports
 Reader or AI Administrator. Global Reader cannot read the per-person
 `copilot-usage` report.
 
@@ -59,7 +60,7 @@ common ones for this tool:
 | `AADSTS700016` | The client ID was not found in the directory you signed in to. | Check `--client-id`, and pass the `--tenant-id` of the directory where the app is registered. |
 | `AADSTS50194` | A single-tenant app was used with the `common` endpoint. | Pass `--tenant-id <tenant-id>`. The tool uses `common` only when no tenant is given. |
 | `AADSTS7000218` | Public client flows are turned off, so device code sign-in fails. | Set **Authentication > Allow public client flows** to **Yes**. |
-| `AADSTS50011` | The redirect URI does not match, so `--browser` sign-in fails. | Add the **Public client/native** redirect URI `http://localhost/callback`. |
+| `AADSTS50011` | The redirect Uniform Resource Identifier (URI) does not match, so `--browser` sign-in fails. | Add the **Public client/native** redirect URI `http://localhost/callback`. |
 
 ## `"..." matches more than one directory user`
 
@@ -79,10 +80,10 @@ but opens with a warning.
 
 ## `no directory user matches "..."`
 
-The address does not resolve. Two common causes, in order of likelihood:
+The address does not resolve. Three possibilities to check:
 
 1. **You used the wrong one of the person's two addresses.** Sign-in name and
-   email address differ frequently — one person signs in as
+   email address differ frequently: one person signs in as
    `alex.smith@login.example.test` and receives mail at
    `alex.smith@example.test`. `entra` already retries a direct miss as a
    search over `mail`, `userPrincipalName` and `proxyAddresses`, so a genuine failure here usually
@@ -92,6 +93,10 @@ The address does not resolve. Two common causes, in order of likelihood:
    are comparing another system against the directory, treat this as a
    finding. Compare by address or object id, not by name: a leaver's
    name can match a current colleague whose name starts the same way.
+3. **The address belongs to a group, not a person.** Distribution lists and
+   other groups are not users, so the user commands never find them. For an
+   address, `user get` in table output adds a line naming `entra group get`. Use `entra group get <address>`, or
+   `entra group search <prefix>` when only part of the address is known.
 
 The message means `entra` tried the value as a sign-in name/object id and also
 searched primary mail and proxy addresses. For a key with no `@` that is not
@@ -101,6 +106,15 @@ that wording is usually a distraction, because the direct `/users/{key}` route
 simply does not accept an otherwise-valid mail alias. Deep `--all` and `--group`
 lookups resolve address-shaped inputs to an immutable object id before reading
 attributes, including when `signInActivity` is requested.
+
+## `no group matches "..."`
+
+No group holds the address as its primary mail or a Simple Mail Transfer
+Protocol (SMTP) alias, or no group
+has the object id. A group that exists only in Exchange, such as a dynamic
+distribution group, has no Entra record, and an on-premises group outside the
+synchronisation scope never reaches Entra. Check the address with
+`entra group search <prefix>`.
 
 ## `Authentication_RequestFromUnsupportedUserRole`
 
@@ -134,14 +148,15 @@ entra auth list
 
 ## `no authenticated account matches "..."`
 
-`--account` accepts a stored identity's primary email, sign-in name/UPN or
+`--account` accepts a stored identity's primary email, sign-in name (user
+principal name, UPN) or
 proxy address, but does not guess based on display name. The error lists the
 canonical stored accounts. Check the intended identity with `entra auth list`;
 an address on somebody's normal employee account does not select a separate
 admin account unless it is genuinely recorded as an alias of that admin
 identity.
 
-When `--account` is omitted, user commands try the default credential and then
+When `--account` is omitted, `user` and `group` commands try the default credential and then
 other stored credentials only for typed authorization failures. Supplying
 `--account` intentionally disables that fallback.
 
@@ -226,8 +241,8 @@ ID for other people. Job title, office, phone numbers, `department`, `employeeId
 
 ## `query is too long` or `query contains a control character`
 
-A person key or search text, as given to the `user` commands and to
-`licences holders --sku`, is bounded at 256 bytes of UTF-8 (fewer characters
+A person key, group key or search text, as given to the `user` and `group`
+commands and to `licences holders --sku`, is bounded at 256 bytes of UTF-8 (fewer characters
 when it holds non-ASCII letters) and rejects control characters, so that malformed input fails locally with a clear message
 rather than becoming an opaque Graph error. Shorten the query.
 
@@ -296,7 +311,7 @@ store or use that token.
    **API permissions** and remove every `AuditLogsQuery` permission.
 2. Under **Enterprise applications**, open the same application, then
    **Permissions**, and revoke the consent for those permissions, including
-   any granted to one user only. With the Azure CLI,
+   any granted to one user only. With the Azure command-line interface (CLI),
    `az ad app permission list-grants --id <application-client-id>
    --show-resource-name -o table` shows the grants that remain.
 3. Sign in again, even if the first two steps found nothing to remove: the
@@ -375,7 +390,7 @@ from GitHub or Homebrew.
 | `ProtectedCredentialNotFound` | No audit sign-in is stored for this account. Run `entra auth login --audit`. |
 | `ProtectedCredentialBiometryUnavailable` | The Mac has no Touch ID sensor in reach (for example, the lid is closed with no Magic Keyboard with Touch ID), no enrolled finger, or Touch ID is locked out after failed attempts. Unlock Touch ID with the login password, or use a Mac with a sensor. There is no password fallback. |
 | `ProtectedCredentialMissingEntitlement` | The keychain refused this copy of `entra` (`OSStatus` -34018). It is not the signed release; see `ProtectedStoreUnavailable`. |
-| `ProtectedCredentialRefused` | Any other refusal, with its `OSStatus`. The usual causes are a session with no desktop login, such as SSH, or a change to the enrolled fingers, which makes the stored item unreadable. Run the command in a desktop session; after a fingerprint change, sign in again with `entra auth login --audit`. |
+| `ProtectedCredentialRefused` | Any other refusal, with its `OSStatus`. The usual causes are a session with no desktop login, such as Secure Shell (SSH), or a change to the enrolled fingers, which makes the stored item unreadable. Run the command in a desktop session; after a fingerprint change, sign in again with `entra auth login --audit`. |
 
 ## Rate limiting
 

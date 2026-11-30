@@ -52,11 +52,11 @@ that account.
 |---|---|---|---|---|
 | `User.Read` | No | Every sign-in | `entra whoami`; sign-in `/me` check | Read the signed-in user's profile |
 | `offline_access` | No | Every sign-in | Token renewal and `entra auth refresh` | Issue refresh tokens so you do not sign in again when the access token needs renewal |
-| `User.ReadBasic.All` | No | Every sign-in | `entra user search`; basic `entra user get` | Read display name, given name, surname, mail, sign-in name, object ID and photo for all users |
-| `User.Read.All` | Yes | `--directory`, `--lifecycle`, `--groups`, `--licences`, `--reports` | `user manager`, `user reports`, `user chain`, `user list`, `user disabled-manager`, full `user get`, `--all`, `--group` | Read all users' full profiles, manager relationships and direct reports |
+| `User.ReadBasic.All` | No | Every everyday sign-in | `entra user search`; basic `entra user get` | Read display name, given name, surname, mail, sign-in name, object ID and photo for all users |
+| `User.Read.All` | Yes | `--directory`, `--lifecycle`, `--groups`, `--licences`, `--reports` | `user manager`, `user reports`, `user chain`, `user groups`, `user list`, `user disabled-manager`, full `user get`, `--all`, `--group`, `group members` and `group owners` (to name people), `licences holders`, `reports copilot-usage` | Read all users' full profiles, manager relationships and direct reports |
 | `AuditLog.Read.All` | Yes | `--directory` | `--sign-in-activity` and `--group signinactivity` on `user get` and `user list` | Read directory audit and sign-in logs, including `signInActivity` |
 | `User-LifeCycleInfo.Read.All` | Yes | `--lifecycle` | `employeeLeaveDateTime` in `--all` and `--group organisation` | Read users' lifecycle dates, including scheduled leave dates |
-| `GroupMember.Read.All` | Yes | `--groups` | `entra user groups` | Read all groups' basic properties and memberships |
+| `GroupMember.Read.All` | Yes | `--groups` | `entra user groups`, `entra group` | Read all groups' basic properties and memberships |
 | `LicenseAssignment.Read.All` | Yes | `--licences` | `entra licences list`; licence names in `licences holders --sku` | Read subscribed stock-keeping units (SKUs) and user licence assignments |
 | `Reports.Read.All` | Yes | `--reports` | `entra reports copilot-usage`, `copilot-summary`, `copilot-trend` | Read Microsoft 365 usage reports, including per-user activity |
 | `ReportSettings.Read.All` | Yes | `--reports` | `entra reports settings` | Read tenant report settings, such as whether user names are concealed |
@@ -72,11 +72,12 @@ scopes. All four combine with `--directory`.
 
 The built-in scope flags do not request `Directory.Read.All`, `Group.Read.All`
 or any write permission. However, `auth login` and `auth refresh` accept
-arbitrary `--scope` values without a read-only allowlist. The setup script
+arbitrary `--scope` values without a read-only allowlist, except audit scopes
+(`AuditLogsQuery*`), which are refused. The setup script
 likewise accepts custom `SCOPES`. Every Graph request that `entra` sends uses
 HTTP `GET`, so its directory commands remain read-only, except one:
 `entra audit query create` sends a `POST` that creates an audit log query, and
-only with the separate audit sign-in.
+only with the separate audit sign-in (see [The audit sign-in](#the-audit-sign-in)).
 
 `AuditLog.Read.All` grants read access to all tenant sign-in and audit logs,
 not only one user property. If you do not want that grant, omit
@@ -144,6 +145,11 @@ membership objects containing only object IDs and types, without group display
 names. `entra` requires `GroupMember.Read.All` to read group properties. It
 treats any returned group with an empty display name as a permission error
 rather than printing nameless rows.
+
+The `entra group` commands read `/groups`, a group's `members`,
+`transitiveMembers` and `owners` with the same permission, which Microsoft
+documents as sufficient for each of those reads. Members that are people are
+named only with `User.Read.All` as well, which `--groups` also requests.
 
 After an administrator grants consent, add the scope:
 
@@ -247,7 +253,7 @@ tenant-wide admin consent.
 
 Prerequisites:
 
-- Bash and the [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli) (`az`).
+- Bash and the [Azure command-line interface (CLI)](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli) (`az`).
 - An active `az login` session in the target tenant, signed in with the roles
   listed in [Before you start](#before-you-start). The script checks `az
   account show` and exits if the active Azure CLI tenant does not match
@@ -343,7 +349,8 @@ consent can change existing tenant-wide grants, so check the grants afterwards
 - Removing a user or group from `ASSIGN_USERS` or `GROUP_OBJECT_ID` does not
   delete their existing assignment. Already-assigned principals are skipped.
 - When updating an existing `CLIENT_ID`, the script does not modify the
-  registration's display name, sign-in audience, redirect URIs or
+  registration's display name, sign-in audience, redirect Uniform Resource
+  Identifiers (URIs) or
   `isFallbackPublicClient` setting.
 - Each entry in `ASSIGN_USERS` is looked up with `az ad user show --id`, which
   accepts a UPN or object ID. Because a person's UPN can differ from their
@@ -375,7 +382,7 @@ consent can change existing tenant-wide grants, so check the grants afterwards
    permissions**. Add `User.Read`, `offline_access`, `User.ReadBasic.All` and
    `User.Read.All`, plus any optional scopes your users need:
    `AuditLog.Read.All` (sign-in activity), `User-LifeCycleInfo.Read.All`
-   (scheduled leave dates), `GroupMember.Read.All` (`user groups`),
+   (scheduled leave dates), `GroupMember.Read.All` (`user groups` and `group`),
    `LicenseAssignment.Read.All` (`licences list` and SKU names), and
    `Reports.Read.All` with `ReportSettings.Read.All` (`reports`).
 8. To restrict who may use the app before granting tenant-wide consent, open
@@ -430,8 +437,8 @@ entra --account you@example.com user manager someone-else@example.com
 If `auth status` succeeds, the selected identity's token can read `/me`. A
 failure on `user manager` does not automatically prove missing admin consent:
 inspect the actual error code, the scopes requested at sign-in, the target
-user and the account used. Without `--account`, `user` commands can also
-switch to another stored identity on authorization refusals.
+user and the account used. Without `--account`, `user` and `group` commands can
+also switch to another stored identity on authorization refusals.
 
 ## Sign in
 
@@ -542,21 +549,27 @@ fallback follow these rules:
   file. Subsequent logins preserve an existing valid default. When no valid
   default exists, selection starts with the first stored account in
   case-insensitive email order.
-- **Privilege fallback (`user` commands only):** When `--account` is omitted,
-  `entra user` commands try the default account first. If Microsoft Graph
+- **Privilege fallback (`user` and `group` commands):** When `--account` is
+  omitted, `entra user` and `entra group` commands try the default account
+  first. If Microsoft Graph
   returns a typed permission or sign-in-activity role refusal, `entra` writes
   a `notice:` line to standard error and tries the remaining stored accounts
   in case-insensitive email order. Network, timeout and data errors never
   switch accounts.
-- **Single-account commands:** `licences`, `reports`, `whoami`, `auth status`
+- **Single-account commands:** `licences`, `reports`, `audit`, `whoami`, `auth status`
   and `auth refresh` use one selected account (the default or `--account`) and
   never fall back. When a `licences` or `reports` command is refused under the
-  default account, the error suggests `--account <email>`.
+  default account, the error suggests `--account <email>`. `audit` commands
+  match `--account` exactly against stored accounts with no `/me` alias lookup,
+  and without `--account` refuse an unresolved default or several accounts with
+  no default.
 - **Explicit `--account`:** For commands that use stored credentials,
   `--account` (or `ENTRA_ACCOUNT`) pins execution to that selected identity
-  and disables fallback. During `auth login`, `--account` selects saved
+  and disables fallback. During everyday `auth login`, `--account` selects saved
   registration metadata in `config.json`; it does not constrain which identity
-  authenticates in the browser or device-code prompt.
+  authenticates in the browser or device-code prompt (during `auth login
+  --audit`, signing in as a different account fails with
+  `AuditAccountMismatch`).
 
 How `--account` resolves an identifier against stored credentials:
 
@@ -861,7 +874,7 @@ granted scope and the refresh token; no access token is stored.
   per-user local data directory, which `auth login --audit` and
   `auth logout` also hold while they change the item and `config.json`.
 - A cancelled prompt, Touch ID being unavailable or locked out, a session with
-  no desktop login such as SSH, and any other keychain refusal end the command
+  no desktop login such as Secure Shell (SSH), and any other keychain refusal end the command
   with an error. Nothing falls back to an unprotected copy.
 - The protection covers the refresh token stored by this installation. It
   does not stop the same person signing in afresh through another program,
@@ -919,6 +932,10 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 
 | Error code | Meaning |
 |---|---|
+| `ResourceNotFound` | No user or group matches the key (`status` 404), or Graph returned `Request_ResourceNotFound` (`status` as Graph sent it) |
+| `AmbiguousUser` | A name or address matched more than one directory user (`status` 0) |
+| `AmbiguousGroup` | An address matched more than one group (`status` 0) |
+| `InexactNameMatch` | Under `--json` or `--plain`, a name key matched only as a prefix rather than an exact display name or surname (`status` 0) |
 | `Authorization_RequestDenied` | Missing-permission error; the message names the permission. `status` is the one Graph sent, or 403 when `entra` found the refusal itself, such as groups returned without names |
 | `Authentication_MSGraphPermissionMissing` | Graph's other missing-permission code, kept with the status Graph sent; the message names the permission as for `Authorization_RequestDenied` |
 | `Authentication_RequestFromUnsupportedUserRole` | HTTP 403 unsupported Entra role for `signInActivity` |
@@ -964,8 +981,8 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_COLOR` | `--color` | Accepts `auto`, `never` or `always`; output is not coloured |
 | `ENTRA_NO_WRITE` | `--no-write` | Refuses `audit query create`, the one command that creates anything in the tenant; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
 | `ENTRA_NO_INPUT` | `--no-input` | Rejects `auth login` and the `audit` commands, which ask for Touch ID, before they start; `auth refresh` stays available; does not suppress OS credential-store dialogs |
-| `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output; deep records, several `user list` exports and `auth list` are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
-| `ENTRA_CONFIG_DIR` | none | Override directory for `config.json` and `accounts/`; does not move OS keyring items or Windows `credentials.lock` |
+| `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output and `audit records --jsonl`; deep records, several `user list` exports and `auth list` are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
+| `ENTRA_CONFIG_DIR` | none | Override directory for `config.json` and `accounts/`; does not move OS keyring items or lock files (Windows `credentials.lock` and macOS audit lock files) |
 
 ## Microsoft references
 

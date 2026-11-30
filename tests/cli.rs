@@ -853,3 +853,29 @@ fn wrap_untrusted_help_names_audit_records_jsonl() {
         .success()
         .stdout(predicate::str::contains("'audit records --jsonl'"));
 }
+
+#[test]
+fn a_group_name_is_refused_before_signing_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args(["group", "members", "Example List"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("entra group search"))
+        .stderr(predicate::str::contains("no authenticated accounts").not());
+}
+
+#[test]
+fn group_select_columns_are_checked_before_signing_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args(["group", "owners", "list@example.test", "--select", "KIND"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("NAME, EMAIL, TYPE, ID"))
+        .stderr(predicate::str::contains("no authenticated accounts").not());
+}

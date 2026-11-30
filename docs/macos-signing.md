@@ -34,9 +34,10 @@ time, and `keychain-access-groups` with the one group
 `<team-id>.com.aberoham.entra`. `src/protected.rs` names the same group.
 
 The `release` GitHub environment holds `MACOS_CERTIFICATE_P12_BASE64` (the
-base64-encoded, password-protected PKCS #12 certificate/private-key bundle)
+base64-encoded, password-protected Public-Key Cryptography Standards #12
+(PKCS #12) certificate/private-key bundle)
 and `MACOS_CERTIFICATE_PASSWORD`. Its variables are `MACOS_SIGNING_IDENTITY`
-(the certificate SHA-1 fingerprint) and `APPLE_TEAM_ID`. Restrict this
+(the certificate Secure Hash Algorithm 1 (SHA-1) fingerprint) and `APPLE_TEAM_ID`. Restrict this
 environment to the release tags accepted by the workflow. Require approval
 by `aberoham`, allow self-review, and disable administrator bypass. Protect
 `v*` tags with an admin-only creation/update/deletion ruleset. These live
@@ -73,8 +74,9 @@ one the release already signs with.
 
 Repeat steps 2 to 4 when the profile nears its expiry or the signing
 certificate is replaced; the profile names the certificate it was made for.
-Whether a Developer ID profile authorises `keychain-access-groups` at all is
-question 1 of issue #31, which a pre-release run answers.
+A Developer ID provisioning profile does authorise `keychain-access-groups`:
+in the step 1 check recorded on issue #31, a locally signed bundle passed the
+signing helper's profile check and the keychain accepted the access group.
 
 The signing helper decodes the profile with `security cms -D` and refuses to
 sign unless the profile belongs to `APPLE_TEAM_ID`, provisions all devices,

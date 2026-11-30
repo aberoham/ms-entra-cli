@@ -32,10 +32,15 @@ unified audit log query; `--no-write` refuses it.
 - Every email alias on a mailbox, with the primary address marked:
   `entra user get shared-inbox@example.com`
 - Direct and nested group memberships: `entra user groups jane.doe@example.com`
+- A distribution list or other group, its addresses, members and owners:
+  `entra group get sales-team@example.com`, `entra group members sales-team@example.com`
 - Every user who holds a licence, by stock-keeping unit (SKU) name or ID:
   `entra licences holders --sku SPE_E5`
 - Microsoft 365 Copilot use per person or per company:
   `entra reports copilot-usage --by-company`
+- Microsoft 365 unified audit log queries and records (signed macOS release,
+  behind Touch ID): `entra audit query create --days 7 --preset ediscovery`,
+  `entra audit records <query-id>`
 
 ```text
 NAME          SIGN-IN NAME           ENABLED  DEPARTMENT   MANAGER     MANAGER SIGN-IN NAME  NEXT ENABLED MANAGER  NEXT ENABLED SIGN-IN NAME
@@ -106,14 +111,17 @@ checked the hash.
 Release archives for macOS (Apple silicon and Intel), Linux (x86-64 and Arm64,
 statically linked) and Windows are on the
 [releases page](https://github.com/aberoham/ms-entra-cli/releases). Each
-archive contains `bin/entra` and the documentation under `share/doc/entra/`.
+Unix archive contains `bin/entra` and the documentation under
+`share/doc/entra/` (Windows archives contain `bin/entra.exe`). On macOS,
+`bin/entra` is a relative link into `Entra.app` in the same archive, so keep
+them together; see [docs/macos-signing.md](docs/macos-signing.md).
 From `v0.1.1`, the macOS binaries are Developer ID signed and notarized by
 Apple. Gatekeeper accepts a browser-downloaded copy after an online check the
 first time it runs. Check the archive against `checksums-sha256.txt` as usual.
 
 From `v0.2.0`, every release archive also carries a build provenance
 attestation, which proves it was built by this repository's release workflow
-from the tagged commit. With the GitHub CLI:
+from the tagged commit. With the GitHub command-line interface (CLI):
 
 ```bash
 gh attestation verify entra-<version>-<target>.tar.gz --repo aberoham/ms-entra-cli
@@ -167,20 +175,23 @@ entra user get you@example.com
 `--directory` requests `User.Read.All` and `AuditLog.Read.All`. Both need
 administrator consent. Sign-in activity (`--sign-in-activity`) also needs a
 Microsoft Entra ID P1 or P2 licence and a supported role, such as Reports
-Reader, on the signed-in account. `user groups` needs `GroupMember.Read.All`,
-which `--groups` requests; it also needs administrator consent. `licences list`
+Reader, on the signed-in account. `user groups` and the `group` commands need
+`GroupMember.Read.All`, which `--groups` requests; it also needs administrator consent. `licences list`
 and a licence name in `licences holders --sku` need
 `LicenseAssignment.Read.All`, which `--licences` requests, and a role such as
 Directory Readers on the signed-in account; a SKU id needs only
-`User.Read.All`. The `reports` commands need `Reports.Read.All` (and
-`ReportSettings.Read.All` for `reports settings`), which `--reports` requests,
-and a role such as Reports Reader on the signed-in account.
+`User.Read.All`. The `reports copilot-*` commands need `Reports.Read.All`
+(`copilot-usage` also needs `User.Read.All` to match people to the directory),
+and `reports settings` needs `ReportSettings.Read.All`. `--reports` requests
+all three. Each also needs a role such as Reports Reader on the signed-in
+account.
 
-When `--account` is omitted, user commands try the default signed-in account
-first. If Graph returns a typed permission or role refusal, `entra` tries the
-other stored accounts in a fixed order and reports the switch on standard
-error. Network failures and ordinary lookup errors never cause a change of
-identity. An explicit `--account` is strict:
+When `--account` is omitted, `user` and `group` commands try the default
+signed-in account first. If Graph returns a typed permission or role refusal,
+`entra` tries the other stored accounts in a fixed order and reports the switch
+on standard error. Network failures and ordinary lookup errors never cause a
+change of identity. `licences`, `reports` and `audit` commands use one account
+and do not switch. An explicit `--account` is strict:
 
 ```bash
 entra --account alex.smith@login.example.test user get someone@example.com
@@ -201,6 +212,7 @@ command. See [docs/auth.md](docs/auth.md#the-audit-sign-in) and
 - [docs/auth.md](docs/auth.md): app registration, permissions, admin consent, sign-in, token storage
 - [docs/command-reference.md](docs/command-reference.md): commands, the permission each needs, flags
 - [docs/troubleshooting.md](docs/troubleshooting.md): error, cause and fix
+- [docs/macos-signing.md](docs/macos-signing.md): macOS release app bundle, signing, notarization and verification builds
 
 ## Two addresses, one person
 
@@ -226,9 +238,10 @@ entra user get someone@example.com --sign-in-activity
 
 ## Implementation
 
-The tool uses one small `reqwest` client and handwritten Microsoft Graph REST
-calls. Transport, retries, pagination, URL construction and error
-classification sit in one module, without a generated software development kit
+The tool sends handwritten Microsoft Graph Representational State Transfer
+(REST) calls with `reqwest`: reads share one client, the one audit query
+`POST` uses its own, and sign-in has another. Transport, retries, pagination,
+URL construction and error classification sit in one module, without a generated software development kit
 for a read-only tool with few endpoints. Stable summary output is typed; `--all`
 records stay as unmapped JSON, so directory attributes added later are not
 silently dropped.
