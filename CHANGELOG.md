@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.8.0 - 2026-11-30
+
+- Add `entra group get`, `members`, `owners` and `search`, which read groups and distribution lists. `user get` and `user search` cannot find a group, because they read only `/users`. `get` shows a group's kind, where it is managed, its description and every address it answers at. `members` marks each member direct, nested or unknown, and `--type` filters by kind. `owners` lists the owners Graph returns. `search` matches name, mail and alias prefixes and shows each group's object id.
+- Refuse a group name in `group get`, `members` and `owners` before sign-in and point at `group search`, because group names are not unique. An address that two groups share fails with `AmbiguousGroup`.
+- Run the `group` commands with the existing `--groups` sign-in (`GroupMember.Read.All`) and the user commands' account fallback. Naming people among the members also needs `User.Read.All`.
+- Add a line to the `user get` table error naming `entra group get` when an address matches no person. JSON and plain errors are unchanged. A `user search` that finds no one in table output points at `entra group search` on stderr.
+- Keep the error code and status Graph sent in permission errors, such as `Authentication_MSGraphPermissionMissing` with 401, instead of always reporting `Authorization_RequestDenied` with 403. A refusal `entra` detects itself, such as groups returned without names, still reports `Authorization_RequestDenied` with 403.
+- Bring the README, `SKILL.md` and docs up to date with the audit and group commands, and name `group` and `audit` in the `--account` help and the top-level command list.
+
 ## v0.7.0 - 2026-11-30
 
 - Ship the macOS release inside a signed and notarized app bundle, `Entra.app`, with `bin/entra` as a relative link to the executable inside it. The bundle carries a provisioning profile and keychain entitlements, which the audit sign-in needs to keep its credential behind Touch ID. Linux and Windows archives are unchanged.
