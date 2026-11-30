@@ -46,6 +46,10 @@ cargo build --release
 - `src/audit.rs` implements `audit query create`, `list` and `get`: argument
   checks, the create request body, reconciliation and `--wait`.
   `src/audit_record_types.rs` lists Graph's audit record types.
+- `src/audit_records.rs` implements `audit records`: the status check, the
+  `--jsonl`, `--count-by` and buffered output modes, their bounds and
+  `--wrap-untrusted` for records. The pager it reads through is
+  `AuditRecordPages` in `graph.rs`.
 - `src/audit_credential.rs` defines the audit credential record, the
   `ProtectedStore` trait, the in-memory test store, and the sequences that
   store, remove and redeem the audit sign-in under its per-account lock.
@@ -106,8 +110,9 @@ All Graph calls go through `GraphClient`. Preserve these transport guarantees:
 - OData literals go through `odata_literal`; keep the length,
   control-character and quote-doubling tests.
 - Reads have a timeout and an 8 MiB response bound.
-- Every request except one is a GET, sent by `get_bytes`. Network failures,
-  429 and 5xx responses use bounded retries; 429 honours numeric
+- Every request except one is a GET, sent by `get_bytes` or, for audit record
+  pages, `get_bytes_shown`, the same loop with a shorter log line. Network
+  failures, 429 and 5xx responses use bounded retries; 429 honours numeric
   `Retry-After`. Only GETs are retried.
 - Pagination accepts next links only from the configured Graph scheme/host,
   detects repeated links, and has a page ceiling.
@@ -310,6 +315,43 @@ Preserve these rules:
   the audit query POST and the identity-platform POSTs. Change it only together with a reviewed
   write design.
 - The tool never deletes or cancels a query; Graph offers no delete.
+
+## Reading audit records
+
+`src/audit_records.rs` holds `audit records`. Preserve these rules:
+
+- Check order: the query id and the `--jsonl` conflicts with `--json`,
+  `--plain`, `--select` and `--results-only` come before `--no-input`, the
+  account, the keychain and the network. Those output flags are global, so
+  `check_flags` checks them by hand; Clap refuses `--jsonl` with
+  `--count-by`. `--no-write` does not refuse `records`.
+- The query is read first. Any status but `succeeded` is an error and no
+  record is read; `notStarted` and `running` are `AuditQueryNotFinished`,
+  which names `query get --wait`.
+- Records are read through `AuditRecordPages` in `graph.rs`, one page at a
+  time, through `get_bytes_shown`, with the usual next-link, repeated-link and
+  ceiling checks. Graph documents no page size, so no `$top` is sent and
+  the ceiling of 20,000 pages covers 1,000,000 records at 50 a page.
+  `--verbose` logs each page's record count and byte size.
+- `--jsonl` writes each record as one whole line and flushes after each
+  page, so stdout ends after a complete line when a later page fails. The
+  table, `--plain`, `--json` and `--count-by` print nothing until the last
+  page is in, and nothing but the error if a page fails.
+- The buffered modes stop with `AuditRecordsTooLarge` past
+  `MAX_BUFFERED_RECORDS` records, and `--json` also past `MAX_BUFFERED_MIB`
+  of response bytes. The table and `--plain` keep only their five fields.
+- A passed record limit is reported in every mode: `WARNING:` before a
+  table, `notice:` on stderr for `--plain`, `--jsonl` and
+  `--results-only`, and `recordCountLimitExceeded` in the JSON envelope.
+- The access token is not renewed during a read. A failed page's error says
+  how many records were read or written and to run the same command again.
+- Records are directory data. Errors never quote a record or a page: a
+  failed page keeps its status and Graph code, through
+  `withhold_response_text`, but not Graph's message or the body, and
+  `--verbose` logs a page's path without its query string.
+  `--wrap-untrusted` wraps every non-empty string under `auditData`,
+  `objectId` and `userPrincipalName`, and with `--jsonl` uses one marker per run and
+  writes its notice to stderr.
 
 ## Implementation conventions
 

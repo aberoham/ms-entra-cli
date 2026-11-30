@@ -2,6 +2,7 @@ pub mod attributes;
 pub mod audit;
 pub mod audit_credential;
 pub mod audit_record_types;
+pub mod audit_records;
 pub mod auth;
 pub mod cli;
 pub mod config;

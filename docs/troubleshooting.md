@@ -328,6 +328,31 @@ Wait a few minutes, then run `entra audit query list` and look for the name
 in the error. If it is there, use its id with `entra audit query get`. Create
 another query only once you are sure the first does not exist.
 
+## `AuditQueryNotFinished`
+
+`entra audit records` read a query that is still `notStarted` or `running`,
+and read none of its records. Run `entra audit query get <query-id> --wait`,
+then `entra audit records` again.
+
+## `AuditRecordsTooLarge`
+
+The query has more records than a table, `--plain` or `--json` holds: more
+than 100,000, or for `--json` more than 256 MiB of responses. Nothing was
+printed. Use `--jsonl` to write every record, one per line, as it arrives,
+or `--count-by` to count them. A narrower query also helps.
+
+## `audit records` fails part way with status 401
+
+The audit access token expired during a long read. `entra` does not renew it,
+because renewing it asks for Touch ID again. With `--jsonl` the lines already
+written are complete; the error says how many. Run the command again.
+
+## `Graph response is too large` from `audit records`
+
+One page of records was larger than the 8 MiB bound on every Graph response.
+Graph documents no way to ask for smaller pages. Run with `--verbose` to see
+the size of the pages before it, and report it.
+
 ## `ProtectedStoreUnavailable`
 
 `auth login --audit`, `auth logout --audit` and the `audit` commands need the signed macOS release

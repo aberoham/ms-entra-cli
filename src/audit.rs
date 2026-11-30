@@ -16,6 +16,7 @@ use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::audit_record_types::AUDIT_RECORD_TYPES;
+pub use crate::audit_records::RecordsArgs;
 use crate::error::{EntraError, Result};
 use crate::graph::{CreateOutcome, GraphClient};
 use crate::model::AuditQuery;
@@ -80,6 +81,49 @@ Examples:
   entra audit query list"
     )]
     Query(QueryArgs),
+    #[command(
+        about = "Read the records of an audit log query that has succeeded",
+        long_about = "\
+Read the records of a unified audit log query that has succeeded. A query \
+that has not finished is an error that says how to wait for it.
+
+The table shows each record's time, user, operation, record type and client \
+IP address. --plain and --json print the same records, and --json prints \
+Graph's records whole. These three hold every record until the last page \
+is read, so they stop with an error past 100000 records, and --json also \
+past 256 MiB of responses.
+
+--jsonl writes one Graph record per line as each page arrives, with no size \
+limit. If a later page fails, the lines already written are complete and \
+the command exits 1. It cannot be combined with --json, --plain, --select \
+or --results-only.
+
+--count-by reads every record and prints only how many there are of each \
+operation, user or record type.
+
+When the query passed its record limit, the output says so: a WARNING line \
+before a table, recordCountLimitExceeded in the JSON envelope, and a notice \
+on stderr for --plain, --jsonl and --results-only. The records hold text \
+other people typed, such as search names and file names; tables remove \
+control and invisible characters from it, and --wrap-untrusted marks it in \
+--json and --jsonl.",
+        after_help = "\
+Examples:
+  entra audit records <query-id>
+  entra audit records <query-id> --count-by operation
+  entra audit records <query-id> --jsonl > records.jsonl"
+    )]
+    Records(RecordsArgs),
+}
+
+impl AuditCommand {
+    /// The command as it appears in the Touch ID prompt.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Query(query) => query.command.label(),
+            Self::Records(_) => "audit records",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Args)]

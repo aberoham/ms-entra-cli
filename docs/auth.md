@@ -936,9 +936,11 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 | `ProtectedCredentialRefused` | Any other keychain refusal; the message keeps the `OSStatus` |
 | `WriteRefused` | `--no-write` refused `audit query create` before sign-in |
 | `AuditQueryOutcomeUnknown` | The answer to `audit query create` was lost and the query was not found by its name; it was not sent again |
-| `AuditQueryFailed`, `AuditQueryCancelled` | `audit query get --wait` read that final status; the query has no records |
-| `AuditQueryStatusUnknown` | `audit query get --wait` read a status this build does not know; the query may still be running, so read it again before creating another |
+| `AuditQueryFailed`, `AuditQueryCancelled` | `audit query get --wait` or `audit records` read that final status; the query has no records |
+| `AuditQueryStatusUnknown` | `audit query get --wait` or `audit records` read a status this build does not know; the query may still be running, so read it again before creating another |
 | `AuditQueryWaitTimeout` | `audit query get --wait` reached `--wait-timeout`; the query keeps running |
+| `AuditQueryNotFinished` | `audit records` read a query that is still `notStarted` or `running`; wait with `audit query get --wait` |
+| `AuditRecordsTooLarge` | `audit records` passed 100,000 records, or 256 MiB with `--json`; use `--jsonl` or `--count-by` |
 | Preserved Graph or OAuth code | Server error code (such as `S2SUnauthorized`) with HTTP status. Exceptions return `CommandFailed` with `status` 0: device-code `access_denied` and `invalid_grant`, browser callback errors, and a failed profile request during sign-in |
 | `CommandFailed` | Local validation, keyring or wrapped error (`status` 0); `consent_required` / `AADSTS65001` on `auth refresh` is converted to `CommandFailed` with remedial guidance |
 

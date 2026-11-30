@@ -215,11 +215,12 @@ It has no effect on --json output, on the 'user chain' tree, or on the \
         global = true,
         env = "ENTRA_WRAP_UNTRUSTED",
         hide_short_help = true,
-        help = "With --json, mark directory free text with untrusted-content markers",
+        help = "With --json, or with 'audit records --jsonl', mark directory free text with untrusted-content markers",
         long_help = "\
-With --json, wrap free text from the directory, such as names and job titles, \
-in [UNTRUSTED:<id>]...[/UNTRUSTED:<id>] markers that identify it as untrusted \
-data, for example before the output reaches an AI agent.
+With --json, or with 'audit records --jsonl', wrap free text from the \
+directory, such as names, job titles and the text in audit records, in \
+[UNTRUSTED:<id>]...[/UNTRUSTED:<id>] markers that identify it as untrusted data, \
+for example before the output reaches an AI agent.
 
 Not wrapped: 'user get --all' and '--group' records, the 'user get \
 --sign-in-activity' view, and 'user list' exports made with --all, --group, \
@@ -312,6 +313,7 @@ tenant; --no-write refuses it.",
 Examples:
   entra audit query create --days 7 --preset ediscovery
   entra audit query get <query-id> --wait
+  entra audit records <query-id> --count-by operation
   entra audit query list"
     )]
     Audit(AuditArgs),
@@ -1146,19 +1148,24 @@ async fn run_audit(
     store: Arc<dyn CredentialStore>,
     command: AuditCommand,
 ) -> Result<()> {
-    let AuditCommand::Query(query) = command;
-    let command = query.command;
     let request = match &command {
-        QueryCommand::Create(args) => Some(QueryRequest::build(
-            args,
-            Utc::now(),
-            &crate::audit::name_suffix()?,
-        )?),
-        QueryCommand::Get(args) => {
+        AuditCommand::Query(query) => match &query.command {
+            QueryCommand::Create(args) => Some(QueryRequest::build(
+                args,
+                Utc::now(),
+                &crate::audit::name_suffix()?,
+            )?),
+            QueryCommand::Get(args) => {
+                crate::audit::check_query_id(&args.id)?;
+                None
+            }
+            QueryCommand::List => None,
+        },
+        AuditCommand::Records(args) => {
             crate::audit::check_query_id(&args.id)?;
+            crate::audit_records::check_flags(args, output)?;
             None
         }
-        QueryCommand::List => None,
     };
     if request.is_some() && cli.no_write {
         return Err(EntraError::WriteRefused);
@@ -1175,6 +1182,12 @@ async fn run_audit(
     let entra = match &cli.account {
         Some(account) => format!("entra --account {}", shell_word(account.trim())),
         None => "entra".to_owned(),
+    };
+    let command = match command {
+        AuditCommand::Records(args) => {
+            return crate::audit_records::records(io::stdout(), output, &graph, &args, &entra).await
+        }
+        AuditCommand::Query(query) => query.command,
     };
     match (&command, request) {
         (QueryCommand::Create(_), Some(request)) => {
@@ -1395,6 +1408,13 @@ fn table_columns(command: &Command, plain: bool) -> Option<&'static [&'static st
         }) => match query.command {
             QueryCommand::List => Some(columns::AUDIT_QUERIES),
             QueryCommand::Create(_) | QueryCommand::Get(_) => Some(columns::AUDIT_QUERY),
+        },
+        Command::Audit(AuditArgs {
+            command: AuditCommand::Records(records),
+        }) => match records.count_by {
+            _ if records.jsonl => None,
+            Some(by) => Some(by.columns()),
+            None => Some(columns::AUDIT_RECORDS),
         },
     }
 }
