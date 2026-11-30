@@ -1,10 +1,11 @@
 //! The members of Microsoft Graph's `microsoft.graph.security.auditLogRecordType`
 //! enumeration, without `unknownFutureValue`, in the spelling of the v1.0
 //! service metadata (`https://graph.microsoft.com/v1.0/$metadata`). Graph has
-//! been seen to return records with this spelling, and to accept the
-//! documented camelCase spelling (`discovery`, `aeD`) in a query filter.
-//! Whether it accepts this spelling in a filter is not yet verified against
-//! Graph. Microsoft's request documentation lists 248 of these, in camelCase.
+//! been seen to return records with this spelling, and to accept both it and
+//! the documented camelCase spelling (`discovery`, `aeD`) in a query filter:
+//! a v0.7.0-rc.3 query created with `Discovery` and `AeD` on 30 November 2026
+//! returned as many records as the earlier camelCase one. Microsoft's
+//! request documentation lists 248 of these, in camelCase.
 //! Taken from the metadata on 29 November 2026; regenerate it from the
 //! metadata to add record types Microsoft has added since.
 
