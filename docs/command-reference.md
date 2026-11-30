@@ -4,8 +4,8 @@ A practical map of the current surface. Run `entra <command> --help` for the
 exact generated help on the installed binary.
 
 Every command reads the directory and none changes it: changing a person's
-manager or attributes belongs in the systems of record — the human-resources
-system that feeds the directory — not in a lookup tool. One command creates
+manager or attributes belongs in the systems of record (the human-resources
+system that feeds the directory), not in a lookup tool. One command creates
 something in the tenant: `entra audit query create` adds an audit log query,
 which `--no-write` refuses; see [Audit log queries](#audit-log-queries).
 
@@ -29,8 +29,9 @@ which `--no-write` refuses; see [Audit log queries](#audit-log-queries).
 | `entra licences holders` | `User.Read.All`; a licence name in `--sku` also needs what `licences list` needs |
 | `entra reports copilot-*` | `Reports.Read.All`, and a role such as Reports Reader or AI Administrator (Global Reader cannot read per-person rows); `copilot-usage` also needs `User.Read.All` |
 | `entra reports settings` | `ReportSettings.Read.All`, and a role as for `copilot-*` |
-| `entra audit query *` | The audit sign-in (`entra auth login --audit`) with `AuditLogsQuery.Read.All`; the account may also need the Audit Logs or View-Only Audit Logs role in Microsoft Purview |
+| `entra audit query *`, `entra audit records` | The audit sign-in (`entra auth login --audit`) with `AuditLogsQuery.Read.All`; the account may also need the Audit Logs or View-Only Audit Logs role in Microsoft Purview |
 | `entra auth *` | none beyond sign-in |
+| `entra version` | none |
 
 See [auth.md](auth.md) for which fields fall on each side of that line.
 
@@ -43,6 +44,7 @@ entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--report
 entra auth logout [ACCOUNT] [--audit]
 entra auth list
 entra auth status
+entra version
 ```
 
 Login takes the client ID from `--client-id` or `ENTRA_CLIENT_ID`, and the
@@ -118,7 +120,8 @@ display name in `auth login` and `auth status` is marked as untrusted:
 | `version` | `{"version", "commit", "built"}`; `commit` and `built` are `null` in a local build. |
 
 Account files are keyed by the primary email shown by `entra auth list`, but
-`--account` also accepts that identity's sign-in name/UPN or a proxy address.
+`--account` also accepts that identity's sign-in name (user principal name,
+UPN) or a proxy address.
 Alternate forms are resolved against `/me`; an explicit account pins the
 operation to that identity and never enables privilege fallback.
 
@@ -132,7 +135,7 @@ entra licences holders --sku <name|sku-id> [--by-company]
 `licenses` is accepted in place of `licences`.
 
 `licences list` shows each licence the tenant subscribes to: its name
-(`skuPartNumber`), its SKU id, how many are assigned (`consumedUnits`) and how
+(`skuPartNumber`), its stock-keeping unit (SKU) id, how many are assigned (`consumedUnits`) and how
 many are enabled (`prepaidUnits.enabled`), sorted by name. Its rows are
 Microsoft's licence catalogue, not text anyone in the directory can edit, so
 `--wrap-untrusted` leaves them as they are.
@@ -154,7 +157,7 @@ as `(not set)` in a table and `null` in JSON
 rows. A holder count is an assignment count, not a measure of use.
 
 `licences` commands run as one account: the default, or the one named with
-`--account`. Unlike `user` commands, a refusal does not move on to another
+`--account`. Unlike `user` and `group` commands, a refusal does not move on to another
 signed-in account; the error for the default account says to pass
 `--account`.
 
@@ -193,13 +196,14 @@ active and enabled users and prompts, oldest first. With `--json`,
 gives Graph's daily records, oldest first.
 
 `settings` shows whether the tenant conceals names in usage reports (Microsoft
-365 admin centre: Settings > Org settings > Services > Reports). When it does,
+365 admin center: Settings > Org settings > Services > Reports). When it does,
 the report carries opaque codes instead of names and addresses, so rows cannot
 be matched to the directory: `copilot-usage` leaves company empty and
 `--by-company` is refused.
 
 The report routes are read from Graph's beta endpoint, because v1.0 serves
-them only as CSV. Like `licences`, `reports` commands run as one account and
+them only as comma-separated values (CSV). Like `licences`, `reports` commands
+run as one account and
 do not move to another on a refusal.
 
 ## Audit log queries
@@ -350,7 +354,8 @@ page keeps its HTTP status and Graph code but not Graph's message, and
 ## User lookups
 
 ```text
-entra user get <upn|email|id|name>
+entra whoami
+entra user get <upn|email|id|name> [--all] [--group GROUP]... [--sign-in-activity]
 entra user manager <upn|email|id|name>
 entra user reports <upn|email|id|name>
 entra user chain <upn|email|id|name> [--depth 10]
@@ -388,7 +393,7 @@ If the name matches more than one person, the command fails with the code
 `AmbiguousUser` and lists up to five of them. It never picks one for you. For
 an audit or a leaver check, pass full addresses or object ids, not names.
 
-`user get` prints every alias and marks which is primary — the way to establish
+`user get` prints every alias and marks which is primary, which is how to establish
 whether two addresses are one mailbox or two. Mailbox addresses
 (`proxyAddresses`) and other addresses (`otherMails`) are listed separately,
 because the second kind usually delivers somewhere else entirely. Entra has no
@@ -472,7 +477,7 @@ Attributes are organised into groups, and `--group` fetches only what you need:
 | `account` | Enabled state, created and deleted timestamps, creation type, guest state |
 | `credentials` | Last password change, password policies, token validity cut-offs |
 | `onpremises` | Everything synchronised from on-premises Active Directory |
-| `signinactivity` | Last sign-in — needs `AuditLog.Read.All`, see [auth.md](auth.md) |
+| `signinactivity` | Last sign-in (needs `AuditLog.Read.All`, see [auth.md](auth.md)) |
 
 ```bash
 entra user get someone@example.com --group addresses --group onpremises --json
@@ -496,7 +501,7 @@ the original `signInActivity` object and adds `observedAt` and
 An unknown group name is rejected before the tool authenticates, and the error
 lists the valid ones.
 
-Navigation properties — `manager`, `directReports`, `memberOf` and the like —
+Navigation properties (`manager`, `directReports`, `memberOf` and the like)
 are relationships rather than attributes and are not part of these groups.
 Graph rejects a `$select` mixing the two. They have their own commands.
 
@@ -517,7 +522,7 @@ given.
 
 `get`, `members` and `owners` take the group's primary email address, any of
 its aliases, or its object id. An address is matched against `mail` and every
-SMTP proxy address, so `list@example.com` finds a list whose primary address
+Simple Mail Transfer Protocol (SMTP) proxy address, so `list@example.com` finds a list whose primary address
 is `List@example.net`. Group names are not unique, so a name is refused before
 sign-in; find the group with `group search "<start of name>"` and pass its
 address or id. An
@@ -573,7 +578,8 @@ alias, case ignored, and lists up to `-n` groups with `NAME`, `EMAIL`, `KIND`,
 `SOURCE` and `ID`. A security group with no mail address can be passed to the
 other commands by its `ID`.
 
-`--wrap-untrusted` wraps group names, descriptions and member names in JSON.
+`--wrap-untrusted` wraps group names, descriptions, member names and owner
+names in JSON.
 
 ## Listing the whole directory
 
@@ -685,16 +691,16 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 | Flag | Effect |
 |---|---|
 | `--json` | Machine-readable output with an envelope |
-| `--plain` | Lists and tables as tab-separated values, no header row; the `user get` summary prints `Label: value` lines, `user get --all`/`--group` print JSON, `auth list` prints rows, and the other `auth` commands and `version` print sentences |
-| `--select COLUMN,COLUMN` | Show only these table or `--plain` columns, by header name such as `NAME,EMAIL`; a name with no matching column is an error; no effect on `--json`, the `user chain` tree, or the `user get` record and its `--all`/`--group` views |
+| `--plain` | Lists and tables as tab-separated values, no header row; the `user get` summary prints `Label: value` lines, `group get` prints labelled fields followed by an `Addresses:` section, `user get --all`/`--group` print JSON, `auth list` prints rows, and the other `auth` commands and `version` print sentences |
+| `--select COLUMN,COLUMN` | Show only these table or `--plain` columns, by header name such as `NAME,EMAIL`; a name with no matching column is an error; applies to `user get --sign-in-activity`, refused with `audit records --jsonl`, and has no effect on `--json`, the `user chain` tree, the `user get` record and its `--all`/`--group` views, or `group get` |
 | `--results-only` | Drop the JSON envelope, leaving the result value |
 | `--account ADDRESS` | Pin execution to a stored identity, selected by primary email, UPN or proxy address |
 | `--timeout N` | Request timeout in seconds; 0 means 60, and values above 600 are clamped to 600 |
-| `--verbose` | Underlying request detail on stderr |
+| `-v`, `--verbose` | Underlying request detail on stderr |
 | `--color auto\|never\|always` | Accepted for compatibility; output is not coloured |
 | `--no-write` | Refuse any command that creates or changes anything in the tenant; today that is only `audit query create`, refused before sign-in |
 | `--no-input` | Fail rather than prompt; use in automation. Refuses `auth login` and the `audit` commands, which ask for Touch ID |
-| `--wrap-untrusted` | Mark directory free-text as untrusted content |
+| `--wrap-untrusted` | With `--json`, or with `audit records --jsonl`, mark directory free text as untrusted content |
 
 Each has an `ENTRA_`-prefixed environment variable; see
 [auth.md](auth.md#environment-variables).
@@ -706,7 +712,7 @@ read ends. The count appears only when standard error is a terminal, so pipes,
 logs and JSON output never contain it. `--verbose` turns it off, because the
 request lines it prints would break the progress line.
 
-For user commands without `--account`, the default stored account is tried
+For `user` and `group` commands without `--account`, the default stored account is tried
 first. Only a typed Graph authorization failure causes `entra` to try another
 authenticated account. This is useful when a normal account handles ordinary
 lookups but a separately stored admin identity is required for sign-in

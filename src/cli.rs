@@ -96,6 +96,7 @@ Read-only Microsoft Entra ID lookups through Microsoft Graph.
   Whole directory          entra user list
   Tenant licences          entra licences
   Copilot usage            entra reports
+  Unified audit log        entra audit query, entra audit records
 
 Sign in first with 'entra auth login'. Nothing in this tool changes the \
 directory.",
@@ -138,9 +139,10 @@ sentences."
 Signed-in account to use, by primary email, sign-in name or alias. \
 'entra auth list' shows the accounts.
 
-Without it, user commands start with the default account and retry with each \
-other signed-in account when one is refused. licences and reports use the \
-default account only."
+Without it, user and group commands start with the default account and retry \
+with each other signed-in account when one is refused. licences and reports use \
+the default account only. audit commands match --account exactly against a \
+stored address, and without it use the default or the only stored account."
     )]
     account: Option<String>,
     #[arg(
