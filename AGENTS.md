@@ -306,9 +306,10 @@ Preserve these rules:
   question 0 of issue #31 found to hold eDiscovery activity.
   `src/audit_record_types.rs` is generated from Graph's v1.0 metadata, and
   filters are sent in its spelling. Graph returns records in that spelling
-  and accepts both spellings in a filter: the documented camelCase
-  (`discovery`, `aeD`) in the question 0 probe, and the metadata spelling in
-  the v0.7.0-rc.3 live check, which returned as many records.
+  and accepted both spellings of these two types in a filter: the documented
+  camelCase (`discovery`, `aeD`) in the question 0 probe, and the metadata
+  spelling in the v0.7.0-rc.3 live check, which returned the same number of
+  records.
 - `tests/write_paths.rs` fails if any file under `src/` other than
   `graph.rs` and `auth.rs` holds an HTTP client, or if the calls in those two
   that send a body or a method other than GET differ from its reviewed list:
@@ -331,8 +332,8 @@ Preserve these rules:
 - Records are read through `AuditRecordPages` in `graph.rs`, one page at a
   time, through `get_bytes_shown`, with the usual next-link, repeated-link and
   ceiling checks. Graph documents no page size, so no `$top` is sent. A
-  live read got 1,000 records a page, 2.3 to 2.9 MB each, well inside the
-  8 MiB response bound; the ceiling of 20,000 pages still covers 1,000,000
+  live read got full pages of 1,000 records and a shorter last page, each
+  2.3 to 2.9 MB, well inside the 8 MiB response bound; the ceiling of 20,000 pages still covers 1,000,000
   records at 50 a page.
   `--verbose` logs each page's record count and byte size.
 - `--jsonl` writes each record as one whole line and flushes after each

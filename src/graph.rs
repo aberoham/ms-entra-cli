@@ -194,7 +194,7 @@ impl Drop for PageProgress<'_> {
 }
 
 /// Graph does not document the page size of audit records or any parameter
-/// that sets it; a live read on 30 November 2026 got 1,000 records a page.
+/// that sets it; a live read on 30 November 2026 got full pages of 1,000.
 /// The ceiling covers its documented limit of 1,000,000 records per query
 /// even at pages of 50 records.
 const MAX_AUDIT_RECORD_PAGES: usize = 20_000;
