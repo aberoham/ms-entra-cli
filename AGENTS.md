@@ -333,8 +333,8 @@ Preserve these rules:
   time, through `get_bytes_shown`, with the usual next-link, repeated-link and
   ceiling checks. Graph documents no page size, so no `$top` is sent. A
   live read got full pages of 1,000 records and a shorter last page, each
-  2.3 to 2.9 MB, well inside the 8 MiB response bound; the ceiling of 20,000 pages still covers 1,000,000
-  records at 50 a page.
+  2.3 to 2.9 MB, well inside the 8 MiB response bound. The ceiling of 20,000
+  pages still covers 1,000,000 records at 50 a page.
   `--verbose` logs each page's record count and byte size.
 - `--jsonl` writes each record as one whole line and flushes after each
   page, so stdout ends after a complete line when a later page fails. The
