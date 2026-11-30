@@ -936,7 +936,8 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 | `AmbiguousUser` | A name or address matched more than one directory user (`status` 0) |
 | `AmbiguousGroup` | An address matched more than one group (`status` 0) |
 | `InexactNameMatch` | Under `--json` or `--plain`, a name key matched only as a prefix rather than an exact display name or surname (`status` 0) |
-| `Authorization_RequestDenied` | HTTP 403 missing-permission error classified by `entra` |
+| `Authorization_RequestDenied` | Missing-permission error; the message names the permission. `status` is the one Graph sent, or 403 when `entra` found the refusal itself, such as groups returned without names |
+| `Authentication_MSGraphPermissionMissing` | Graph's other missing-permission code, kept with the status Graph sent; the message names the permission as for `Authorization_RequestDenied` |
 | `Authentication_RequestFromUnsupportedUserRole` | HTTP 403 unsupported Entra role for `signInActivity` |
 | `CredentialLockBusy` | Windows `credentials.lock` timed out after 10 seconds, or an audit credential's lock after 120 seconds (`status` 0) |
 | `CredentialLockFailed` | Windows `credentials.lock`, or an audit credential's lock, could not be found, opened or locked (`status` 0) |

@@ -464,7 +464,12 @@ impl EntraError {
                 }
             }
             Self::OAuth { status, code, .. } => (code.as_str(), *status),
-            Self::Permission { .. } => ("Authorization_RequestDenied", 403),
+            // Keep the code and status Graph sent; only a refusal entra found
+            // itself, such as group names stripped from a response, has none.
+            Self::Permission { source, .. } => match source.metadata() {
+                (_, 0) => ("Authorization_RequestDenied", 403),
+                graph => graph,
+            },
             Self::SignInActivityRole { source }
             | Self::LicenceAccess { source }
             | Self::ReportsAccess { source } => source.metadata(),
@@ -618,6 +623,34 @@ mod tests {
         assert_eq!(
             explained.metadata(),
             ("Authentication_RequestFromUnsupportedUserRole", 403)
+        );
+    }
+
+    #[test]
+    fn a_permission_error_keeps_the_code_and_status_graph_sent() {
+        let missing = EntraError::from_graph(
+            401,
+            br#"{"error":{"code":"Authentication_MSGraphPermissionMissing","message":"missing"}}"#,
+        )
+        .permission("read the user");
+        assert!(missing.is_permission());
+        assert_eq!(
+            missing.metadata(),
+            ("Authentication_MSGraphPermissionMissing", 401)
+        );
+
+        let denied = EntraError::from_graph(
+            403,
+            br#"{"error":{"code":"Authorization_RequestDenied","message":"denied"}}"#,
+        )
+        .permission("read the user");
+        assert_eq!(denied.metadata(), ("Authorization_RequestDenied", 403));
+
+        let found_by_entra = EntraError::message("Graph returned groups without their names")
+            .permission("read groups");
+        assert_eq!(
+            found_by_entra.metadata(),
+            ("Authorization_RequestDenied", 403)
         );
     }
 
