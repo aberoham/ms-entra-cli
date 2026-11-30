@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.7.0 - 2026-11-30
 
 - Ship the macOS release inside a signed and notarized app bundle, `Entra.app`, with `bin/entra` as a relative link to the executable inside it. The bundle carries a provisioning profile and keychain entitlements, which the audit sign-in needs to keep its credential behind Touch ID. Linux and Windows archives are unchanged.
 - Add `entra auth keychain-selftest` to pre-release builds only, to check on a Mac that the signed bundle can use the Touch ID protected keychain.
