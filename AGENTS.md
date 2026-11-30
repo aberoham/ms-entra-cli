@@ -110,8 +110,9 @@ All Graph calls go through `GraphClient`. Preserve these transport guarantees:
 - OData literals go through `odata_literal`; keep the length,
   control-character and quote-doubling tests.
 - Reads have a timeout and an 8 MiB response bound.
-- Every request except one is a GET, sent by `get_bytes`. Network failures,
-  429 and 5xx responses use bounded retries; 429 honours numeric
+- Every request except one is a GET, sent by `get_bytes` or, for audit record
+  pages, `get_bytes_shown`, the same loop with a shorter log line. Network
+  failures, 429 and 5xx responses use bounded retries; 429 honours numeric
   `Retry-After`. Only GETs are retried.
 - Pagination accepts next links only from the configured Graph scheme/host,
   detects repeated links, and has a page ceiling.
@@ -328,7 +329,7 @@ Preserve these rules:
   record is read; `notStarted` and `running` are `AuditQueryNotFinished`,
   which names `query get --wait`.
 - Records are read through `AuditRecordPages` in `graph.rs`, one page at a
-  time, through `get_bytes`, with the usual next-link, repeated-link and
+  time, through `get_bytes_shown`, with the usual next-link, repeated-link and
   ceiling checks. Graph documents no page size, so no `$top` is sent and
   the ceiling of 20,000 pages covers 1,000,000 records at 50 a page.
   `--verbose` logs each page's record count and byte size.

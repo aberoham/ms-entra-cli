@@ -844,3 +844,12 @@ fn audit_records_runs_under_no_write() {
         .stderr(predicate::str::contains("no authenticated accounts"))
         .stderr(predicate::str::contains("--no-write").not());
 }
+
+#[test]
+fn wrap_untrusted_help_names_audit_records_jsonl() {
+    Command::new(assert_cmd::cargo::cargo_bin!("entra"))
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("'audit records --jsonl'"));
+}

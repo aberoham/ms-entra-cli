@@ -217,9 +217,10 @@ It has no effect on --json output, on the 'user chain' tree, or on the \
         hide_short_help = true,
         help = "With --json, or with 'audit records --jsonl', mark directory free text with untrusted-content markers",
         long_help = "\
-With --json, wrap free text from the directory, such as names and job titles, \
-in [UNTRUSTED:<id>]...[/UNTRUSTED:<id>] markers that identify it as untrusted \
-data, for example before the output reaches an AI agent.
+With --json, or with 'audit records --jsonl', wrap free text from the \
+directory, such as names, job titles and the text in audit records, in \
+[UNTRUSTED:<id>]...[/UNTRUSTED:<id>] markers that identify it as untrusted data, \
+for example before the output reaches an AI agent.
 
 Not wrapped: 'user get --all' and '--group' records, the 'user get \
 --sign-in-activity' view, and 'user list' exports made with --all, --group, \

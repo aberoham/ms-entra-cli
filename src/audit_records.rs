@@ -666,6 +666,7 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("2 records were written"), "{message}");
         assert!(message.contains("does not renew it"), "{message}");
+        assert!(message.contains("Run the same command again"), "{message}");
         assert!(!message.contains(SECRET_SEARCH));
     }
 
