@@ -183,6 +183,9 @@ impl GroupSource {
 pub enum Membership {
     Direct,
     Nested,
+    /// Graph's v1.0 direct-member list omits service principals, so one
+    /// found only among the transitive members may be direct or nested.
+    Unknown,
 }
 
 impl Membership {
@@ -190,6 +193,7 @@ impl Membership {
         match self {
             Self::Direct => "direct",
             Self::Nested => "nested",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -288,6 +292,233 @@ impl GroupMembership {
         }
         out
     }
+}
+
+fn wrap_text(text: &str, id: &str) -> String {
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("[UNTRUSTED:{id}]{text}[/UNTRUSTED:{id}]")
+    }
+}
+
+/// One group as `group get` and `group search` show it: its addresses, how
+/// it is classified and where it is administered.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRecord {
+    pub id: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mail: String,
+    pub proxy_addresses: Vec<String>,
+    pub kind: GroupKind,
+    pub source: GroupSource,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub on_premises_sam_account_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub created_date_time: String,
+}
+
+/// The properties Graph returns for `group get` and `group search`, before
+/// the group is classified.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphGroup {
+    #[serde(flatten)]
+    pub group: Group,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub description: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub proxy_addresses: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub on_premises_sam_account_name: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub created_date_time: String,
+}
+
+impl From<GraphGroup> for GroupRecord {
+    fn from(graph: GraphGroup) -> Self {
+        Self {
+            kind: graph.group.kind(),
+            source: graph.group.source(),
+            id: graph.group.id,
+            display_name: graph.group.display_name,
+            description: graph.description,
+            mail: graph.group.mail,
+            proxy_addresses: graph.proxy_addresses,
+            on_premises_sam_account_name: graph.on_premises_sam_account_name,
+            created_date_time: graph.created_date_time,
+        }
+    }
+}
+
+impl GroupRecord {
+    pub fn wrap_untrusted(&self, id: &str) -> Self {
+        let mut out = self.clone();
+        out.display_name = wrap_text(&out.display_name, id);
+        out.description = wrap_text(&out.description, id);
+        out
+    }
+}
+
+/// What kind of directory object a group member or owner is, from its
+/// `@odata.type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemberType {
+    User,
+    Group,
+    Contact,
+    Device,
+    ServicePrincipal,
+    Other,
+}
+
+impl MemberType {
+    pub fn from_odata_type(odata_type: &str) -> Self {
+        match odata_type {
+            "#microsoft.graph.user" => Self::User,
+            "#microsoft.graph.group" => Self::Group,
+            "#microsoft.graph.orgContact" => Self::Contact,
+            "#microsoft.graph.device" => Self::Device,
+            "#microsoft.graph.servicePrincipal" => Self::ServicePrincipal,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Group => "group",
+            Self::Contact => "contact",
+            Self::Device => "device",
+            Self::ServicePrincipal => "service-principal",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// A directory object as Graph returns it from a group's `members`,
+/// `transitiveMembers` or `owners` relationship. Only the properties that
+/// name the object are kept; which of them Graph fills depends on the type.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryObject {
+    #[serde(rename = "@odata.type", default, deserialize_with = "null_to_default")]
+    pub odata_type: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub mail: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub user_principal_name: String,
+}
+
+impl DirectoryObject {
+    pub fn member_type(&self) -> MemberType {
+        MemberType::from_odata_type(&self.odata_type)
+    }
+}
+
+/// One row of `group members` or `group owners`. `membership` is absent for
+/// owners, who are not members through any path.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMember {
+    pub id: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mail: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user_principal_name: String,
+    #[serde(rename = "type")]
+    pub member_type: MemberType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub membership: Option<Membership>,
+}
+
+impl GroupMember {
+    fn from_object(object: DirectoryObject, membership: Option<Membership>) -> Self {
+        Self {
+            member_type: object.member_type(),
+            id: object.id,
+            display_name: object.display_name,
+            mail: object.mail,
+            user_principal_name: object.user_principal_name,
+            membership,
+        }
+    }
+
+    /// Joins a group's transitive and direct member lists into one row per
+    /// object, direct members first and each half ordered by name, the way
+    /// `GroupMembership::from_lists` orders a person's groups.
+    pub fn from_lists(transitive: Vec<DirectoryObject>, direct: Vec<DirectoryObject>) -> Vec<Self> {
+        let direct_ids: std::collections::HashSet<String> =
+            direct.iter().map(|object| object.id.clone()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut rows: Vec<Self> = direct
+            .into_iter()
+            .chain(transitive)
+            .filter(|object| seen.insert(object.id.clone()))
+            .map(|object| {
+                let membership = if direct_ids.contains(&object.id) {
+                    Membership::Direct
+                } else if object.member_type() == MemberType::ServicePrincipal {
+                    Membership::Unknown
+                } else {
+                    Membership::Nested
+                };
+                Self::from_object(object, Some(membership))
+            })
+            .collect();
+        rows.sort_by(|left, right| {
+            left.membership
+                .cmp(&right.membership)
+                .then_with(|| by_name(left, right))
+        });
+        rows
+    }
+
+    /// Turns a group's owners into rows ordered by name.
+    pub fn owners(objects: Vec<DirectoryObject>) -> Vec<Self> {
+        let mut rows: Vec<Self> = objects
+            .into_iter()
+            .map(|object| Self::from_object(object, None))
+            .collect();
+        rows.sort_by(by_name);
+        rows
+    }
+
+    /// Graph returns some member types with only their id and type when the
+    /// token cannot read that type, so the name is empty.
+    pub fn is_unnamed(&self) -> bool {
+        self.display_name.is_empty()
+    }
+
+    pub fn wrap_untrusted(&self, id: &str) -> Self {
+        let mut out = self.clone();
+        out.display_name = wrap_text(&out.display_name, id);
+        out
+    }
+}
+
+/// Orders rows by name, case ignored, with unnamed rows last and ties broken
+/// by object id so the order is stable.
+fn by_name(left: &GroupMember, right: &GroupMember) -> std::cmp::Ordering {
+    left.display_name
+        .is_empty()
+        .cmp(&right.display_name.is_empty())
+        .then_with(|| {
+            left.display_name
+                .to_lowercase()
+                .cmp(&right.display_name.to_lowercase())
+        })
+        .then_with(|| left.id.cmp(&right.id))
 }
 
 /// A licence the tenant subscribes to, as `/subscribedSkus` reports it.

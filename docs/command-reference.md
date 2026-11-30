@@ -21,6 +21,8 @@ which `--no-write` refuses; see [Audit log queries](#audit-log-queries).
 | `entra user reports` | `User.Read.All` |
 | `entra user chain` | `User.Read.All` |
 | `entra user groups` | `User.Read.All` and `GroupMember.Read.All` |
+| `entra group get`, `owners`, `search` | `GroupMember.Read.All` |
+| `entra group members` | `GroupMember.Read.All`, and `User.Read.All` to name people |
 | `entra user list` | `User.Read.All`; with `--sign-in-activity`, as for `user get --sign-in-activity` |
 | `entra user disabled-manager` | `User.Read.All` |
 | `entra licences list` | `LicenseAssignment.Read.All`, and a role such as Directory Readers or Global Reader |
@@ -56,7 +58,8 @@ an eligible licence and a supported role on the signed-in account.
 `--lifecycle` requests `User-LifeCycleInfo.Read.All`, without which Graph
 returns every employee leave date as `null`; the signed-in account also needs
 Lifecycle Workflows Administrator, Global Reader or Global Administrator.
-`--groups` requests `GroupMember.Read.All`, which `user groups` needs.
+`--groups` requests `GroupMember.Read.All`, which `user groups` and the
+`group` commands need.
 `--licences` requests `LicenseAssignment.Read.All`, which `licences list` and a
 licence name in `licences holders --sku` need.
 `--reports` requests `Reports.Read.All` and `ReportSettings.Read.All`, which the
@@ -401,6 +404,12 @@ recorded as their own manager, or a pair pointing at each other.
 
 `user search` matches a prefix of display name, mail, sign-in name or surname.
 
+A distribution list or other group is not a user, so `user get` and
+`user search` never find one. When `user get` finds no one for an
+address in table output, a second line on standard error names
+`entra group get`; JSON and plain errors are unchanged. When `user search` finds no one in table output, a line on
+standard error names `entra group search`.
+
 ### Group memberships
 
 `user groups` lists every group the person belongs to, including those they
@@ -490,6 +499,81 @@ lists the valid ones.
 Navigation properties — `manager`, `directReports`, `memberOf` and the like —
 are relationships rather than attributes and are not part of these groups.
 Graph rejects a `$select` mixing the two. They have their own commands.
+
+## Groups
+
+```text
+entra group get <email|id>
+entra group members <email|id> [--type user|group|contact|device|service-principal|other]
+entra group owners <email|id>
+entra group search <text> [-n 25]
+```
+
+These commands read groups of every kind: distribution lists, mail-enabled
+security groups, Microsoft 365 groups and security groups. They use the
+`--groups` sign-in (`GroupMember.Read.All`) and, like the user commands, retry
+a refused command with each other signed-in account unless `--account` is
+given.
+
+`get`, `members` and `owners` take the group's primary email address, any of
+its aliases, or its object id. An address is matched against `mail` and every
+SMTP proxy address, so `list@example.com` finds a list whose primary address
+is `List@example.net`. Group names are not unique, so a name is refused before
+sign-in; find the group with `group search "<start of name>"` and pass its
+address or id. An
+address held by two groups fails with `AmbiguousGroup`; no match fails with
+`ResourceNotFound`.
+
+`group get` prints the name, primary address, object id, `KIND` and managed
+location (the same values as `user groups`), on-premises account name, creation
+time, description, and every address the group answers at, each labelled
+`primary`, `alias` or by its other address type.
+
+`group members` lists the members Graph returns, including those that belong
+only through a nested group:
+
+| Column | Values |
+|---|---|
+| `NAME` | Display name |
+| `EMAIL` | Primary mail, or the sign-in name when there is none |
+| `TYPE` | `user`, `group`, `contact`, `device`, `service-principal` or `other` |
+| `MEMBERSHIP` | `direct`, `nested` through another group, or `unknown` (see below) |
+| `ID` | Object id |
+
+Direct members come first, then nested ones, each ordered by name. `--type`
+keeps one type. When Graph returns none, a table prints
+`Graph returned no members for <name>.`, or
+`Graph returned no members of type <type> for <name>.` when `--type` removed
+every row; JSON gives an empty list with `count` 0. Graph's v1.0 member lists
+can leave out service principals, so an empty result is what Graph returned,
+not proof of an empty group.
+
+Graph's v1.0 list of direct members leaves out service principals, so a
+service principal found only among the transitive members is marked
+`unknown`: it may be a direct or a nested member.
+
+Graph returns contacts, devices and service principals with only their type
+and object id unless the sign-in may read that kind of object. Those rows have
+an empty `NAME`, and a `notice:` on standard error counts them and names
+`OrgContact.Read.All`, `Device.Read.All` and `Application.Read.All`, which
+would let Graph return their names. `entra` does not request those. A person or
+group without a name means the token lacks `User.Read.All` or
+`GroupMember.Read.All`, and is reported as a permission error.
+
+`group owners` lists the owners Graph returns for the group, with the columns
+above except `MEMBERSHIP`. An empty list prints
+`Graph returned no owners for <name>.`, which is not proof that the group has
+no owner. Microsoft documents that owner data is not available for some
+groups, including distribution lists and groups synchronised from on-premises,
+whose owner is Active Directory's `managedBy` attribute, which Entra does not
+hold. Graph's v1.0 owner list also leaves out service principals.
+
+`group search` matches a prefix of the display name, primary mail or any SMTP
+alias, case ignored, and lists up to `-n` groups with `NAME`, `EMAIL`, `KIND`,
+`SOURCE` and `ID`. A security group with no mail address can be passed to the
+other commands by its `ID`.
+
+`--wrap-untrusted` wraps group names, descriptions and member names in JSON.
 
 ## Listing the whole directory
 
@@ -650,6 +734,12 @@ entra user reports manager@example.com --plain
 
 # Which distribution lists is someone on, and where are they managed?
 entra user groups jane.doe@example.com --kind distribution
+
+# Who receives a distribution list's mail, including through nested lists?
+entra group members sales-team@example.com
+
+# Which lists start with a prefix?
+entra group search dl-
 
 # Resolve a half-remembered name.
 entra user search "jane"

@@ -92,6 +92,10 @@ The address does not resolve. Two common causes, in order of likelihood:
    are comparing another system against the directory, treat this as a
    finding. Compare by address or object id, not by name: a leaver's
    name can match a current colleague whose name starts the same way.
+3. **The address belongs to a group, not a person.** Distribution lists and
+   other groups are not users, so the user commands never find them. For an
+   address, `user get` in table output adds a line naming `entra group get`. Use `entra group get <address>`, or
+   `entra group search <prefix>` when only part of the address is known.
 
 The message means `entra` tried the value as a sign-in name/object id and also
 searched primary mail and proxy addresses. For a key with no `@` that is not
@@ -101,6 +105,14 @@ that wording is usually a distraction, because the direct `/users/{key}` route
 simply does not accept an otherwise-valid mail alias. Deep `--all` and `--group`
 lookups resolve address-shaped inputs to an immutable object id before reading
 attributes, including when `signInActivity` is requested.
+
+## `no group matches "..."`
+
+No group holds the address as its primary mail or an SMTP alias, or no group
+has the object id. A group that exists only in Exchange, such as a dynamic
+distribution group, has no Entra record, and an on-premises group outside the
+synchronisation scope never reaches Entra. Check the address with
+`entra group search <prefix>`.
 
 ## `Authentication_RequestFromUnsupportedUserRole`
 

@@ -43,6 +43,8 @@ cargo build --release
 - `src/auth.rs` implements device-code and browser authorization-code login,
   refresh, account metadata and the compatibility format for existing tokens.
 - `src/secrets.rs` stores refresh tokens in the operating-system keyring.
+- `src/group.rs` implements the `group` commands (`get`, `members`, `owners`,
+  `search`): key checks, the member and owner rows and their output.
 - `src/audit.rs` implements `audit query create`, `list` and `get`: argument
   checks, the create request body, reconciliation and `--wait`.
   `src/audit_record_types.rs` lists Graph's audit record types.
@@ -149,6 +151,15 @@ Preserve that behaviour across summary `user get`, `--all`, `--group`,
 `Request_ResourceNotFound` reference-property wording as proof that an optional
 attribute or relationship is absent. Only a typed not-found result triggers
 the address fallback.
+
+The `group` commands take an address or object id, never a name, because
+group names are not unique; a name is refused before sign-in and pointed at
+`group search`. An address is matched against `mail` and SMTP
+`proxyAddresses` with default (not advanced) OData filters, `$top=2`, and two
+matches fail with `AmbiguousGroup`. They share the user commands' account
+fallback through `DirectoryCommand`. A person or group member without a name
+is a permission error; contacts, devices and service principals without one
+are listed with a `notice:`.
 
 Deep attribute groups deliberately exclude navigation properties such as
 `manager`, `directReports`, and `memberOf`. `signInActivity` remains opt-in

@@ -32,6 +32,8 @@ unified audit log query; `--no-write` refuses it.
 - Every email alias on a mailbox, with the primary address marked:
   `entra user get shared-inbox@example.com`
 - Direct and nested group memberships: `entra user groups jane.doe@example.com`
+- A distribution list or other group, its addresses, members and owners:
+  `entra group get sales-team@example.com`, `entra group members sales-team@example.com`
 - Every user who holds a licence, by stock-keeping unit (SKU) name or ID:
   `entra licences holders --sku SPE_E5`
 - Microsoft 365 Copilot use per person or per company:
@@ -167,8 +169,8 @@ entra user get you@example.com
 `--directory` requests `User.Read.All` and `AuditLog.Read.All`. Both need
 administrator consent. Sign-in activity (`--sign-in-activity`) also needs a
 Microsoft Entra ID P1 or P2 licence and a supported role, such as Reports
-Reader, on the signed-in account. `user groups` needs `GroupMember.Read.All`,
-which `--groups` requests; it also needs administrator consent. `licences list`
+Reader, on the signed-in account. `user groups` and the `group` commands need
+`GroupMember.Read.All`, which `--groups` requests; it also needs administrator consent. `licences list`
 and a licence name in `licences holders --sku` need
 `LicenseAssignment.Read.All`, which `--licences` requests, and a role such as
 Directory Readers on the signed-in account; a SKU id needs only

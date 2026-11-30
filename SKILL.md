@@ -69,7 +69,8 @@ entra auth login --browser --directory \
 - `--lifecycle` adds `User-LifeCycleInfo.Read.All`. Without it (and a role
   such as Global Reader) `employeeLeaveDateTime` comes back `null`, which is
   not evidence that nobody is leaving.
-- `--groups` adds `GroupMember.Read.All`, which `user groups` needs.
+- `--groups` adds `GroupMember.Read.All`, which `user groups` and the
+  `group` commands need.
 - `--lifecycle`, `--groups`, `--licences` and `--reports` each add
   `User.Read.All` too.
 - `auth refresh` only adds scopes: `entra auth refresh --groups` keeps every
@@ -105,6 +106,14 @@ entra user chain <upn|email|id|name>  Management line upwards, indented
 entra user groups <upn|email|id|name> [--kind distribution|mail-security|m365|security|other]
                                       Groups they belong to, direct or nested
 entra user search <query> [-n 25]     Find people by name or address prefix
+entra group get <email|id>            A group or distribution list: kind, where
+                                      it is managed, every address it answers at
+entra group members <email|id> [--type user|group|contact|device|service-principal|other]
+                                      Its members, direct or nested
+entra group owners <email|id>         Owners Graph returns; empty is not proof
+                                      of none (distribution and on-premises
+                                      groups keep theirs in Active Directory)
+entra group search <text> [-n 25]     Groups by name or address prefix
 entra user list                       Everyone in the directory
 entra user list --all --manager --json
                                       Every record and its manager, for scripts

@@ -56,7 +56,7 @@ that account.
 | `User.Read.All` | Yes | `--directory`, `--lifecycle`, `--groups`, `--licences`, `--reports` | `user manager`, `user reports`, `user chain`, `user list`, `user disabled-manager`, full `user get`, `--all`, `--group` | Read all users' full profiles, manager relationships and direct reports |
 | `AuditLog.Read.All` | Yes | `--directory` | `--sign-in-activity` and `--group signinactivity` on `user get` and `user list` | Read directory audit and sign-in logs, including `signInActivity` |
 | `User-LifeCycleInfo.Read.All` | Yes | `--lifecycle` | `employeeLeaveDateTime` in `--all` and `--group organisation` | Read users' lifecycle dates, including scheduled leave dates |
-| `GroupMember.Read.All` | Yes | `--groups` | `entra user groups` | Read all groups' basic properties and memberships |
+| `GroupMember.Read.All` | Yes | `--groups` | `entra user groups`, `entra group` | Read all groups' basic properties and memberships |
 | `LicenseAssignment.Read.All` | Yes | `--licences` | `entra licences list`; licence names in `licences holders --sku` | Read subscribed stock-keeping units (SKUs) and user licence assignments |
 | `Reports.Read.All` | Yes | `--reports` | `entra reports copilot-usage`, `copilot-summary`, `copilot-trend` | Read Microsoft 365 usage reports, including per-user activity |
 | `ReportSettings.Read.All` | Yes | `--reports` | `entra reports settings` | Read tenant report settings, such as whether user names are concealed |
@@ -144,6 +144,11 @@ membership objects containing only object IDs and types, without group display
 names. `entra` requires `GroupMember.Read.All` to read group properties. It
 treats any returned group with an empty display name as a permission error
 rather than printing nameless rows.
+
+The `entra group` commands read `/groups`, a group's `members`,
+`transitiveMembers` and `owners` with the same permission, which Microsoft
+documents as sufficient for each of those reads. Members that are people are
+named only with `User.Read.All` as well, which `--groups` also requests.
 
 After an administrator grants consent, add the scope:
 
