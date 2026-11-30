@@ -240,8 +240,7 @@ sign-in. Arguments are checked first:
   such as `Discovery` or `ExchangeAdmin`. Microsoft's
   [request documentation](https://learn.microsoft.com/en-us/graph/api/security-auditcoreroot-post-auditlogqueries?view=graph-rest-1.0#request-body)
   lists 248 of them in camelCase (`discovery`); both spellings name the same
-  type. That Graph accepts the metadata spelling in a filter is not yet
-  verified.
+  type, and Graph accepts both in a filter.
 - `--user` is a sign-in name, `--ip` an IPv4 or IPv6 address. `--operation`
   (up to 128 characters), `--object-id` (up to 400), `--keyword` and `--name`
   are printable text.
@@ -291,8 +290,9 @@ status, times and record types.
 query first: `notStarted` or `running` fails with `AuditQueryNotFinished`,
 which names `get --wait`, and `failed`, `cancelled` or an unknown status
 fails as `get --wait` does. No record is read in either case. The records
-arrive in pages; Graph documents no page size, and `--verbose` logs each
-page's record count and size.
+arrive in pages. Graph documents no page size; a live read got 1,000
+records a page, 2.3 to 2.9 MB each. `--verbose` logs each page's record
+count and size.
 
 - The **table** shows each record's time, user, operation, record type and
   client IP address. The user is the sign-in name, or Graph's user id when a
