@@ -40,7 +40,7 @@ unified audit log query; `--no-write` refuses it.
   `entra reports copilot-usage --by-company`
 - Who has not registered a multifactor authentication (MFA) method in Entra
   ID, which domains are federated and whether Entra ID accepts their MFA, and
-  which Conditional Access policies require MFA:
+  which Conditional Access policies include MFA in their grant controls:
   `entra mfa registration --not-registered`, `entra domains federation`,
   `entra policy conditional-access --requires-mfa`
 - Microsoft 365 unified audit log queries and records (signed macOS release,

@@ -889,6 +889,7 @@ fn mfa_domain_and_policy_arguments_are_checked_before_signing_in() {
             "--admins",
         ),
         (&["domains", "federation", " "][..], "domain is empty"),
+        (&["domains", "federation", ".."][..], "not a name"),
         (
             &["policy", "conditional-access", "--select", "NAME,OWNER"][..],
             "OWNER",

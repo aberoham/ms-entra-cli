@@ -158,11 +158,11 @@ entra version                         Version, commit and build date
 refusal; pass `--account` to choose. Holders include disabled accounts and
 guests. A holder count measures assignment, not use.
 
-`mfa`, `domains` and `policy` run as one account too. In a tenant whose
-domains are federated to another identity provider, most users have no MFA
-method registered in Entra ID because the provider performs MFA; "not
-registered" is not "no MFA". Read `domains federation` before reporting
-registration gaps. The MFA registration report leaves out disabled accounts.
+`mfa`, `domains` and `policy` run as one account too. "Not registered" is not
+"no MFA": users on a domain federated to another identity provider can
+complete MFA there without registering a method in Entra ID. Read `domains
+federation`, which shows whether Entra ID accepts the provider's MFA, before
+reporting registration gaps. The MFA registration report leaves out disabled accounts.
 `policy conditional-access` describes policies and does not evaluate them for
 a person.
 

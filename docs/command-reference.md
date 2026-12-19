@@ -280,7 +280,10 @@ entra policy security-defaults
 with its state, whom it includes and excludes, the applications it targets,
 the client app types and its grant controls. `INCLUDES` and `EXCLUDES` show
 `All`, `None` or `GuestsOrExternalUsers` as Graph stores them, then counts of
-named users, groups and roles. `GRANT` joins the controls with the policy's
+named users, groups and roles. `APPLICATIONS` names application groups such
+as `All`, `Office365` or `MicrosoftAdminPortals`, counts application ids and
+authentication contexts, lists user actions and notes an application filter,
+with exclusions in brackets. `GRANT` joins the controls with the policy's
 `AND` or `OR`, naming an authentication strength by its display name.
 
 `--requires-mfa` keeps policies whose grant controls include `mfa`, or an

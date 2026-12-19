@@ -990,6 +990,11 @@ impl GraphClient {
         if let Value::Object(fields) = &mut body {
             fields.remove("@odata.context");
         }
+        if body["id"].as_str().is_none_or(str::is_empty) {
+            return Err(EntraError::message(
+                "Graph returned an MFA registration row without the user's object id",
+            ));
+        }
         Ok(body)
     }
 
@@ -3252,6 +3257,17 @@ mod tests {
             .unwrap();
         assert_eq!(row["isMfaRegistered"], true);
         assert!(row.get("@odata.context").is_none());
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
+            .mount(&server)
+            .await;
+        let error = client(&server)
+            .await
+            .registration_detail("00000000-0000-4000-8000-000000000002")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("without the user's object id"));
     }
 
     #[tokio::test]

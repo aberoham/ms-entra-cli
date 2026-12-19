@@ -81,9 +81,9 @@ impl DomainsCommand {
             domain: Some(domain),
         } = self
         {
-            if domain.trim().is_empty() {
+            if matches!(domain.trim(), "" | "." | "..") {
                 return Err(EntraError::message(
-                    "the domain is empty; pass a domain name such as example.com",
+                    "the domain is empty or not a name; pass a domain name such as example.com",
                 ));
             }
             odata_literal(domain)?;
@@ -376,6 +376,12 @@ mod tests {
             domain: Some(" ".into()),
         };
         assert!(empty.validate().is_err());
+        for dots in [".", " .. "] {
+            let command = DomainsCommand::Federation {
+                domain: Some(dots.into()),
+            };
+            assert!(command.validate().is_err(), "{dots:?}");
+        }
         assert!(DomainsCommand::Federation { domain: None }
             .validate()
             .is_ok());

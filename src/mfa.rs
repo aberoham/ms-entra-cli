@@ -200,16 +200,10 @@ pub async fn run_mfa(
             if id.is_empty() {
                 return Err(EntraError::UserNotFound { key: key.clone() });
             }
-            let raw = graph.registration_detail(&id).await.map_err(|error| {
-                if error.is_not_found() {
-                    EntraError::message(format!(
-                        "the MFA registration report has no row for {:?}; it leaves out disabled accounts, and a new account can take up to about 36 hours to appear",
-                        sanitize(key)
-                    ))
-                } else {
-                    error
-                }
-            })?;
+            let raw = graph
+                .registration_detail(&id)
+                .await
+                .map_err(|error| missing_registration(error, key))?;
             write_registrations(
                 io::stdout(),
                 &person.output,
@@ -228,6 +222,19 @@ pub async fn run_mfa(
             rows.sort_by_key(|row| row.user_principal_name.to_lowercase());
             write_registrations(io::stdout(), output, &rows)
         }
+    }
+}
+
+/// Explains a 404 for one person's row, keeping Graph's code and status for
+/// JSON errors.
+fn missing_registration(error: EntraError, key: &str) -> EntraError {
+    if error.is_not_found() {
+        error.context(format!(
+            "the MFA registration report has no row for {:?}; it leaves out disabled accounts, and a new account can take up to about 36 hours to appear",
+            sanitize(key)
+        ))
+    } else {
+        error
     }
 }
 
@@ -364,6 +371,20 @@ mod tests {
             .unwrap()
             .starts_with("[UNTRUSTED:"));
         assert_eq!(result["raw"]["userDisplayName"], result["userDisplayName"]);
+    }
+
+    #[test]
+    fn a_missing_row_keeps_graphs_code_and_status() {
+        let error = missing_registration(
+            EntraError::Graph {
+                status: 404,
+                code: "Request_ResourceNotFound".into(),
+                message: "not found".into(),
+            },
+            "jane@example.test",
+        );
+        assert_eq!(error.metadata(), ("ResourceNotFound", 404));
+        assert!(error.to_string().contains("leaves out disabled accounts"));
     }
 
     #[test]
