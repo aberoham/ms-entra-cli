@@ -255,7 +255,7 @@ without MFA:
 
 | Class | Meaning |
 |---|---|
-| `registered` | An MFA method is registered in Entra ID. Policies are not checked for these users, so a registered user may still sign in without MFA where no policy asks for it |
+| `registered` | The registration report's `methodsRegistered` holds a method that can satisfy MFA: Microsoft Authenticator, a software or hardware one-time passcode, a passkey or FIDO2 key, Windows Hello for Business, Platform Credential for macOS, or a phone. Email, security questions, app passwords and Temporary Access Passes do not count, nor does an unknown method. `isMfaRegistered` is not used, because a live tenant reported it false for every member, including members with these methods. Policies are not checked for these users, so a registered user may still sign in without MFA where no policy asks for it |
 | `federated-idp-mfa` | Not registered; Security Defaults or a counted policy requires MFA, and the user's domain, or its nearest parent, is federated with `federatedIdpMfaBehavior` `acceptIfMfaDoneByFederatedIdp` (Entra ID accepts MFA the provider did, and asks for its own otherwise) or `enforceMfaByFederatedIdp` (Entra ID sends the sign-in back to the provider for MFA) |
 | `federated-entra-mfa-unregistered` | Not registered; Security Defaults or a counted policy requires MFA, but the federated domain's `federatedIdpMfaBehavior` is `rejectMfaByFederatedIdp`, so Entra ID asks for a method the user does not have |
 | `managed-security-defaults` | Not registered; Security Defaults is on |

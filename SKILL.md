@@ -174,7 +174,10 @@ complete MFA there without registering a method in Entra ID. Read `domains
 federation` before reporting registration gaps. An unset MFA behaviour, or a
 federated domain with no settings returned, leaves Entra ID's handling of the
 provider's MFA undetermined, because Graph does not show the older
-`SupportsMfa` setting. The MFA registration report leaves out disabled accounts.
+`SupportsMfa` setting. The MFA registration report leaves out disabled accounts. Graph's `isMfaRegistered`, which `mfa registration` shows and
+`--not-registered` filters on, has been seen false for every member of a
+tenant, including members with Authenticator or passkeys; check `METHODS`.
+`mfa coverage` decides from the methods instead.
 `policy conditional-access` describes policies and does not evaluate them for
 a person.
 

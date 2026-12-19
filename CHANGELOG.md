@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `mfa coverage` decides `registered` from the methods in `methodsRegistered` that can satisfy MFA, not from `isMfaRegistered`. A live tenant reported `isMfaRegistered` false for every member, including members with Authenticator, passkeys or Windows Hello, so all of them were classed as unregistered.
+
 ## v0.9.0 - 2026-12-19
 
 - Add `entra mfa registration`, which reads Microsoft's authentication methods registration report: per user, whether they registered a multifactor authentication (MFA) method in Entra ID, whether policy lets them use it, their methods and the system-preferred method. `--not-registered`, `--user-type member|guest` and `--admins` filter the tenant listing; a person's address, object id or name shows one row. It needs `AuditLog.Read.All` from `--directory`, a role such as Reports Reader and a Microsoft Entra ID P1 or P2 licence.

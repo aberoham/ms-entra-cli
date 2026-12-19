@@ -36,7 +36,7 @@ pub struct CoverageArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CoverageClass {
-    /// An MFA method is registered in Entra ID.
+    /// A method that can satisfy MFA is registered in Entra ID.
     Registered,
     /// Not registered; the domain is federated and Entra ID accepts the
     /// provider's MFA, whose own policy entra cannot read.
@@ -480,8 +480,40 @@ fn fill_domain(row: &mut CoverageRow, user: &Registration, inputs: &CoverageInpu
     }
 }
 
+/// The `methodsRegistered` values that can satisfy an Entra ID MFA
+/// requirement. Email, security questions, app passwords and Temporary Access
+/// Passes cannot, and an unknown value is not counted.
+const MFA_METHODS: &[&str] = &[
+    "alternateMobilePhone",
+    "fido2",
+    "hardwareOneTimePasscode",
+    "macOsSecureEnclaveKey",
+    "microsoftAuthenticatorPasswordless",
+    "microsoftAuthenticatorPush",
+    "mobilePhone",
+    "officePhone",
+    "passKeyDeviceBound",
+    "passKeyDeviceBoundAuthenticator",
+    "passKeyDeviceBoundWindowsHello",
+    "passKeySynced",
+    "softwareOneTimePasscode",
+    "windowsHelloForBusiness",
+];
+
+/// Whether the user registered a method that can satisfy MFA, read from
+/// `methodsRegistered` rather than `isMfaRegistered`, which a live tenant
+/// reported false for every member, including members with such methods.
+fn has_mfa_method(user: &Registration) -> Option<bool> {
+    let methods = user.raw["methodsRegistered"].as_array()?;
+    Some(methods.iter().filter_map(Value::as_str).any(|method| {
+        MFA_METHODS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(method))
+    }))
+}
+
 fn classify_user(user: &Registration, inputs: &CoverageInputs) -> CoverageRow {
-    match user.is_mfa_registered {
+    match has_mfa_method(user) {
         Some(true) => {
             let mut row = base_row(user);
             fill_domain(&mut row, user, inputs);
@@ -492,8 +524,7 @@ fn classify_user(user: &Registration, inputs: &CoverageInputs) -> CoverageRow {
             let mut row = base_row(user);
             fill_domain(&mut row, user, inputs);
             row.class = unknown_class(user);
-            row.reason =
-                "the registration report row does not say whether MFA is registered".into();
+            row.reason = "the registration report row has no methodsRegistered list".into();
             return row;
         }
     }
@@ -1073,8 +1104,13 @@ mod tests {
             "userDisplayName": "Alice",
             "userPrincipalName": upn,
             "userType": user_type,
-            "isMfaRegistered": registered,
+            "methodsRegistered": if registered { vec!["microsoftAuthenticatorPush"] } else { vec![] },
         }))
+    }
+
+    fn without_methods(mut row: Registration) -> Registration {
+        row.raw.as_object_mut().unwrap().remove("methodsRegistered");
+        row
     }
 
     fn domain(id: &str, kind: &str) -> Domain {
@@ -1467,8 +1503,7 @@ mod tests {
 
     #[test]
     fn missing_registration_or_security_defaults_state_is_unknown() {
-        let mut row = user("a@example.test", "member", false);
-        row.is_mfa_registered = None;
+        let row = without_methods(user("a@example.test", "member", false));
         assert_eq!(
             class_of(&inputs(vec![row], vec![])),
             CoverageClass::CoverageUnknown
@@ -1705,12 +1740,40 @@ mod tests {
             row.federated_idp_mfa_behavior.as_deref(),
             Some("rejectMfaByFederatedIdp")
         );
-        data.registrations[0].is_mfa_registered = None;
+        data.registrations[0] = without_methods(data.registrations[0].clone());
         let row = &classify(&data)[0];
         assert_eq!(row.class, CoverageClass::CoverageUnknown);
         assert_eq!(
             row.federated_idp_mfa_behavior.as_deref(),
             Some("rejectMfaByFederatedIdp")
         );
+    }
+
+    #[test]
+    fn registration_follows_methods_registered_not_is_mfa_registered() {
+        let with = |methods: Value, flag: bool| {
+            Registration::from_graph(json!({
+                "id": ALICE,
+                "userPrincipalName": "a@example.test",
+                "userType": "member",
+                "isMfaRegistered": flag,
+                "methodsRegistered": methods,
+            }))
+        };
+        let class = |row| class_of(&inputs(vec![row], vec![]));
+        assert_eq!(
+            class(with(json!(["softwareOneTimePasscode"]), false)),
+            CoverageClass::Registered
+        );
+        assert_eq!(
+            class(with(json!(["PASSKEYSYNCED"]), false)),
+            CoverageClass::Registered
+        );
+        for methods in [
+            json!([]),
+            json!(["email", "securityQuestion", "temporaryAccessPass"]),
+        ] {
+            assert_eq!(class(with(methods, true)), CoverageClass::ManagedUncovered);
+        }
     }
 }
