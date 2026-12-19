@@ -30,6 +30,7 @@ which `--no-write` refuses; see [Audit log queries](#audit-log-queries).
 | `entra reports copilot-*` | `Reports.Read.All`, and a role such as Reports Reader or AI Administrator (Global Reader cannot read per-person rows); `copilot-usage` also needs `User.Read.All` |
 | `entra reports settings` | `ReportSettings.Read.All`, and a role as for `copilot-*` |
 | `entra mfa registration` | `AuditLog.Read.All`, a role such as Reports Reader, Security Reader or Global Reader, and a Microsoft Entra ID P1 or P2 licence; naming one person by address also reads their profile |
+| `entra mfa coverage` | What `mfa registration`, `domains federation` and `policy conditional-access` need. To resolve policies that target groups, `GroupMember.Read.All`; directory roles, `RoleManagement.Read.Directory`; without them those users are `coverage-unknown` |
 | `entra domains list` | `Domain.Read.All`, and a role such as Directory Readers or Global Reader |
 | `entra domains federation` | `Domain.Read.All` and `Domain-InternalFederation.Read.All`, and a role such as Security Reader or Global Reader |
 | `entra policy conditional-access`, `security-defaults` | `Policy.Read.All`, and a role such as Security Reader or Global Reader |
@@ -240,6 +241,82 @@ it has no row for gets an error saying so.
 
 A name is resolved as in `user get`. `--json` keeps Graph's whole object for
 each row under `raw`.
+
+## MFA coverage
+
+```text
+entra mfa coverage [--gaps-only]
+```
+
+This joins the registration report, the tenant's domains and their federation
+settings, Security Defaults and Conditional Access policies into one row per
+enabled user, with a `CLASS` saying whether and why the user can sign in
+without MFA:
+
+| Class | Meaning |
+|---|---|
+| `registered` | An MFA method is registered in Entra ID. Policies are not checked for these users, so a registered user may still sign in without MFA where no policy asks for it |
+| `federated-idp-mfa` | Not registered; Security Defaults or a counted policy requires MFA, and the user's domain, or its nearest parent, is federated with `federatedIdpMfaBehavior` `acceptIfMfaDoneByFederatedIdp` (Entra ID accepts MFA the provider did, and asks for its own otherwise) or `enforceMfaByFederatedIdp` (Entra ID sends the sign-in back to the provider for MFA) |
+| `federated-entra-mfa-unregistered` | Not registered; Security Defaults or a counted policy requires MFA, but the federated domain's `federatedIdpMfaBehavior` is `rejectMfaByFederatedIdp`, so Entra ID asks for a method the user does not have |
+| `managed-security-defaults` | Not registered; Security Defaults is on |
+| `managed-policy-covered` | Not registered; an enabled policy that counts requires MFA for the user |
+| `managed-uncovered` | Not registered; neither Security Defaults nor a counted policy requires MFA for the user. A federated user lands here too, whatever `federatedIdpMfaBehavior` says; `NOTE` says partial policies and the provider's own policy may still require MFA, and `MFA BEHAVIOUR` still shows the setting |
+| `coverage-unknown` | Could not be decided, and `NOTE` says why: a federated domain with no settings or an unset `federatedIdpMfaBehavior` (Entra ID then follows the legacy `SupportsMfa` setting, which Graph does not show), group or role members that could not be read, a guest selection, a report row without `isMfaRegistered`, or Security Defaults not reported |
+| `guest-security-defaults`, `guest-policy-covered`, `guest-uncovered`, `guest-coverage-unknown` | The same split for guests, whose home tenant may satisfy MFA |
+
+`federatedIdpMfaBehavior` decides who performs MFA once Entra ID requires it,
+not whether it does, so a federated user is first checked against Security
+Defaults and the policies like anyone else; the federated classes apply only
+when that check finds a requirement.
+
+This is not a Conditional Access evaluation. A policy counts only when it is
+enabled, cannot be met without MFA (an `OR` with another control can be, and
+a grant with no operator is read as `OR`), targets all or Office 365
+applications with no excluded application and no application filter, targets
+`all` client app types or
+lists every one (browser, mobile and desktop, Exchange ActiveSync and other
+clients), and has no
+location, platform, risk, device or authentication flow condition. Other
+enabled MFA policies that apply to the user are counted as partial in the
+`POLICIES` column. A guest or external user type selection makes the coverage
+of an external user, or of a user whose type the report does not give as
+member, unknown. A member without `#EXT#` in its sign-in name is treated as
+internal. An internal account converted to B2B collaboration keeps both, and
+the report cannot tell it apart, so when a counted policy selects external
+types that members can have, such as B2B collaboration members, the summary
+says so once.
+Report-only policies never count. Use the Conditional Access What If tool for
+a definitive answer on one user.
+
+An exclusion wins over an inclusion. Groups are resolved through their
+transitive members, and directory roles through active assignments scoped to
+the whole tenant, including role-assignable groups; Conditional Access ignores
+roles scoped to an administrative unit. Eligible Privileged Identity
+Management assignments are not read. Without `GroupMember.Read.All` or
+`RoleManagement.Read.Directory` a `notice:` names the missing permission, and
+users who depend on that membership are `coverage-unknown`. When the sign-in
+lacks the group permission, a refused group read is not repeated for later
+groups or roles. When the sign-in holds it, or another group read has
+succeeded, a refusal concerns that group alone, such as hidden membership,
+which needs `Member.Read.Hidden`; entra does not request it. When some of a
+role's groups cannot be read, users known to hold the role still count. A role
+holder that Graph reports only as a directory object is read as a possible
+group.
+
+After choosing the account, and before reading any report, domain or policy,
+the command checks the token's granted scopes and names every missing
+required permission, with the error code `MissingScopes`. A sign-in whose
+stored scope list is empty is not checked. The suggested `auth refresh`
+commands need the same `--account` if one was passed. It runs under one account and does not
+move to another on a refusal. `--gaps-only` keeps `managed-uncovered`,
+`guest-uncovered` and the unknown classes. An unregistered user whom Entra ID
+requires MFA for, whether `managed-policy-covered` or
+`federated-entra-mfa-unregistered`, is sent to register a method at sign-in,
+so whoever signs in first with the password registers it; neither class is a
+gap here, but both are listed. Counts per
+class, the counted and report-only policy ids, and the caveats above go to
+stderr in table and plain output; `--json` puts them under `summary` beside
+`results` and `count`, and `--results-only` leaves them out.
 
 ## Domains and federation
 

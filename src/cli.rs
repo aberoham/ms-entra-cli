@@ -338,17 +338,20 @@ Examples:
     )]
     Reports(ReportsArgs),
     #[command(
-        about = "Read the MFA registration report",
+        about = "Read the MFA registration report and classify MFA coverage per user",
         long_about = "\
 Read the multifactor authentication (MFA) registration report: who has \
-registered an MFA method in Entra ID.
+registered an MFA method in Entra ID. 'coverage' joins it with domain \
+federation, Security Defaults and Conditional Access to say, per user, \
+whether and why they can sign in without MFA.
 
 It uses one account: the default, or the one named by --account. It does \
 not retry with other accounts.",
         after_help = "\
 Examples:
   entra mfa registration --not-registered --user-type member
-  entra mfa registration jane.doe@example.com"
+  entra mfa registration jane.doe@example.com
+  entra mfa coverage --gaps-only"
     )]
     Mfa(MfaArgs),
     #[command(
@@ -1337,9 +1340,9 @@ async fn run(mut cli: Cli) -> Result<()> {
                 .map_err(|error| suggest_account_on_refusal(error, explicit_account))
         }
         Command::Mfa(args) => {
-            let graph = graph_client(&cli, store).await?;
+            let (graph, granted_scope) = graph_client_and_scope(&cli, store).await?;
             let explicit_account = cli.account.is_some();
-            run_mfa(&output, &graph, args.command)
+            run_mfa(&output, &graph, args.command, &granted_scope)
                 .await
                 .map_err(|error| suggest_account_on_refusal(error, explicit_account))
         }
@@ -3065,6 +3068,31 @@ async fn graph_client(cli: &Cli, store: Arc<dyn CredentialStore>) -> Result<Grap
     let config = Config::load().map_err(|error| error.context("loading config"))?;
     let account = select_account(cli, store.clone(), &config, None).await?;
     graph_client_for_account(cli, store, &config, &account).await
+}
+
+/// `graph_client`, with the scopes the token was granted, as stored with it;
+/// empty when the token response did not report them.
+async fn graph_client_and_scope(
+    cli: &Cli,
+    store: Arc<dyn CredentialStore>,
+) -> Result<(GraphClient, String)> {
+    let config = Config::load().map_err(|error| error.context("loading config"))?;
+    let account = select_account(cli, store.clone(), &config, None).await?;
+    let auth = authenticator_for_account(store, &config, &account)?;
+    let token = auth
+        .current_token(&account.email, cli.verbose)
+        .await
+        .map_err(|error| error.context(format!("getting credentials for {}", account.email)))?;
+    let graph = GraphClient::new(
+        token.access_token.clone(),
+        Duration::from_secs(cli.timeout),
+        cli.verbose,
+    )?;
+    let graph = match terminal_progress() {
+        Some(sink) => graph.with_progress(sink),
+        None => graph,
+    };
+    Ok((graph, token.scope))
 }
 
 async fn graph_client_for_account(

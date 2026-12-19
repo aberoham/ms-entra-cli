@@ -47,6 +47,9 @@ For `mfa registration`, the token needs `AuditLog.Read.All` from
 Global Reader, and the tenant a Microsoft Entra ID P1 or P2 licence. For the
 `domains` commands, add `--domains`, and for the `policy` commands,
 `--policies`; each also needs a role such as Security Reader or Global Reader.
+`mfa coverage` names every missing required permission (`MissingScopes`)
+before it reads any report, domain or policy. Rows marked `coverage-unknown` say why in `NOTE`, usually a missing
+`GroupMember.Read.All` (`--groups`) or `RoleManagement.Read.Directory`.
 
 If login succeeds and the error persists, consent was never granted, except
 for the licence, report, MFA registration, domain and policy reads, where a

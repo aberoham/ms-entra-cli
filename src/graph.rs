@@ -49,6 +49,17 @@ pub fn is_name_key(key: &str) -> bool {
     !key.contains('@') && Uuid::parse_str(key).is_err()
 }
 
+/// What kind of principal holds a directory role assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalKind {
+    /// A role-assignable group, which holds the role for its members.
+    Group,
+    /// A user, service principal or other object, holding it directly.
+    Other,
+    /// Graph reported no type, or only the base directoryObject type.
+    Unreported,
+}
+
 /// How a name lookup matched its one person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameMatch {
@@ -1058,6 +1069,98 @@ impl GraphClient {
             fields.remove("@odata.context");
         }
         Ok(body)
+    }
+
+    /// The object ids of a group's members, direct or through nested groups.
+    pub async fn group_transitive_member_ids(&self, group_id: Uuid) -> Result<Vec<String>> {
+        let id = group_id.hyphenated().to_string();
+        let mut url = self.route_url(&["groups", &id, "transitiveMembers"])?;
+        url.query_pairs_mut()
+            .append_pair("$select", "id")
+            .append_pair("$top", "999");
+        let members: Vec<Value> = self.get_all_pages(url, None).await.map_err(|error| {
+            if error.is_permission() || error.metadata().1 == 403 {
+                group_read_permission(
+                    error,
+                    "read the members of groups that Conditional Access policies target",
+                )
+            } else {
+                error.context(format!("reading the members of group {id}"))
+            }
+        })?;
+        members
+            .iter()
+            .map(|member| {
+                member["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        EntraError::message(format!(
+                            "Graph returned a member of group {id} without an object id"
+                        ))
+                    })
+            })
+            .collect()
+    }
+
+    /// The principals holding a directory role through an active assignment
+    /// scoped to the whole tenant. Conditional Access ignores assignments
+    /// scoped to an administrative unit or to one object, so they are left
+    /// out. Each principal comes with its kind, because a role-assignable
+    /// group can hold a role for its members.
+    pub async fn role_assignment_principals(
+        &self,
+        role_id: Uuid,
+    ) -> Result<Vec<(String, PrincipalKind)>> {
+        let mut url = self.route_url(&["roleManagement", "directory", "roleAssignments"])?;
+        url.query_pairs_mut()
+            .append_pair(
+                "$filter",
+                &format!(
+                    "roleDefinitionId eq '{}'",
+                    odata_literal(&role_id.hyphenated().to_string())?
+                ),
+            )
+            .append_pair("$select", "principalId,directoryScopeId")
+            .append_pair("$expand", "principal($select=id)");
+        let assignments: Vec<Value> = self.get_all_pages(url, None).await.map_err(|error| {
+            if error.is_permission() || error.metadata().1 == 403 {
+                error.scoped_access(
+                    "read directory role assignments",
+                    "RoleManagement.Read.Directory",
+                    "--scope RoleManagement.Read.Directory",
+                    "Directory Readers, Global Reader or Privileged Role Administrator",
+                )
+            } else {
+                error.context(format!(
+                    "reading the assignments of directory role {role_id}"
+                ))
+            }
+        })?;
+        assignments
+            .iter()
+            .filter(|assignment| assignment["directoryScopeId"].as_str() == Some("/"))
+            .map(|assignment| {
+                let id = assignment["principalId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        EntraError::message(format!(
+                            "Graph returned an assignment of directory role {role_id} without a principal id"
+                        ))
+                    })?;
+                let kind = match assignment["principal"]["@odata.type"].as_str() {
+                    Some("#microsoft.graph.group") => PrincipalKind::Group,
+                    Some("#microsoft.graph.user" | "#microsoft.graph.servicePrincipal") => {
+                        PrincipalKind::Other
+                    }
+                    // The base directoryObject type, or none, can hide a group.
+                    _ => PrincipalKind::Unreported,
+                };
+                Ok((id.to_owned(), kind))
+            })
+            .collect()
     }
 
     /// Lists every user's sign-in name, company and department, for joining
@@ -3399,5 +3502,54 @@ mod tests {
         assert!(error.to_string().contains("Policy.Read.All"));
         assert!(error.to_string().contains("--policies"));
         assert_eq!(error.metadata(), ("AccessDenied", 403));
+    }
+
+    #[tokio::test]
+    async fn role_holders_keep_tenant_wide_assignments_and_mark_groups() {
+        let server = MockServer::start().await;
+        let role = Uuid::parse_str("00000000-0000-4000-8000-0000000000b1").unwrap();
+        Mock::given(method("GET"))
+            .and(path("/v1.0/roleManagement/directory/roleAssignments"))
+            .and(query_param(
+                "$filter",
+                "roleDefinitionId eq '00000000-0000-4000-8000-0000000000b1'",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [
+                {"principalId": "u1", "directoryScopeId": "/",
+                 "principal": {"@odata.type": "#microsoft.graph.user", "id": "u1"}},
+                {"principalId": "g1", "directoryScopeId": "/",
+                 "principal": {"@odata.type": "#microsoft.graph.group", "id": "g1"}},
+                {"principalId": "u2", "directoryScopeId": "/administrativeUnits/x",
+                 "principal": {"@odata.type": "#microsoft.graph.user", "id": "u2"}}
+            ]})))
+            .mount(&server)
+            .await;
+        let graph = client(&server).await;
+        assert_eq!(
+            graph.role_assignment_principals(role).await.unwrap(),
+            vec![
+                ("u1".to_owned(), PrincipalKind::Other),
+                ("g1".to_owned(), PrincipalKind::Group)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_group_and_role_reads_name_their_permissions() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {"code": "Authorization_RequestDenied", "message": "no"}
+            })))
+            .mount(&server)
+            .await;
+        let graph = client(&server).await;
+        let id = Uuid::parse_str("00000000-0000-4000-8000-0000000000a1").unwrap();
+        let group = graph.group_transitive_member_ids(id).await.unwrap_err();
+        assert!(group.is_authorization_failure());
+        assert!(group.to_string().contains("GroupMember.Read.All"));
+        let role = graph.role_assignment_principals(id).await.unwrap_err();
+        assert!(role.is_authorization_failure());
+        assert!(role.to_string().contains("RoleManagement.Read.Directory"));
     }
 }

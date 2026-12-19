@@ -289,7 +289,9 @@ fn grant(controls: &Value) -> (String, bool) {
     {
         parts.push("terms of use".to_owned());
     }
-    let operator = controls["operator"].as_str().unwrap_or("AND");
+    // A missing operator reads as OR, as in 'mfa coverage': the reading that
+    // claims less.
+    let operator = controls["operator"].as_str().unwrap_or("OR");
     let requires_mfa = strength_is_mfa
         || strings(&controls["builtInControls"])
             .iter()

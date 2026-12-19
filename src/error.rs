@@ -54,6 +54,15 @@ pub enum EntraError {
     },
 
     #[error(
+        "'{command}' needs {scopes} in the sign-in. Have an administrator grant them, then run 'entra auth refresh {flags}', adding --account if you passed one. The account also needs a role such as Security Reader or Global Reader, and the registration report a Microsoft Entra ID P1 or P2 licence"
+    )]
+    MissingScopes {
+        command: &'static str,
+        scopes: String,
+        flags: String,
+    },
+
+    #[error(
         "not permitted to {action}: the token lacks delegated {required_scope}, which needs administrator consent. {remedy} (underlying error: {source})"
     )]
     Permission {
@@ -89,7 +98,7 @@ pub enum EntraError {
     },
 
     #[error(
-        "not permitted to {action}: the token lacks delegated {scope}, or the signed-in account lacks a role that may read it, such as {roles}; Graph refuses both the same way. Have an administrator grant the permission, then run 'entra auth refresh {flag}', and check the account's roles (underlying error: {source})"
+        "not permitted to {action}: the token lacks delegated {scope}, or the signed-in account lacks a role that may read it, such as {roles}; Graph refuses both the same way. Have an administrator grant the permission, then run 'entra auth refresh {flag}', adding --account if you passed one, and check the account's roles (underlying error: {source})"
     )]
     ScopedAccess {
         action: &'static str,
@@ -402,9 +411,10 @@ impl EntraError {
 
     pub fn is_permission(&self) -> bool {
         match self {
-            Self::Permission { .. } | Self::ReportsAccess { .. } | Self::ScopedAccess { .. } => {
-                true
-            }
+            Self::Permission { .. }
+            | Self::ReportsAccess { .. }
+            | Self::ScopedAccess { .. }
+            | Self::MissingScopes { .. } => true,
             // Graph names a missing delegated permission either way, the second
             // seen on property reads such as signInActivity.
             Self::Graph { code, .. } => {
@@ -475,6 +485,7 @@ impl EntraError {
             Self::AmbiguousGroup { .. } => ("AmbiguousGroup", 0),
             Self::InexactName { .. } => ("InexactNameMatch", 0),
             Self::InvalidKey { .. } => ("InvalidKey", 0),
+            Self::MissingScopes { .. } => ("MissingScopes", 0),
             Self::CredentialLockBusy { .. } => ("CredentialLockBusy", 0),
             Self::CredentialLockFailed { .. } => ("CredentialLockFailed", 0),
             Self::AuditScopeRefused { .. } => ("AuditScopeRefused", 0),

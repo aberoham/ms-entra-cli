@@ -6,6 +6,7 @@ pub mod audit_records;
 pub mod auth;
 pub mod cli;
 pub mod config;
+pub mod coverage;
 pub mod domains;
 pub mod error;
 pub mod graph;

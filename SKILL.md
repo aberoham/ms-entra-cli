@@ -85,7 +85,10 @@ entra auth login --browser --directory \
   for the `domains` commands; `--policies` adds `Policy.Read.All` for the
   `policy` commands. Neither adds `User.Read.All`. `mfa registration` needs
   `AuditLog.Read.All` from `--directory`, a role such as Reports Reader and a
-  P1 or P2 licence.
+  P1 or P2 licence. `mfa coverage` needs all of these; add `--groups` and
+  `--scope RoleManagement.Read.Directory` so policies that target groups and
+  roles can be resolved, or those users show as `coverage-unknown`. Its
+  classes describe policies and are not a Conditional Access evaluation.
 - Device code is the default and shows an account picker. `--browser` also
   forces Microsoft's account picker rather than reusing the current browser
   session. Check `entra auth list` afterwards.
@@ -147,6 +150,9 @@ entra mfa registration [--not-registered] [--user-type member|guest] [--admins]
                                       Who registered an MFA method in Entra ID
 entra mfa registration <upn|email|id|name>
                                       The same for one person
+entra mfa coverage [--gaps-only]      Per enabled user: may they sign in
+                                      without MFA, and why (federation,
+                                      Security Defaults, Conditional Access)
 entra domains list                    Domains and their authentication type
 entra domains federation [domain]     Federation settings, including whether
                                       Entra ID accepts the provider's MFA

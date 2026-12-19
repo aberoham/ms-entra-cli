@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::cli::resolve_person;
+use crate::coverage::{run_coverage, CoverageArgs};
 use crate::error::{EntraError, Result};
 use crate::graph::{odata_literal, GraphClient};
 use crate::output::{
@@ -52,6 +53,64 @@ Examples:
   entra mfa registration --not-registered --json"
     )]
     Registration(RegistrationArgs),
+    #[command(
+        about = "Classify each enabled user: can they sign in without MFA, and why",
+        long_about = "\
+Join the MFA registration report, the tenant's domains and their federation \
+settings, Security Defaults and Conditional Access policies into one row per \
+enabled user, with a class saying whether and why the user can sign in \
+without MFA:
+
+  registered                        an MFA method is registered in Entra ID; \
+policies are not checked for these users
+  federated-idp-mfa                 Security Defaults or a policy requires \
+MFA, and the federated domain's federatedIdpMfaBehavior accepts the \
+provider's MFA (Entra ID asks for its own if the provider did none) or \
+enforces it (Entra ID sends the sign-in back to the provider)
+  federated-entra-mfa-unregistered  Security Defaults or a policy requires \
+MFA, but the federated domain rejects the provider's MFA, so Entra ID asks for \
+a method the user does not have
+  managed-security-defaults         Security Defaults is on
+  managed-policy-covered            an enabled policy requires MFA for the user
+  managed-uncovered                 nothing requires MFA, federated users \
+included: the likely real gap
+  coverage-unknown                  could not be decided; NOTE says why, \
+such as an unset federatedIdpMfaBehavior or members that could not be read
+  guest-*                           the same split for guests, whose home \
+tenant may satisfy MFA
+
+This is not a Conditional Access evaluation. A policy counts only when it is \
+enabled, cannot be met without MFA, targets all or Office 365 applications \
+and all client app types (or lists every one, legacy clients included), and \
+has no location, platform, risk, device or \
+authentication flow condition. Other enabled MFA policies that apply to the \
+user are counted as partial, as are policies that exclude or filter \
+applications. Guest or external \
+user type selections are not evaluated. Report-only policies never count. \
+A federated user is checked against Security Defaults and the policies like \
+anyone else; the federated classes say who performs MFA once one requires it. Use the Conditional Access What If tool for a definitive answer on one user.
+
+Policies that target groups or directory roles are resolved through their \
+members: groups need GroupMember.Read.All ('entra auth refresh --groups'), \
+and roles need RoleManagement.Read.Directory ('entra auth refresh --scope \
+RoleManagement.Read.Directory'). Without them those users are \
+coverage-unknown. Only active role assignments scoped to the whole tenant \
+count, as in Conditional Access.
+
+Needs AuditLog.Read.All ('--directory'), Domain.Read.All and \
+Domain-InternalFederation.Read.All ('--domains') and Policy.Read.All \
+('--policies'); a missing one is named before any report, domain or policy \
+is read. The account needs a \
+role such as Security Reader or Global Reader, and the registration report a \
+Microsoft Entra ID P1 or P2 licence. Disabled accounts are left out. Counts \
+per class go to stderr in table and plain output, and to 'summary' in JSON.",
+        after_help = "\
+Examples:
+  entra mfa coverage --gaps-only
+  entra mfa coverage --json > coverage.json
+  entra mfa coverage --plain --select \"SIGN-IN NAME,CLASS,NOTE\""
+    )]
+    Coverage(CoverageArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -90,7 +149,9 @@ impl MfaCommand {
     /// Checks the arguments before sign-in. Filters narrow a tenant-wide
     /// listing, so they cannot be combined with one person.
     pub fn validate(&self) -> Result<()> {
-        let Self::Registration(args) = self;
+        let Self::Registration(args) = self else {
+            return Ok(());
+        };
         if let Some(key) = &args.key {
             if key.trim().is_empty() {
                 return Err(EntraError::message(
@@ -108,7 +169,10 @@ impl MfaCommand {
     }
 
     pub fn columns(&self) -> Option<&'static [&'static str]> {
-        Some(columns::MFA_REGISTRATION)
+        match self {
+            Self::Registration(_) => Some(columns::MFA_REGISTRATION),
+            Self::Coverage(_) => Some(columns::MFA_COVERAGE),
+        }
     }
 }
 
@@ -189,8 +253,14 @@ pub async fn run_mfa(
     output: &OutputOptions,
     graph: &GraphClient,
     command: MfaCommand,
+    granted_scope: &str,
 ) -> Result<()> {
-    let MfaCommand::Registration(args) = command;
+    let args = match command {
+        MfaCommand::Registration(args) => args,
+        MfaCommand::Coverage(args) => {
+            return run_coverage(output, graph, &args, granted_scope).await;
+        }
+    };
     match &args.key {
         Some(key) => {
             let person = resolve_person(graph, output, key).await?;

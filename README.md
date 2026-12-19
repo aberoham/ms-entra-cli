@@ -45,6 +45,9 @@ unified audit log query; `--no-write` refuses it.
   which Conditional Access policies include MFA in their grant controls:
   `entra mfa registration --not-registered`, `entra domains federation`,
   `entra policy conditional-access --requires-mfa`
+- Which users with no MFA method registered may be able to sign in without
+  MFA, and why, joining all three:
+  `entra mfa coverage --gaps-only`
 - Microsoft 365 unified audit log queries and records (signed macOS release,
   behind Touch ID): `entra audit query create --days 7 --preset ediscovery`,
   `entra audit records <query-id>`
