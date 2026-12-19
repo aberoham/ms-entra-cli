@@ -251,6 +251,7 @@ pub mod columns {
         "APPLICATIONS",
         "CLIENT APPS",
         "GRANT",
+        "CONDITIONS",
     ];
     pub const SECURITY_DEFAULTS: &[&str] = &["SETTING", "VALUE"];
     pub const ACCOUNTS: &[&str] = &["EMAIL", "NAME", "DEFAULT", "AUDIT"];

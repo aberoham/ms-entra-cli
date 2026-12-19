@@ -174,12 +174,31 @@ impl Federation {
         }
     }
 
+    /// Marks the values an administrator types into federation settings:
+    /// the provider's name and its addresses, in the typed fields and in
+    /// `raw`. Fields Graph left out stay out.
     pub fn wrap_untrusted(&self, id: &str) -> Self {
+        let mark = |text: &mut String| {
+            if !text.is_empty() {
+                *text = format!("[UNTRUSTED:{id}]{text}[/UNTRUSTED:{id}]");
+            }
+        };
         let mut out = self.clone();
-        if !out.display_name.is_empty() {
-            out.display_name = format!("[UNTRUSTED:{id}]{}[/UNTRUSTED:{id}]", out.display_name);
-            if let Some(raw) = &mut out.raw {
-                raw["displayName"] = Value::String(out.display_name.clone());
+        mark(&mut out.display_name);
+        mark(&mut out.issuer_uri);
+        mark(&mut out.passive_sign_in_host);
+        if let Some(Value::Object(raw)) = &mut out.raw {
+            for key in [
+                "displayName",
+                "issuerUri",
+                "passiveSignInUri",
+                "activeSignInUri",
+                "signOutUri",
+                "metadataExchangeUri",
+            ] {
+                if let Some(Value::String(text)) = raw.get_mut(key) {
+                    mark(text);
+                }
             }
         }
         out
@@ -379,6 +398,29 @@ mod tests {
         );
         let wrapped = row.wrap_untrusted("abc");
         assert!(wrapped.display_name.starts_with("[UNTRUSTED:abc]"));
+        assert!(wrapped.issuer_uri.is_empty());
+        let raw = wrapped.raw.as_ref().unwrap();
+        assert!(raw.get("issuerUri").is_none());
+        let addressed = Federation::from_graph(
+            "example.test",
+            Some(json!({
+                "issuerUri": "http://idp.example.test/trust",
+                "passiveSignInUri": "https://sso.example.test/x",
+                "signOutUri": "https://sso.example.test/out"
+            })),
+        )
+        .wrap_untrusted("abc");
+        assert!(addressed.issuer_uri.starts_with("[UNTRUSTED:abc]"));
+        assert!(addressed
+            .passive_sign_in_host
+            .starts_with("[UNTRUSTED:abc]"));
+        let raw = addressed.raw.unwrap();
+        for key in ["issuerUri", "passiveSignInUri", "signOutUri"] {
+            assert!(
+                raw[key].as_str().unwrap().starts_with("[UNTRUSTED:abc]"),
+                "{key}"
+            );
+        }
         assert_eq!(
             wrapped.raw.unwrap()["displayName"],
             Value::String(wrapped.display_name)

@@ -28,12 +28,14 @@ pub enum PolicyCommand {
 List the tenant's Conditional Access policies. Each row shows the policy's \
 state, whom it includes and excludes (All, or counts of users, groups and \
 roles), the applications it targets, the client app types and the grant \
-controls, joined by AND or OR as the policy requires.
+controls, joined by AND or OR as the policy requires. CONDITIONS names any \
+location, platform, risk, device or authentication flow condition that limits \
+when the policy applies.
 
 --requires-mfa keeps policies whose grant controls include MFA or an \
 authentication strength that satisfies MFA. A policy that joins MFA to \
 another control with OR can be met without MFA; the GRANT column shows the \
-operator.
+operator. A policy with CONDITIONS requires MFA only when they match.
 
 The listing describes policies; it does not evaluate them for a person. Use \
 the Conditional Access What If tool in the Entra admin center for that.
@@ -111,6 +113,9 @@ pub struct ConditionalAccessPolicy {
     pub applications: String,
     pub client_app_types: Vec<String>,
     pub grant: String,
+    /// The other conditions that narrow when the policy applies, such as
+    /// locations or sign-in risk; empty when there are none.
+    pub conditions: Vec<String>,
     pub requires_mfa: bool,
     pub raw: Value,
 }
@@ -229,6 +234,38 @@ fn applications(conditions: &Value) -> String {
     text
 }
 
+/// Names the conditions, beyond users, applications and client app types,
+/// that limit when a policy applies. A policy that requires MFA only away
+/// from trusted locations, or only for risky sign-ins, must not read like
+/// one that requires it everywhere.
+fn narrowing_conditions(conditions: &Value) -> Vec<String> {
+    let has_values = |value: &Value| match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => fields.values().any(|field| match field {
+            Value::Array(items) => !items.is_empty(),
+            Value::Null => false,
+            Value::String(text) => !text.is_empty(),
+            _ => true,
+        }),
+        Value::String(text) => !text.is_empty(),
+        _ => false,
+    };
+    [
+        ("locations", "locations"),
+        ("platforms", "platforms"),
+        ("signInRiskLevels", "sign-in risk"),
+        ("userRiskLevels", "user risk"),
+        ("servicePrincipalRiskLevels", "service principal risk"),
+        ("insiderRiskLevels", "insider risk"),
+        ("devices", "devices"),
+        ("authenticationFlows", "authentication flows"),
+    ]
+    .into_iter()
+    .filter(|(key, _)| has_values(&conditions[*key]))
+    .map(|(_, label)| label.to_owned())
+    .collect()
+}
+
 /// The grant controls as one line, such as `mfa OR compliantDevice` or
 /// `strength: Phishing-resistant MFA`, and whether any of them is MFA.
 fn grant(controls: &Value) -> (String, bool) {
@@ -273,6 +310,7 @@ impl ConditionalAccessPolicy {
             applications: applications(conditions),
             client_app_types: strings(&conditions["clientAppTypes"]),
             grant,
+            conditions: narrowing_conditions(conditions),
             requires_mfa,
             raw,
         }
@@ -408,6 +446,7 @@ fn write_policies(
                 sanitize(&policy.applications),
                 sanitize(&policy.client_app_types.join(",")),
                 sanitize(&policy.grant),
+                sanitize(&policy.conditions.join(", ")),
             ]
         })
         .collect();
@@ -484,7 +523,7 @@ mod tests {
         write_policies(&mut plain, &options(OutputFormat::Plain), &[row]).unwrap();
         assert_eq!(
             String::from_utf8(plain).unwrap(),
-            "Require MFA for everyone\treport-only\tAll\tGuestsOrExternalUsers, 1 users, 1 groups\tAll (excluding 1 apps)\tbrowser,mobileAppsAndDesktopClients\tmfa OR compliantDevice\n"
+            "Require MFA for everyone\treport-only\tAll\tGuestsOrExternalUsers, 1 users, 1 groups\tAll (excluding 1 apps)\tbrowser,mobileAppsAndDesktopClients\tmfa OR compliantDevice\t\n"
         );
     }
 
@@ -589,6 +628,21 @@ mod tests {
         let unnamed = ConditionalAccessPolicy::from_graph(json!({"id": "x"})).wrap_untrusted("abc");
         assert!(unnamed.raw.get("displayName").is_none());
         assert!(unnamed.raw.get("grantControls").is_none());
+    }
+
+    #[test]
+    fn conditions_that_narrow_a_policy_are_named() {
+        let mut narrowed = policy();
+        narrowed["conditions"]["locations"] =
+            json!({"includeLocations": ["All"], "excludeLocations": ["AllTrusted"]});
+        narrowed["conditions"]["signInRiskLevels"] = json!(["high"]);
+        narrowed["conditions"]["userRiskLevels"] = json!([]);
+        narrowed["conditions"]["platforms"] = Value::Null;
+        let row = ConditionalAccessPolicy::from_graph(narrowed);
+        assert_eq!(row.conditions, ["locations", "sign-in risk"]);
+        assert!(ConditionalAccessPolicy::from_graph(policy())
+            .conditions
+            .is_empty());
     }
 
     #[test]

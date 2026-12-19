@@ -287,10 +287,15 @@ as `All`, `Office365` or `MicrosoftAdminPortals`, counts application ids and
 authentication contexts, lists user actions and notes an application filter,
 with exclusions in brackets. `GRANT` joins the controls with the policy's
 `AND` or `OR`, naming an authentication strength by its display name.
+`CONDITIONS` names any locations, platforms, sign-in, user, service principal
+or insider risk, devices or authentication flows condition that limits when
+the policy applies; such a policy requires its grant controls only when they
+match.
 
 `--requires-mfa` keeps policies whose grant controls include `mfa`, or an
 authentication strength whose `requirementsSatisfied` is `mfa`. A policy that
-joins MFA to another control with `OR` can be met without MFA. The listing
+joins MFA to another control with `OR` can be met without MFA, and one with
+`CONDITIONS` requires MFA only when they match. The listing
 describes policies; it does not evaluate them for a person, which the
 Conditional Access What If tool in the Entra admin center does. `--json` keeps
 each policy's whole Graph object under `raw`.
