@@ -81,6 +81,11 @@ entra auth login --browser --directory \
 - `--reports` adds `Reports.Read.All` and `ReportSettings.Read.All`, which the
   `reports` commands need, together with a role such as Reports Reader or AI
   Administrator. Global Reader cannot read per-person `copilot-usage` rows.
+- `--domains` adds `Domain.Read.All` and `Domain-InternalFederation.Read.All`
+  for the `domains` commands; `--policies` adds `Policy.Read.All` for the
+  `policy` commands. Neither adds `User.Read.All`. `mfa registration` needs
+  `AuditLog.Read.All` from `--directory`, a role such as Reports Reader and a
+  P1 or P2 licence.
 - Device code is the default and shows an account picker. `--browser` also
   forces Microsoft's account picker rather than reusing the current browser
   session. Check `entra auth list` afterwards.
@@ -134,6 +139,17 @@ entra reports copilot-summary [--period D7|D28|D90|D180]
 entra reports copilot-trend [--period D7|D28|D90|D180]
                                       Daily active Copilot users and prompts
 entra reports settings                Whether usage reports conceal names
+entra mfa registration [--not-registered] [--user-type member|guest] [--admins]
+                                      Who registered an MFA method in Entra ID
+entra mfa registration <upn|email|id|name>
+                                      The same for one person
+entra domains list                    Domains and their authentication type
+entra domains federation [domain]     Federation settings, including whether
+                                      Entra ID accepts the provider's MFA
+entra policy conditional-access [--state enabled|disabled|report-only] [--requires-mfa]
+                                      Conditional Access policies: scope,
+                                      applications and grant controls
+entra policy security-defaults        Whether Security Defaults is on
 entra auth login|refresh|logout|list|status
 entra version                         Version, commit and build date
 ```
@@ -141,6 +157,16 @@ entra version                         Version, commit and build date
 `licences` commands run as one account and do not fall back to another on a
 refusal; pass `--account` to choose. Holders include disabled accounts and
 guests. A holder count measures assignment, not use.
+
+`mfa`, `domains` and `policy` run as one account too. "Not registered" is not
+"no MFA": users on a domain federated to another identity provider can
+complete MFA there without registering a method in Entra ID. Read `domains
+federation` before reporting registration gaps. An unset MFA behaviour, or a
+federated domain with no settings returned, leaves Entra ID's handling of the
+provider's MFA undetermined, because Graph does not show the older
+`SupportsMfa` setting. The MFA registration report leaves out disabled accounts.
+`policy conditional-access` describes policies and does not evaluate them for
+a person.
 
 `auth login --audit` is a separate, Touch ID protected sign-in for the audit
 commands; it needs the signed macOS release build and a person at the Mac, so
@@ -280,6 +306,9 @@ dates.
   token lacks `Reports.Read.All` (or `ReportSettings.Read.All` for
   `reports settings`) or the account lacks a role such as Reports
   Reader; the message names both.
+- From `mfa`, `domains` and `policy`, a refusal (HTTP 403) names the missing
+  permission and a role that may read it, because Graph refuses both the same
+  way. The MFA registration report also needs a P1 or P2 licence.
 - `Authentication_RequestFromUnsupportedUserRole` means the token has the
   audit scope but the signed-in person lacks a reporting role. The focused
   command recommends Reports Reader; a full-record request warns and retries

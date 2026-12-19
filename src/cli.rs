@@ -24,11 +24,13 @@ use crate::auth::{
     refuse_audit_scopes, requested_scopes, AccountInfo, Authenticator, ScopeFlags, SignInFlow,
 };
 use crate::config::{ClientConfig, Config, DEFAULT_TENANT_ID};
+use crate::domains::{run_domains, DomainsArgs};
 use crate::error::{EntraError, Result};
 use crate::graph::{
     is_name_key, odata_literal, person_label, GraphClient, NameMatch, NamedUser, PROFILE_FIELDS,
 };
 use crate::group::{run_group, GroupArgs, GroupCommand};
+use crate::mfa::{run_mfa, MfaArgs};
 use crate::model::{
     CompanyCount, CompanyUsage, CopilotUsage, GroupKind, GroupMembership, ManagedUser,
     SubscribedSku, User,
@@ -40,12 +42,13 @@ use crate::output::{
     write_pretty_json, write_report_settings, write_rows, write_skus, write_users, OutputFormat,
     OutputOptions,
 };
+use crate::policy::{run_policy, PolicyArgs};
 use crate::secrets::{CredentialLock, CredentialStore, KeyringStore};
 use crate::succession::fill_next_enabled_managers;
 
 /// Drops the spaces a paste often carries, so a pasted object id or address
 /// is still recognised as one rather than searched for as a name.
-fn person_key_arg(value: &str) -> std::result::Result<String, String> {
+pub(crate) fn person_key_arg(value: &str) -> std::result::Result<String, String> {
     Ok(value.trim().to_owned())
 }
 
@@ -54,7 +57,7 @@ const PERSON_HELP: &str = "Sign-in name, email address or alias, object id, or n
 
 /// Long help for the person argument, shared so every command explains
 /// address fallback and name matching the same way.
-const PERSON_LONG_HELP: &str = "\
+pub(crate) const PERSON_LONG_HELP: &str = "\
 The person to look up: sign-in name (user principal name), primary email \
 address or any alias, object id, or name.
 
@@ -82,7 +85,7 @@ supported Entra role and a P1 or P2 licence.";
 #[command(
     name = "entra",
     about = "Read-only Microsoft Entra ID lookups: people, addresses, reporting lines, \
-groups, licences and Copilot usage reports",
+groups, licences, usage reports, MFA registration and sign-in policy",
     long_about = "\
 Read-only Microsoft Entra ID lookups through Microsoft Graph.
 
@@ -96,6 +99,9 @@ Read-only Microsoft Entra ID lookups through Microsoft Graph.
   Whole directory          entra user list
   Tenant licences          entra licences
   Copilot usage            entra reports
+  MFA registration         entra mfa registration
+  Domains and federation   entra domains list, entra domains federation
+  Conditional Access       entra policy conditional-access, security-defaults
   Unified audit log        entra audit query, entra audit records
 
 Sign in first with 'entra auth login'. Nothing in this tool changes the \
@@ -140,8 +146,8 @@ Signed-in account to use, by primary email, sign-in name or alias. \
 'entra auth list' shows the accounts.
 
 Without it, user and group commands start with the default account and retry \
-with each other signed-in account when one is refused. licences and reports use \
-the default account only. audit commands match --account exactly against a \
+with each other signed-in account when one is refused. licences, reports, \
+mfa, domains and policy use the default account only. audit commands match --account exactly against a \
 stored address, and without it use the default or the only stored account."
     )]
     account: Option<String>,
@@ -326,6 +332,50 @@ Examples:
     )]
     Reports(ReportsArgs),
     #[command(
+        about = "Read the MFA registration report",
+        long_about = "\
+Read the multifactor authentication (MFA) registration report: who has \
+registered an MFA method in Entra ID.
+
+It uses one account: the default, or the one named by --account. It does \
+not retry with other accounts.",
+        after_help = "\
+Examples:
+  entra mfa registration --not-registered --user-type member
+  entra mfa registration jane.doe@example.com"
+    )]
+    Mfa(MfaArgs),
+    #[command(
+        about = "List the tenant's domains and their federation settings",
+        long_about = "\
+List the tenant's domains and read the federation settings of federated \
+ones, including whether Entra ID accepts MFA done by the identity provider.
+
+These commands need Domain.Read.All and Domain-InternalFederation.Read.All: \
+sign in with 'entra auth login --domains'. They use one account: the \
+default, or the one named by --account.",
+        after_help = "\
+Examples:
+  entra domains list
+  entra domains federation"
+    )]
+    Domains(DomainsArgs),
+    #[command(
+        about = "Read Conditional Access policies and the Security Defaults switch",
+        long_about = "\
+Read Conditional Access policies and the Security Defaults switch. Nothing \
+here changes a policy.
+
+These commands need Policy.Read.All: sign in with 'entra auth login \
+--policies'. They use one account: the default, or the one named by \
+--account.",
+        after_help = "\
+Examples:
+  entra policy conditional-access --state enabled --requires-mfa
+  entra policy security-defaults"
+    )]
+    Policy(PolicyArgs),
+    #[command(
         about = "Query the Microsoft 365 unified audit log, with the Touch ID protected audit sign-in",
         long_about = "\
 Query the Microsoft 365 unified audit log through Microsoft Graph.
@@ -397,7 +447,8 @@ Both are saved with the account, and later sign-ins reuse them.
 Without scope flags you get basic profile reads. Add --directory for \
 managers, direct reports, chains, full records and sign-in activity. \
 --lifecycle, --groups, --licences and --reports each add User.Read.All as \
-well as their own permission.
+well as their own permission. --domains and --policies add only their own \
+permissions, for the domain and Conditional Access reads.
 
 --audit signs in through a separate audit app registration instead, for the \
 audit commands. It needs the signed macOS release build and an everyday \
@@ -547,6 +598,19 @@ can read usage reports (needs administrator consent and a supported role)"
     reports: bool,
     #[arg(
         long,
+        help = "Request Domain.Read.All and Domain-InternalFederation.Read.All so 'domains' can \
+read the tenant's domains and their federation settings (needs administrator consent and a \
+supported role)"
+    )]
+    domains: bool,
+    #[arg(
+        long,
+        help = "Request Policy.Read.All so 'policy' can read Conditional Access policies and \
+Security Defaults (needs administrator consent and a supported role)"
+    )]
+    policies: bool,
+    #[arg(
+        long,
         help = "Sign in through the system browser instead of a device code"
     )]
     browser: bool,
@@ -559,7 +623,10 @@ can read usage reports (needs administrator consent and a supported role)"
     scope: Vec<String>,
     #[arg(
         long,
-        conflicts_with_all = ["directory", "lifecycle", "groups", "licences", "reports", "scope"],
+        conflicts_with_all = [
+            "directory", "lifecycle", "groups", "licences", "reports", "domains", "policies",
+            "scope",
+        ],
         help = "Sign in through the separate audit app registration, for 'entra audit'. Needs \
 the signed macOS release build and Touch ID; the credential is kept behind Touch ID"
     )]
@@ -612,6 +679,17 @@ and a supported role)"
 administrator consent and a supported role)"
     )]
     reports: bool,
+    #[arg(
+        long,
+        help = "Add Domain.Read.All and Domain-InternalFederation.Read.All (needs administrator \
+consent and a supported role)"
+    )]
+    domains: bool,
+    #[arg(
+        long,
+        help = "Add Policy.Read.All (needs administrator consent and a supported role)"
+    )]
+    policies: bool,
     #[arg(
         long,
         value_name = "SCOPE",
@@ -1183,6 +1261,27 @@ async fn run(mut cli: Cli) -> Result<()> {
                 .await
                 .map_err(|error| suggest_account_on_refusal(error, explicit_account))
         }
+        Command::Mfa(args) => {
+            let graph = graph_client(&cli, store).await?;
+            let explicit_account = cli.account.is_some();
+            run_mfa(&output, &graph, args.command)
+                .await
+                .map_err(|error| suggest_account_on_refusal(error, explicit_account))
+        }
+        Command::Domains(args) => {
+            let graph = graph_client(&cli, store).await?;
+            let explicit_account = cli.account.is_some();
+            run_domains(&output, &graph, args.command)
+                .await
+                .map_err(|error| suggest_account_on_refusal(error, explicit_account))
+        }
+        Command::Policy(args) => {
+            let graph = graph_client(&cli, store).await?;
+            let explicit_account = cli.account.is_some();
+            run_policy(&output, &graph, args.command)
+                .await
+                .map_err(|error| suggest_account_on_refusal(error, explicit_account))
+        }
         Command::Audit(args) => run_audit(&cli, &output, store, args.command).await,
     }
 }
@@ -1387,8 +1486,11 @@ fn validate_command(command: &Command, json: bool) -> Result<()> {
         }
         odata_literal(&holders.sku)?;
     }
-    if let Command::Group(GroupArgs { command }) = command {
-        return command.validate();
+    match command {
+        Command::Group(GroupArgs { command }) => return command.validate(),
+        Command::Mfa(MfaArgs { command }) => return command.validate(),
+        Command::Domains(DomainsArgs { command }) => return command.validate(),
+        _ => {}
     }
     let Command::User(UserArgs { command }) = command else {
         return Ok(());
@@ -1441,6 +1543,9 @@ fn table_columns(command: &Command, plain: bool) -> Option<&'static [&'static st
             UserCommand::List(list) => (!list.is_deep()).then_some(columns::USERS),
         },
         Command::Group(GroupArgs { command }) => command.columns(),
+        Command::Mfa(MfaArgs { command }) => command.columns(),
+        Command::Domains(DomainsArgs { command }) => command.columns(),
+        Command::Policy(PolicyArgs { command }) => command.columns(),
         Command::Licences(LicencesArgs { command }) => match command {
             LicencesCommand::List => Some(columns::SKUS),
             LicencesCommand::Holders(holders) if holders.by_company => {
@@ -1503,13 +1608,10 @@ async fn run_auth(
                 groups: refresh.groups,
                 licences: refresh.licences,
                 reports: refresh.reports,
+                domains: refresh.domains,
+                policies: refresh.policies,
             };
-            let any_flag = flags.directory
-                || flags.lifecycle
-                || flags.groups
-                || flags.licences
-                || flags.reports;
-            let requested = (any_flag || !refresh.scope.is_empty())
+            let requested = (flags.any() || !refresh.scope.is_empty())
                 .then(|| requested_scopes(flags, &refresh.scope));
             let token = auth
                 .refresh(&email, requested.as_deref(), cli.verbose)
@@ -1846,6 +1948,8 @@ async fn run_login(
             groups: login.groups,
             licences: login.licences,
             reports: login.reports,
+            domains: login.domains,
+            policies: login.policies,
         },
         &login.scope,
     );
@@ -2492,15 +2596,15 @@ async fn run_user_get(
 }
 
 /// The person a user command acts on.
-struct Person {
+pub(crate) struct Person {
     /// The key to send to Graph: the matched person's object id for a name,
     /// otherwise the key the caller typed.
-    graph_key: String,
+    pub(crate) graph_key: String,
     /// The matched record, when the key was a name.
-    user: Option<User>,
+    pub(crate) user: Option<User>,
     /// The caller's output options, with the name lookup recorded for the
     /// JSON envelope.
-    output: OutputOptions,
+    pub(crate) output: OutputOptions,
 }
 
 /// Resolves the key of a user command. Addresses and object ids pass through
@@ -2508,7 +2612,11 @@ struct Person {
 /// opens with a warning naming that person; JSON and plain output, which
 /// scripts read without looking at warnings, accept only an exact display
 /// name or surname, and record the lookup in the envelope.
-async fn resolve_person(graph: &GraphClient, output: &OutputOptions, key: &str) -> Result<Person> {
+pub(crate) async fn resolve_person(
+    graph: &GraphClient,
+    output: &OutputOptions,
+    key: &str,
+) -> Result<Person> {
     resolve_person_to(graph, output, key, &mut io::stdout(), &mut io::stderr()).await
 }
 
@@ -4205,6 +4313,15 @@ mod tests {
             assert_eq!(key, id, "{command:?}");
             assert!(!is_name_key(key));
         }
+        let cli =
+            Cli::try_parse_from(["entra", "mfa", "registration", &format!(" {id}\t")]).unwrap();
+        let Command::Mfa(MfaArgs {
+            command: crate::mfa::MfaCommand::Registration(args),
+        }) = cli.command
+        else {
+            panic!("not an mfa command");
+        };
+        assert_eq!(args.key.as_deref(), Some(id));
     }
 
     fn user_list(args: &[&str]) -> UserList {

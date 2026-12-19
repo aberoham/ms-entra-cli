@@ -86,6 +86,18 @@ pub enum EntraError {
     },
 
     #[error(
+        "not permitted to {action}: the token lacks delegated {scope}, or the signed-in account lacks a role that may read it, such as {roles}; Graph refuses both the same way. Have an administrator grant the permission, then run 'entra auth refresh {flag}', and check the account's roles (underlying error: {source})"
+    )]
+    ScopedAccess {
+        action: &'static str,
+        scope: &'static str,
+        flag: &'static str,
+        roles: &'static str,
+        #[source]
+        source: Box<EntraError>,
+    },
+
+    #[error(
         "another entra process kept the credential lock {path} busy for over {seconds} seconds; wait for it to finish and try again"
     )]
     CredentialLockBusy { path: String, seconds: u64 },
@@ -343,6 +355,24 @@ impl EntraError {
         }
     }
 
+    /// A refusal from a route where Graph does not say whether the token's
+    /// permission or the account's role was missing.
+    pub fn scoped_access(
+        self,
+        action: &'static str,
+        scope: &'static str,
+        flag: &'static str,
+        roles: &'static str,
+    ) -> Self {
+        Self::ScopedAccess {
+            action,
+            scope,
+            flag,
+            roles,
+            source: Box::new(self),
+        }
+    }
+
     pub fn sign_in_activity_role(self) -> Self {
         Self::SignInActivityRole {
             source: Box::new(self),
@@ -361,14 +391,17 @@ impl EntraError {
             | Self::Permission { source, .. }
             | Self::SignInActivityRole { source }
             | Self::LicenceAccess { source }
-            | Self::ReportsAccess { source } => source.is_not_found(),
+            | Self::ReportsAccess { source }
+            | Self::ScopedAccess { source, .. } => source.is_not_found(),
             _ => false,
         }
     }
 
     pub fn is_permission(&self) -> bool {
         match self {
-            Self::Permission { .. } | Self::ReportsAccess { .. } => true,
+            Self::Permission { .. } | Self::ReportsAccess { .. } | Self::ScopedAccess { .. } => {
+                true
+            }
             // Graph names a missing delegated permission either way, the second
             // seen on property reads such as signInActivity.
             Self::Graph { code, .. } => {
@@ -391,7 +424,8 @@ impl EntraError {
             | Self::Permission { source, .. }
             | Self::SignInActivityRole { source }
             | Self::LicenceAccess { source }
-            | Self::ReportsAccess { source } => source.is_sign_in_activity_role_refusal(),
+            | Self::ReportsAccess { source }
+            | Self::ScopedAccess { source, .. } => source.is_sign_in_activity_role_refusal(),
             _ => false,
         }
     }
@@ -473,6 +507,10 @@ impl EntraError {
             Self::SignInActivityRole { source }
             | Self::LicenceAccess { source }
             | Self::ReportsAccess { source } => source.metadata(),
+            Self::ScopedAccess { source, .. } => match source.metadata() {
+                (_, 0) => ("Authorization_RequestDenied", 403),
+                graph => graph,
+            },
             Self::Context { source, .. } => source.metadata(),
             _ => ("CommandFailed", 0),
         }

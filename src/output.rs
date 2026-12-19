@@ -223,6 +223,37 @@ pub mod columns {
     pub const AUDIT_COUNT_OPERATION: &[&str] = &["OPERATION", "RECORDS"];
     pub const AUDIT_COUNT_USER: &[&str] = &["USER", "RECORDS"];
     pub const AUDIT_COUNT_RECORD_TYPE: &[&str] = &["RECORD TYPE", "RECORDS"];
+    pub const MFA_REGISTRATION: &[&str] = &[
+        "NAME",
+        "SIGN-IN NAME",
+        "TYPE",
+        "ADMIN",
+        "REGISTERED",
+        "CAPABLE",
+        "METHODS",
+        "PREFERRED",
+        "UPDATED",
+    ];
+    pub const DOMAINS: &[&str] = &["DOMAIN", "VERIFIED", "DEFAULT", "AUTHENTICATION"];
+    pub const DOMAIN_FEDERATION: &[&str] = &[
+        "DOMAIN",
+        "ISSUER",
+        "PROTOCOL",
+        "SIGN-IN HOST",
+        "PROMPT LOGIN",
+        "MFA BEHAVIOUR",
+    ];
+    pub const CONDITIONAL_ACCESS: &[&str] = &[
+        "NAME",
+        "STATE",
+        "INCLUDES",
+        "EXCLUDES",
+        "APPLICATIONS",
+        "CLIENT APPS",
+        "GRANT",
+        "CONDITIONS",
+    ];
+    pub const SECURITY_DEFAULTS: &[&str] = &["SETTING", "VALUE"];
     pub const ACCOUNTS: &[&str] = &["EMAIL", "NAME", "DEFAULT", "AUDIT"];
     pub const SIGN_IN_ACTIVITY: &[&str] = &[
         "ACTIVITY",

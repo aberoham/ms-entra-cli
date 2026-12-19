@@ -879,3 +879,46 @@ fn group_select_columns_are_checked_before_signing_in() {
         .stderr(predicate::str::contains("NAME, EMAIL, TYPE, ID"))
         .stderr(predicate::str::contains("no authenticated accounts").not());
 }
+
+#[test]
+fn mfa_domain_and_policy_arguments_are_checked_before_signing_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    for (args, expected) in [
+        (
+            &["mfa", "registration", "a@example.test", "--admins"][..],
+            "--admins",
+        ),
+        (&["domains", "federation", " "][..], "domain is empty"),
+        (&["domains", "federation", ".."][..], "not a name"),
+        (
+            &["policy", "conditional-access", "--select", "NAME,OWNER"][..],
+            "OWNER",
+        ),
+        (
+            &["mfa", "registration", "--select", "SIGN-IN NAME,PHONE"][..],
+            "PHONE",
+        ),
+    ] {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+        command
+            .env("ENTRA_CONFIG_DIR", temporary.path())
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(expected))
+            .stderr(predicate::str::contains("no account configured").not())
+            .stderr(predicate::str::contains("auth login").not());
+    }
+}
+
+#[test]
+fn audit_login_refuses_the_domain_and_policy_flags() {
+    for flag in ["--domains", "--policies"] {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+        command
+            .args(["auth", "login", "--audit", flag])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+}

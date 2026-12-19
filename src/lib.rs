@@ -6,11 +6,14 @@ pub mod audit_records;
 pub mod auth;
 pub mod cli;
 pub mod config;
+pub mod domains;
 pub mod error;
 pub mod graph;
 pub mod group;
+pub mod mfa;
 pub mod model;
 pub mod output;
+pub mod policy;
 #[cfg(target_os = "macos")]
 pub mod protected;
 pub mod secrets;

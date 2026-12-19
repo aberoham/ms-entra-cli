@@ -54,12 +54,15 @@ that account.
 | `offline_access` | No | Every sign-in | Token renewal and `entra auth refresh` | Issue refresh tokens so you do not sign in again when the access token needs renewal |
 | `User.ReadBasic.All` | No | Every everyday sign-in | `entra user search`; basic `entra user get` | Read display name, given name, surname, mail, sign-in name, object ID and photo for all users |
 | `User.Read.All` | Yes | `--directory`, `--lifecycle`, `--groups`, `--licences`, `--reports` | `user manager`, `user reports`, `user chain`, `user groups`, `user list`, `user disabled-manager`, full `user get`, `--all`, `--group`, `group members` and `group owners` (to name people), `licences holders`, `reports copilot-usage` | Read all users' full profiles, manager relationships and direct reports |
-| `AuditLog.Read.All` | Yes | `--directory` | `--sign-in-activity` and `--group signinactivity` on `user get` and `user list` | Read directory audit and sign-in logs, including `signInActivity` |
+| `AuditLog.Read.All` | Yes | `--directory` | `--sign-in-activity` and `--group signinactivity` on `user get` and `user list`; `entra mfa registration` | Read directory audit and sign-in logs, including `signInActivity` and the authentication methods registration report |
 | `User-LifeCycleInfo.Read.All` | Yes | `--lifecycle` | `employeeLeaveDateTime` in `--all` and `--group organisation` | Read users' lifecycle dates, including scheduled leave dates |
 | `GroupMember.Read.All` | Yes | `--groups` | `entra user groups`, `entra group` | Read all groups' basic properties and memberships |
 | `LicenseAssignment.Read.All` | Yes | `--licences` | `entra licences list`; licence names in `licences holders --sku` | Read subscribed stock-keeping units (SKUs) and user licence assignments |
 | `Reports.Read.All` | Yes | `--reports` | `entra reports copilot-usage`, `copilot-summary`, `copilot-trend` | Read Microsoft 365 usage reports, including per-user activity |
 | `ReportSettings.Read.All` | Yes | `--reports` | `entra reports settings` | Read tenant report settings, such as whether user names are concealed |
+| `Domain.Read.All` | Yes | `--domains` | `entra domains list`, `entra domains federation` | Read the tenant's domains and their properties |
+| `Domain-InternalFederation.Read.All` | Yes | `--domains` | `entra domains federation` | Read the federation settings of the tenant's federated domains |
+| `Policy.Read.All` | Yes | `--policies` | `entra policy conditional-access`, `entra policy security-defaults` | Read the tenant's policies, including Conditional Access and Security Defaults |
 
 Note: Microsoft defines which permissions require administrator consent and
 what each scope allows. Tenant policies can also restrict user consent.
@@ -68,7 +71,9 @@ With no scope flags, `entra auth login` requests `offline_access`, `User.Read`
 and `User.ReadBasic.All`. Adding `--directory` also requests `User.Read.All`
 and `AuditLog.Read.All`. The flags `--lifecycle`, `--groups`, `--licences` and
 `--reports` each add `User.Read.All` plus their feature-specific scope or
-scopes. All four combine with `--directory`.
+scopes. `--domains` adds `Domain.Read.All` and
+`Domain-InternalFederation.Read.All`, and `--policies` adds `Policy.Read.All`;
+neither adds `User.Read.All`. All of them combine with `--directory`.
 
 The built-in scope flags do not request `Directory.Read.All`, `Group.Read.All`
 or any write permission. However, `auth login` and `auth refresh` accept
@@ -84,8 +89,8 @@ not only one user property. If you do not want that grant, omit
 `AuditLog.Read.All` from `SCOPES` when running the setup script. Then sign in
 without `--directory` by passing `--scope User.Read.All`.
 
-`--lifecycle`, `--groups`, `--licences` and `--reports` stay outside
-`--directory` because requesting an unconsented permission typically causes
+`--lifecycle`, `--groups`, `--licences`, `--reports`, `--domains` and
+`--policies` stay outside `--directory` because requesting an unconsented permission typically causes
 sign-in or refresh to fail. Keeping them separate lets `--directory` work in
 tenants that consented only to `User.Read.All` and `AuditLog.Read.All`.
 
@@ -195,6 +200,35 @@ After an administrator grants consent, add the report scopes:
 
 ```bash
 entra auth refresh --reports
+```
+
+### MFA registration, domains and Conditional Access
+
+`entra mfa registration` reads
+`/reports/authenticationMethods/userRegistrationDetails`. Microsoft documents
+`AuditLog.Read.All`, which `--directory` requests, and a role such as Reports
+Reader, Security Reader or Global Reader on the signed-in account. The report
+also needs a Microsoft Entra ID P1 or P2 licence in the tenant. It leaves out
+disabled accounts and is updated within about 36 hours.
+
+`entra domains list` reads `/domains` and needs `Domain.Read.All` with a role
+such as Directory Readers or Global Reader. `entra domains federation` also
+reads `/domains/{domain}/federationConfiguration`, which needs
+`Domain-InternalFederation.Read.All` and a role such as Security Reader,
+Global Reader or Hybrid Identity Administrator.
+
+`entra policy conditional-access` reads
+`/identity/conditionalAccess/policies` and `entra policy security-defaults`
+reads `/policies/identitySecurityDefaultsEnforcementPolicy`. Both need
+`Policy.Read.All`; Microsoft lists Security Reader, Global Reader and
+Conditional Access Administrator among the roles that may read policies.
+
+These routes refuse a missing permission and a missing role alike, with HTTP
+403, so `entra` names both, keeping Graph's code and status in the error.
+After an administrator grants consent, add the scopes:
+
+```bash
+entra auth refresh --domains --policies
 ```
 
 ### Which fields need `User.Read.All`
@@ -317,7 +351,7 @@ How assignment settings behave:
 | `TENANT_ID` | Target directory (tenant) UUID. Falls back to `ENTRA_TENANT_ID`, then to the tenant saved in `config.json` (`common` is rejected). |
 | `CLIENT_ID` | Existing application (client) ID to update. Falls back to `ENTRA_CLIENT_ID`, then to the client ID saved in `config.json`. When unset, the script creates a new app registration even if another registration already has `APP_NAME`. |
 | `APP_NAME` | Display name for a newly created registration. Defaults to `Entra CLI (read-only directory lookups)`. |
-| `SCOPES` | Space-separated Microsoft Graph delegated permission names to resolve and add. Defaults to all ten permissions in the table above. |
+| `SCOPES` | Space-separated Microsoft Graph delegated permission names to resolve and add. Defaults to all thirteen permissions in the table above. |
 | `GROUP_OBJECT_ID` | Group object UUID to assign, and enable `appRoleAssignmentRequired=true`. |
 | `ASSIGN_USERS` | Space-separated UPNs or user object IDs to assign, and enable `appRoleAssignmentRequired=true`. |
 | `ALLOW_ALL_TENANT_USERS=1` | Permit running without `ASSIGN_USERS` or `GROUP_OBJECT_ID` when the app is not already restricted; leaves `appRoleAssignmentRequired` unchanged. |
@@ -383,8 +417,10 @@ consent can change existing tenant-wide grants, so check the grants afterwards
    `User.Read.All`, plus any optional scopes your users need:
    `AuditLog.Read.All` (sign-in activity), `User-LifeCycleInfo.Read.All`
    (scheduled leave dates), `GroupMember.Read.All` (`user groups` and `group`),
-   `LicenseAssignment.Read.All` (`licences list` and SKU names), and
-   `Reports.Read.All` with `ReportSettings.Read.All` (`reports`).
+   `LicenseAssignment.Read.All` (`licences list` and SKU names),
+   `Reports.Read.All` with `ReportSettings.Read.All` (`reports`),
+   `Domain.Read.All` with `Domain-InternalFederation.Read.All` (`domains`),
+   and `Policy.Read.All` (`policy`).
 8. To restrict who may use the app before granting tenant-wide consent, open
    **Entra ID > Enterprise applications** and select the application with the
    same name. Under **Properties**, set **Assignment required?** to **Yes**
@@ -556,9 +592,10 @@ fallback follow these rules:
   a `notice:` line to standard error and tries the remaining stored accounts
   in case-insensitive email order. Network, timeout and data errors never
   switch accounts.
-- **Single-account commands:** `licences`, `reports`, `audit`, `whoami`, `auth status`
-  and `auth refresh` use one selected account (the default or `--account`) and
-  never fall back. When a `licences` or `reports` command is refused under the
+- **Single-account commands:** `licences`, `reports`, `mfa`, `domains`,
+  `policy`, `audit`, `whoami`, `auth status` and `auth refresh` use one
+  selected account (the default or `--account`) and never fall back. When a
+  `licences`, `reports`, `mfa`, `domains` or `policy` command is refused under the
   default account, the error suggests `--account <email>`. `audit` commands
   match `--account` exactly against stored accounts with no `/me` alias lookup,
   and without `--account` refuse an unresolved default or several accounts with
@@ -600,7 +637,7 @@ entra auth refresh --directory
 ```
 
 `auth refresh` accepts `--directory`, `--lifecycle`, `--groups`, `--licences`,
-`--reports` and repeatable `--scope <SCOPE>`:
+`--reports`, `--domains`, `--policies` and repeatable `--scope <SCOPE>`:
 
 ```bash
 entra auth refresh --scope User.Read.All
