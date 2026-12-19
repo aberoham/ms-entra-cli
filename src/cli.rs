@@ -846,7 +846,7 @@ Examples:
 Find people whose display name, surname, primary email address or sign-in \
 name starts with the text given. Case is ignored. Unlike the other user \
 commands, which accept a name only when they can choose one person, it lists \
-every match.",
+the matches, up to --top.",
         after_help = "\
 Examples:
   entra user search jane
