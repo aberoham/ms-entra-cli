@@ -480,11 +480,7 @@ fn fill_domain(row: &mut CoverageRow, user: &Registration, inputs: &CoverageInpu
     }
 }
 
-/// The `methodsRegistered` values counted as a registered MFA method. Email,
-/// security questions and app passwords cannot satisfy MFA. A Temporary
-/// Access Pass can, but it is a time-limited credential issued to get a user
-/// registered, so it is deliberately left out. An unknown value is not
-/// counted.
+/// The `methodsRegistered` values counted as a registered MFA method.
 const MFA_METHODS: &[&str] = &[
     "alternateMobilePhone",
     "fido2",
@@ -502,33 +498,67 @@ const MFA_METHODS: &[&str] = &[
     "windowsHelloForBusiness",
 ];
 
+/// The `methodsRegistered` values known not to count. Email, security
+/// questions and app passwords cannot satisfy MFA. A Temporary Access Pass
+/// can, but it is a time-limited credential issued to get a user registered,
+/// so it is deliberately left out.
+const OTHER_METHODS: &[&str] = &[
+    "appPassword",
+    "email",
+    "securityQuestion",
+    "temporaryAccessPass",
+];
+
+fn listed(list: &[&str], method: &str) -> bool {
+    list.iter().any(|known| known.eq_ignore_ascii_case(method))
+}
+
 /// Whether the user registered a method that can satisfy MFA, read from
 /// `methodsRegistered` rather than `isMfaRegistered`, which a live tenant
 /// reported false for every member, including members with such methods.
-fn has_mfa_method(user: &Registration) -> Option<bool> {
-    let methods = user.raw["methodsRegistered"].as_array()?;
-    Some(methods.iter().filter_map(Value::as_str).any(|method| {
-        MFA_METHODS
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(method))
-    }))
+/// A value in neither list, such as a method Microsoft adds later or one it
+/// does not document, leaves the answer unknown rather than reporting a gap;
+/// `None` means the row has no list at all.
+fn has_mfa_method(user: &Registration) -> Option<Answer> {
+    let methods: Vec<&str> = user.raw["methodsRegistered"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if methods.iter().any(|method| listed(MFA_METHODS, method)) {
+        return Some(Answer::Yes);
+    }
+    let unknown: Vec<&str> = methods
+        .into_iter()
+        .filter(|method| !listed(OTHER_METHODS, method))
+        .collect();
+    Some(if unknown.is_empty() {
+        Answer::No
+    } else {
+        Answer::Unknown(format!(
+            "methodsRegistered holds {}, which entra does not recognise as an MFA method or as one that is not",
+            unknown.join(", ")
+        ))
+    })
 }
 
 fn classify_user(user: &Registration, inputs: &CoverageInputs) -> CoverageRow {
-    match has_mfa_method(user) {
-        Some(true) => {
+    let unknown_reason = match has_mfa_method(user) {
+        Some(Answer::Yes) => {
             let mut row = base_row(user);
             fill_domain(&mut row, user, inputs);
             return row;
         }
-        Some(false) => {}
-        None => {
-            let mut row = base_row(user);
-            fill_domain(&mut row, user, inputs);
-            row.class = unknown_class(user);
-            row.reason = "the registration report row has no methodsRegistered list".into();
-            return row;
-        }
+        Some(Answer::No) => None,
+        Some(Answer::Unknown(reason)) => Some(reason),
+        None => Some("the registration report row has no methodsRegistered list".into()),
+    };
+    if let Some(reason) = unknown_reason {
+        let mut row = base_row(user);
+        fill_domain(&mut row, user, inputs);
+        row.class = unknown_class(user);
+        row.reason = reason;
+        return row;
     }
     let guest = user.user_type.eq_ignore_ascii_case("guest");
     let domain = (!guest)
@@ -1777,5 +1807,17 @@ mod tests {
         ] {
             assert_eq!(class(with(methods, true)), CoverageClass::ManagedUncovered);
         }
+        let data = inputs(
+            vec![with(json!(["email", "x509CertificateMultiFactor"]), false)],
+            vec![],
+        );
+        let row = &classify(&data)[0];
+        assert_eq!(row.class, CoverageClass::CoverageUnknown);
+        assert!(
+            row.reason.contains("x509CertificateMultiFactor"),
+            "{}",
+            row.reason
+        );
+        assert!(!row.reason.contains("email"), "{}", row.reason);
     }
 }

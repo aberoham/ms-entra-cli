@@ -31,7 +31,7 @@ pub enum EntraError {
     },
 
     #[error(
-        "{key:?} is not an exact display name or surname; the only person whose name starts with it is {candidate}. JSON and plain output accept only an exact name, so a near match cannot be mistaken for the person you meant. Pass that person's full address or object id, or their exact display name"
+        "{key:?} is not an exact display name or surname; the person the lookup would choose is {candidate}. JSON and plain output accept only an exact name, so a near match cannot be mistaken for the person you meant. Pass that person's full address or object id, or their exact display name"
     )]
     InexactName { key: String, candidate: String },
 

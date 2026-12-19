@@ -845,7 +845,8 @@ Examples:
         long_about = "\
 Find people whose display name, surname, primary email address or sign-in \
 name starts with the text given. Case is ignored. Unlike the other user \
-commands, several matches are listed, not refused.",
+commands, which accept a name only when they can choose one person, it lists \
+every match.",
         after_help = "\
 Examples:
   entra user search jane
@@ -2765,7 +2766,11 @@ async fn resolve_person_to(
     if named.matched == NameMatch::Prefix && output.format != OutputFormat::Table {
         return Err(EntraError::InexactName {
             key: key.to_owned(),
-            candidate: person_label(&named.user),
+            candidate: format!(
+                "{}{}",
+                person_label(&named.user),
+                crate::graph::set_aside_clause(&named.set_aside)
+            ),
         });
     }
     announce_name_match(stdout, stderr, key, &named, output.format)?;
@@ -6710,6 +6715,37 @@ mod tests {
             assert_eq!(person.graph_key, "00000000-0000-4000-8000-000000000071");
             assert_eq!(person.output.lookup.unwrap()["setAside"], 1);
         }
+
+        let server = licence_server().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({ "value": [twin, samantha()] })),
+            )
+            .mount(&server)
+            .await;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let Err(error) = resolve_person_to(
+            &graph_for(&server),
+            &json_output(false),
+            "Samantha J",
+            &mut stdout,
+            &mut stderr,
+        )
+        .await
+        else {
+            panic!("a prefix must be refused in JSON output");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("would choose is Samantha Jones"),
+            "{message}"
+        );
+        assert!(
+            message.contains("setting aside Samantha Jones Admin"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

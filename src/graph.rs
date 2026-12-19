@@ -38,8 +38,7 @@ const COMPANY_FIELDS: &[&str] = &[
     "companyName",
     "department",
 ];
-// How many matches a name lookup fetches, so an ambiguous name can be
-// reported with some of the people it matches.
+// How many of the people an ambiguous name matched its error lists.
 const NAME_MATCH_LIMIT: usize = 5;
 /// How many name matches are read before choosing among them. A choice needs
 /// every match, so one more is fetched, and a result that fills it is never

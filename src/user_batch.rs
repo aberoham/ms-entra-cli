@@ -148,7 +148,11 @@ async fn look_up(
     if named.matched == NameMatch::Prefix {
         return Err(EntraError::InexactName {
             key: key.to_owned(),
-            candidate: person_label(&named.user),
+            candidate: format!(
+                "{}{}",
+                person_label(&named.user),
+                crate::graph::set_aside_clause(&named.set_aside)
+            ),
         });
     }
     writeln!(
