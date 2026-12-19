@@ -3323,6 +3323,13 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path(
+                "/v1.0/domains/empty.example.test/federationConfiguration",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
                 "/v1.0/domains/refused.example.test/federationConfiguration",
             ))
             .respond_with(ResponseTemplate::new(403).set_body_json(json!({
@@ -3337,6 +3344,11 @@ mod tests {
             .unwrap_err();
         assert!(missing.is_not_found());
         assert_eq!(missing.metadata(), ("ResourceNotFound", 404));
+        assert!(graph
+            .domain_federation("empty.example.test")
+            .await
+            .unwrap()
+            .is_none());
         let settings = graph
             .domain_federation("fed.example.test")
             .await
