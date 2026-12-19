@@ -161,8 +161,10 @@ guests. A holder count measures assignment, not use.
 `mfa`, `domains` and `policy` run as one account too. "Not registered" is not
 "no MFA": users on a domain federated to another identity provider can
 complete MFA there without registering a method in Entra ID. Read `domains
-federation`, which shows whether Entra ID accepts the provider's MFA, before
-reporting registration gaps. The MFA registration report leaves out disabled accounts.
+federation` before reporting registration gaps. An unset MFA behaviour, or a
+federated domain with no settings returned, leaves Entra ID's handling of the
+provider's MFA undetermined, because Graph does not show the older
+`SupportsMfa` setting. The MFA registration report leaves out disabled accounts.
 `policy conditional-access` describes policies and does not evaluate them for
 a person.
 

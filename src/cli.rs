@@ -48,7 +48,7 @@ use crate::succession::fill_next_enabled_managers;
 
 /// Drops the spaces a paste often carries, so a pasted object id or address
 /// is still recognised as one rather than searched for as a name.
-fn person_key_arg(value: &str) -> std::result::Result<String, String> {
+pub(crate) fn person_key_arg(value: &str) -> std::result::Result<String, String> {
     Ok(value.trim().to_owned())
 }
 
@@ -4313,6 +4313,15 @@ mod tests {
             assert_eq!(key, id, "{command:?}");
             assert!(!is_name_key(key));
         }
+        let cli =
+            Cli::try_parse_from(["entra", "mfa", "registration", &format!(" {id}\t")]).unwrap();
+        let Command::Mfa(MfaArgs {
+            command: crate::mfa::MfaCommand::Registration(args),
+        }) = cli.command
+        else {
+            panic!("not an mfa command");
+        };
+        assert_eq!(args.key.as_deref(), Some(id));
     }
 
     fn user_list(args: &[&str]) -> UserList {

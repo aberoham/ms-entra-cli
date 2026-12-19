@@ -8,7 +8,7 @@ use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::error::Result;
+use crate::error::{EntraError, Result};
 use crate::graph::GraphClient;
 use crate::output::{
     columns, sanitize, write_pretty_json, write_rows, OutputFormat, OutputOptions,
@@ -263,25 +263,20 @@ impl ConditionalAccessPolicy {
     /// create. The grant summary is rebuilt from the marked strength name.
     pub fn wrap_untrusted(&self, id: &str) -> Self {
         let mut out = self.clone();
-        let mark = |value: &mut Value| {
-            if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
-                *value = Value::String(format!("[UNTRUSTED:{id}]{text}[/UNTRUSTED:{id}]"));
+        for path in WRAPPED_PATHS {
+            if let Some(Value::String(text)) = path
+                .iter()
+                .try_fold(&mut out.raw, |value, key| value.get_mut(*key))
+            {
+                if !text.is_empty() {
+                    *text = format!("[UNTRUSTED:{id}]{text}[/UNTRUSTED:{id}]");
+                }
             }
-        };
-        mark(&mut out.raw["displayName"]);
+        }
         out.display_name = out.raw["displayName"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        if let Some(strength) = out
-            .raw
-            .get_mut("grantControls")
-            .and_then(|controls| controls.get_mut("authenticationStrength"))
-            .filter(|strength| strength.is_object())
-        {
-            mark(&mut strength["displayName"]);
-            mark(&mut strength["description"]);
-        }
         out.grant = grant(&out.raw["grantControls"]).0;
         out
     }
@@ -301,6 +296,23 @@ impl ConditionalAccessPolicy {
     }
 }
 
+/// The free text in a policy object that `--wrap-untrusted` marks: its name,
+/// an authentication strength's name and description, which administrators
+/// can write, and the filter rules, which can compare against any string.
+const WRAPPED_PATHS: &[&[&str]] = &[
+    &["displayName"],
+    &["grantControls", "authenticationStrength", "displayName"],
+    &["grantControls", "authenticationStrength", "description"],
+    &["conditions", "applications", "applicationFilter", "rule"],
+    &["conditions", "devices", "deviceFilter", "rule"],
+    &[
+        "conditions",
+        "clientApplications",
+        "servicePrincipalFilter",
+        "rule",
+    ],
+];
+
 /// The Security Defaults switch, with Graph's whole object in `raw`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -312,9 +324,13 @@ pub struct SecurityDefaults {
 pub async fn conditional_access_policies(
     graph: &GraphClient,
 ) -> Result<Vec<ConditionalAccessPolicy>> {
-    let mut policies: Vec<ConditionalAccessPolicy> = graph
-        .conditional_access_policies()
-        .await?
+    let raw = graph.conditional_access_policies().await?;
+    if raw.iter().any(|policy| !policy.is_object()) {
+        return Err(EntraError::message(
+            "Graph returned a Conditional Access policy that is not a JSON object",
+        ));
+    }
+    let mut policies: Vec<ConditionalAccessPolicy> = raw
         .into_iter()
         .map(ConditionalAccessPolicy::from_graph)
         .collect();
@@ -524,6 +540,35 @@ mod tests {
             .unwrap()
             .starts_with("[UNTRUSTED:abc]"));
         assert!(wrapped.requires_mfa);
+    }
+
+    #[test]
+    fn wrapping_marks_filter_rules_and_adds_no_missing_fields() {
+        let mut filtered = policy();
+        filtered["conditions"]["applications"]["applicationFilter"] =
+            json!({"mode": "exclude", "rule": "x"});
+        filtered["conditions"]["devices"] =
+            json!({"deviceFilter": {"mode": "include", "rule": "y"}});
+        filtered["conditions"]["clientApplications"] =
+            json!({"servicePrincipalFilter": {"mode": "include", "rule": "z"}});
+        filtered["grantControls"]["authenticationStrength"] = json!({"displayName": "Strong"});
+        let wrapped = ConditionalAccessPolicy::from_graph(filtered).wrap_untrusted("abc");
+        let conditions = &wrapped.raw["conditions"];
+        for rule in [
+            &conditions["applications"]["applicationFilter"]["rule"],
+            &conditions["devices"]["deviceFilter"]["rule"],
+            &conditions["clientApplications"]["servicePrincipalFilter"]["rule"],
+        ] {
+            assert!(
+                rule.as_str().unwrap().starts_with("[UNTRUSTED:abc]"),
+                "{rule}"
+            );
+        }
+        let strength = &wrapped.raw["grantControls"]["authenticationStrength"];
+        assert!(strength.get("description").is_none());
+        let unnamed = ConditionalAccessPolicy::from_graph(json!({"id": "x"})).wrap_untrusted("abc");
+        assert!(unnamed.raw.get("displayName").is_none());
+        assert!(unnamed.raw.get("grantControls").is_none());
     }
 
     #[test]

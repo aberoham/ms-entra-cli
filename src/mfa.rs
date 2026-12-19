@@ -58,6 +58,7 @@ Examples:
 pub struct RegistrationArgs {
     #[arg(
         value_name = "UPN|EMAIL|ID|NAME",
+        value_parser = crate::cli::person_key_arg,
         help = "One person to show instead of the whole tenant",
         long_help = crate::cli::PERSON_LONG_HELP
     )]

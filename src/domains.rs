@@ -190,7 +190,11 @@ impl Federation {
 pub async fn federated_domains(graph: &GraphClient, domains: &[Domain]) -> Result<Vec<Federation>> {
     let mut rows = Vec::new();
     for domain in domains.iter().filter(|domain| domain.is_federated()) {
-        let raw = graph.domain_federation(&domain.id).await?;
+        let raw = match graph.domain_federation(&domain.id).await {
+            Ok(raw) => Some(raw),
+            Err(error) if error.is_not_found() => None,
+            Err(error) => return Err(error),
+        };
         rows.push(Federation::from_graph(&domain.id, raw));
     }
     Ok(rows)
@@ -218,11 +222,15 @@ pub async fn run_domains(
             domain: Some(domain),
         } => {
             let domain = domain.trim();
-            let raw = graph.domain_federation(domain).await?.ok_or_else(|| {
-                EntraError::message(format!(
-                    "Graph returned no federation settings for {:?}; 'entra domains list' shows whether it is federated",
-                    sanitize(domain)
-                ))
+            let raw = graph.domain_federation(domain).await.map_err(|error| {
+                if error.is_not_found() {
+                    error.context(format!(
+                        "Graph returned no federation settings for {:?}; 'entra domains list' shows whether it is federated",
+                        sanitize(domain)
+                    ))
+                } else {
+                    error
+                }
             })?;
             write_federation(
                 io::stdout(),
