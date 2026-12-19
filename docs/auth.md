@@ -591,7 +591,8 @@ fallback follow these rules:
   returns a typed permission or sign-in-activity role refusal, `entra` writes
   a `notice:` line to standard error and tries the remaining stored accounts
   in case-insensitive email order. Network, timeout and data errors never
-  switch accounts.
+  switch accounts. `user get --jsonl` is the exception: a batch uses one
+  account and stops on a refusal.
 - **Single-account commands:** `licences`, `reports`, `mfa`, `domains`,
   `policy`, `audit`, `whoami`, `auth status` and `auth refresh` use one
   selected account (the default or `--account`) and never fall back. When a
@@ -1018,7 +1019,7 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_COLOR` | `--color` | Accepts `auto`, `never` or `always`; output is not coloured |
 | `ENTRA_NO_WRITE` | `--no-write` | Refuses `audit query create`, the one command that creates anything in the tenant; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
 | `ENTRA_NO_INPUT` | `--no-input` | Rejects `auth login` and the `audit` commands, which ask for Touch ID, before they start; `auth refresh` stays available; does not suppress OS credential-store dialogs |
-| `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output and `audit records --jsonl`; deep records, several `user list` exports and `auth list` are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
+| `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output, `audit records --jsonl` and `user get --jsonl`; deep records, several `user list` exports and `auth list` are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
 | `ENTRA_CONFIG_DIR` | none | Override directory for `config.json` and `accounts/`; does not move OS keyring items or lock files (Windows `credentials.lock` and macOS audit lock files) |
 
 ## Microsoft references

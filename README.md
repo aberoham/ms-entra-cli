@@ -31,6 +31,8 @@ unified audit log query; `--no-write` refuses it.
 - A manager's direct reports: `entra user reports jane.doe@example.com`
 - Every email alias on a mailbox, with the primary address marked:
   `entra user get shared-inbox@example.com`
+- Many people at once, one JSON line each with the record or the error:
+  `entra user get --jsonl --stdin < addresses.txt`
 - Direct and nested group memberships: `entra user groups jane.doe@example.com`
 - A distribution list or other group, its addresses, members and owners:
   `entra group get sales-team@example.com`, `entra group members sales-team@example.com`
@@ -201,8 +203,8 @@ signed-in account first. If Graph returns a typed permission or role refusal,
 `entra` tries the other stored accounts in a fixed order and reports the switch
 on standard error. Network failures and ordinary lookup errors never cause a
 change of identity. `licences`, `reports`, `mfa`, `domains`, `policy` and
-`audit` commands use one account
-and do not switch. An explicit `--account` is strict:
+`audit` commands, and `user get --jsonl`, use one account and do not switch.
+An explicit `--account` is strict:
 
 ```bash
 entra --account alex.smith@login.example.test user get someone@example.com

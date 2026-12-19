@@ -18,3 +18,4 @@ pub mod policy;
 pub mod protected;
 pub mod secrets;
 pub mod succession;
+pub mod user_batch;

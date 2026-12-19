@@ -394,7 +394,9 @@ impl GraphClient {
                 Err(error) if error.is_permission() => {
                     Err(error.permission("search user email addresses"))
                 }
-                Err(error) if error.is_not_found() => Err(EntraError::UserNotFound {
+                // Only an empty search proves nobody holds the address; a
+                // failed search keeps its own error.
+                Err(EntraError::UserNotFound { .. }) => Err(EntraError::UserNotFound {
                     key: key.to_owned(),
                 }),
                 Err(error) => Err(error.context(format!(

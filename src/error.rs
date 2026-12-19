@@ -35,6 +35,9 @@ pub enum EntraError {
     )]
     InexactName { key: String, candidate: String },
 
+    #[error("not a valid person to look up: {reason}")]
+    InvalidKey { reason: String },
+
     #[error("graph returned {status} {code}: {message}")]
     Graph {
         status: u16,
@@ -471,6 +474,7 @@ impl EntraError {
             Self::AmbiguousUser { .. } => ("AmbiguousUser", 0),
             Self::AmbiguousGroup { .. } => ("AmbiguousGroup", 0),
             Self::InexactName { .. } => ("InexactNameMatch", 0),
+            Self::InvalidKey { .. } => ("InvalidKey", 0),
             Self::CredentialLockBusy { .. } => ("CredentialLockBusy", 0),
             Self::CredentialLockFailed { .. } => ("CredentialLockFailed", 0),
             Self::AuditScopeRefused { .. } => ("AuditScopeRefused", 0),
