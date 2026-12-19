@@ -92,7 +92,8 @@ entra auth login --browser --directory \
 
 For `user` and `group` commands, omit `--account` unless a particular identity is required.
 The default credential is tried first; a typed Graph permission or role refusal
-makes the tool try the other signed-in accounts. An ordinary default account
+makes the tool try the other signed-in accounts. `user get --jsonl` is the
+exception: a batch uses one account and stops on a refusal. An ordinary default account
 and a separate administrator identity can therefore coexist without making
 every lookup privileged. An explicit `--account` is strict, but may be any
 primary email, sign-in name or proxy alias that Graph reports for that stored
@@ -105,6 +106,9 @@ entra whoami                          Your own record
 entra user get <upn|email|id|name>    Full record, including every alias
 entra user get <upn|email|id|name> --sign-in-activity
                                       Focused sign-in timestamps and ages
+entra user get --jsonl [<key>...] [--stdin]
+                                      Several people: one JSON line per input,
+                                      {"input", "result"} or {"input", "error"}
 entra user manager <upn|email|id|name> Their direct manager (one level up)
 entra user reports <upn|email|id|name> Their direct reports (one level down only)
 entra user chain <upn|email|id|name> [--depth 10]
@@ -216,7 +220,7 @@ output. `--select` picks table and `--plain` columns by header name, such as
 `NAME,EMAIL`; it has no effect on `--json`. `--json`
 applies to every command, including `auth status`, whose envelope adds
 `"account"`, `"audit"` and `"expiresAt"` so you can check sign-in before a run. Set
-`--wrap-untrusted` with `--json` or `audit records --jsonl` when output feeds a
+`--wrap-untrusted` with `--json`, `audit records --jsonl` or `user get --jsonl` when output feeds a
 language model: display names and job titles are free text that people control
 (deep `user get` records, `user list` exports made with `--all`, `--group`,
 `--sign-in-activity` or `--manager`, `user get --sign-in-activity`, and

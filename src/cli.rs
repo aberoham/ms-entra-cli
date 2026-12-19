@@ -45,6 +45,7 @@ use crate::output::{
 use crate::policy::{run_policy, PolicyArgs};
 use crate::secrets::{CredentialLock, CredentialStore, KeyringStore};
 use crate::succession::fill_next_enabled_managers;
+use crate::user_batch::{collect_inputs, needs_sign_in, run_batch};
 
 /// Drops the spaces a paste often carries, so a pasted object id or address
 /// is still recognised as one rather than searched for as a name.
@@ -119,7 +120,8 @@ pub struct Cli {
         long,
         global = true,
         env = "ENTRA_JSON",
-        help = "Print JSON, as {\"results\": ..., \"count\": ...}"
+        help = "Print JSON, as {\"results\": ..., \"count\": ...}; add --results-only for the \
+results alone"
     )]
     json: bool,
     #[arg(
@@ -146,8 +148,9 @@ Signed-in account to use, by primary email, sign-in name or alias. \
 'entra auth list' shows the accounts.
 
 Without it, user and group commands start with the default account and retry \
-with each other signed-in account when one is refused. licences, reports, \
-mfa, domains and policy use the default account only. audit commands match --account exactly against a \
+with each other signed-in account when one is refused; 'user get --jsonl' does \
+not. licences, reports, mfa, domains and policy use the default account only. \
+audit commands match --account exactly against a \
 stored address, and without it use the default or the only stored account."
     )]
     account: Option<String>,
@@ -184,9 +187,12 @@ A name the output has no column for is an error that lists its columns.
 
 It has no effect on --json output, on the 'user chain' tree, on the \
 'user get' record and its --all or --group views, or on the 'group get' record. It does apply to the \
-'user get --sign-in-activity' table."
+'user get --sign-in-activity' table. 'audit records --jsonl' and 'user get --jsonl' refuse it."
     )]
     select: String,
+    /// Whether --select or ENTRA_SELECT was given, even as an empty value.
+    #[arg(skip)]
+    select_given: bool,
     #[arg(
         long,
         global = true,
@@ -225,9 +231,9 @@ It has no effect on --json output, on the 'user chain' tree, on the \
         global = true,
         env = "ENTRA_WRAP_UNTRUSTED",
         hide_short_help = true,
-        help = "With --json, or with 'audit records --jsonl', mark directory free text with untrusted-content markers",
+        help = "With --json, or with 'audit records --jsonl' or 'user get --jsonl', mark directory free text with untrusted-content markers",
         long_help = "\
-With --json, or with 'audit records --jsonl', wrap free text from the \
+With --json, or with 'audit records --jsonl' or 'user get --jsonl', wrap free text from the \
 directory, such as names, job titles and the text in audit records, in \
 [UNTRUSTED:<id>]...[/UNTRUSTED:<id>] markers that identify it as untrusted data, \
 for example before the output reaches an AI agent.
@@ -263,7 +269,7 @@ There is no command that walks the whole tree downwards. Use 'entra user list \
 from that.
 
 Without --account, a command refused for the default account is retried with \
-each other signed-in account.",
+each other signed-in account; 'user get --jsonl' is not.",
         after_help = "\
 Examples:
   entra user get jane.doe@example.com
@@ -717,13 +723,31 @@ primary address marked.
 --all and --group show the unmapped Graph attributes of the chosen attribute \
 groups instead; --all means every group except signinactivity. With --json or \
 --plain that record is printed as JSON without the {results, count} \
-envelope.",
+envelope.
+
+The summary record's --json output is wrapped in {\"results\": ..., \"count\": \
+...}, so read a field as .results.mail, or add --results-only to drop the \
+envelope.
+
+--jsonl looks up several people, given as arguments, one per line on \
+standard input with --stdin, or both. It writes one JSON line per input, in \
+order: {\"input\": ..., \"result\": <summary record>} or {\"input\": ..., \
+\"error\": {\"code\", \"status\", \"message\"}}. A name match adds \"lookup\"; \
+names must match a display name or surname exactly. An input that matches \
+nobody or several people gets an error line and the batch goes on; a \
+refusal or a network error stops it after the lines already written. The \
+exit code is 1 if any input failed. A batch runs under one account, the \
+default or --account, and takes at most 10,000 inputs.",
         after_help = "\
 Examples:
   entra user get jane.doe@example.com
   entra user get \"Jane Doe\"
+  entra user get jane.doe@example.com --json | jq -r .results.mail
+  entra user get jane.doe@example.com --json --results-only | jq -r .mail
   entra user get jane.doe@example.com --group addresses --json
-  entra user get jane.doe@example.com --sign-in-activity"
+  entra user get jane.doe@example.com --sign-in-activity
+  entra user get --jsonl a@example.com b@example.com
+  entra user get --jsonl --stdin < addresses.txt | jq -r '.result.mail // .error.message'"
     )]
     Get(UserGet),
     #[command(
@@ -1118,8 +1142,26 @@ impl DisabledManagerArgs {
 
 #[derive(Debug, Clone, Args)]
 struct UserGet {
-    #[arg(value_name = "UPN|EMAIL|ID|NAME", value_parser = person_key_arg, help = PERSON_HELP, long_help = PERSON_LONG_HELP)]
-    key: String,
+    #[arg(
+        value_name = "UPN|EMAIL|ID|NAME",
+        value_parser = person_key_arg,
+        required_unless_present = "stdin",
+        help = PERSON_HELP,
+        long_help = PERSON_LONG_HELP
+    )]
+    keys: Vec<String>,
+    #[arg(
+        long,
+        help = "Also read people to look up from standard input, one per line (needs --jsonl)"
+    )]
+    stdin: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["all", "groups", "sign_in_activity"],
+        help = "Write one JSON line per person, with the record or the error (needed for \
+several people or --stdin)"
+    )]
+    jsonl: bool,
     #[arg(
         long,
         help = "Show every attribute group except signinactivity, not the summary record"
@@ -1202,6 +1244,18 @@ pub async fn execute() -> i32 {
 
 async fn run(mut cli: Cli) -> Result<()> {
     validate_command(&cli.command, cli.json)?;
+    if let Command::User(UserArgs {
+        command: UserCommand::Get(get),
+    }) = &cli.command
+    {
+        let flags = OutputFlags {
+            json: cli.json,
+            plain: cli.plain,
+            select: cli.select_given || !cli.select.is_empty(),
+            results_only: cli.results_only,
+        };
+        check_batch_flags(get, flags)?;
+    }
     if !cli.json {
         if let Some(headers) = table_columns(&cli.command, cli.plain) {
             selected_indices(&cli.select, headers)?;
@@ -1238,6 +1292,27 @@ async fn run(mut cli: Cli) -> Result<()> {
             let graph = graph_client(&cli, store).await?;
             let user = graph.me().await?;
             write_users(io::stdout(), &output, &[user])
+        }
+        Command::User(UserArgs {
+            command: UserCommand::Get(get),
+        }) if get.jsonl => {
+            let stdin = get.stdin.then(|| io::stdin().lock());
+            let inputs = collect_inputs(&get.keys, stdin)?;
+            let graph = if needs_sign_in(&inputs) {
+                Some(graph_client(&cli, store).await?)
+            } else {
+                None
+            };
+            let explicit_account = cli.account.is_some();
+            run_batch(
+                graph.as_ref(),
+                &inputs,
+                cli.wrap_untrusted,
+                &mut io::stdout().lock(),
+                &mut io::stderr(),
+            )
+            .await
+            .map_err(|error| suggest_account_on_refusal(error, explicit_account))
         }
         Command::User(args) => {
             let command = DirectoryCommand::User(args.command);
@@ -1495,7 +1570,9 @@ fn validate_command(command: &Command, json: bool) -> Result<()> {
     let Command::User(UserArgs { command }) = command else {
         return Ok(());
     };
-    if let Some(key) = person_key(command) {
+    // A batch reports each bad input on its own line instead.
+    let batch = matches!(command, UserCommand::Get(get) if get.jsonl);
+    if let Some(key) = person_key(command).filter(|_| !batch) {
         if key.trim().is_empty() {
             return Err(EntraError::message(
                 "the person to look up is empty; pass an address, object id or name",
@@ -1516,6 +1593,41 @@ fn validate_command(command: &Command, json: bool) -> Result<()> {
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// The output flags `user get --jsonl` cannot be combined with. They are
+/// global, so Clap's per-command conflicts cannot refuse them.
+#[derive(Debug, Clone, Copy)]
+struct OutputFlags {
+    json: bool,
+    plain: bool,
+    select: bool,
+    results_only: bool,
+}
+
+/// Checks the batch flags of `user get` before sign-in: several people and
+/// `--stdin` need `--jsonl`, which replaces the other output formats.
+fn check_batch_flags(get: &UserGet, flags: OutputFlags) -> Result<()> {
+    if !get.jsonl {
+        if get.keys.len() > 1 || get.stdin {
+            return Err(EntraError::message(
+                "looking up several people, or reading them with --stdin, writes JSON Lines; add --jsonl",
+            ));
+        }
+        return Ok(());
+    }
+    let refused = [
+        (flags.json, "--json"),
+        (flags.plain, "--plain"),
+        (flags.select, "--select"),
+        (flags.results_only, "--results-only"),
+    ];
+    if let Some((_, flag)) = refused.iter().find(|(set, _)| *set) {
+        return Err(EntraError::message(format!(
+            "--jsonl writes its own format; leave out {flag}"
+        )));
     }
     Ok(())
 }
@@ -1579,7 +1691,7 @@ fn table_columns(command: &Command, plain: bool) -> Option<&'static [&'static st
 /// The person a user command looks up, for the commands that take one.
 fn person_key(command: &UserCommand) -> Option<&str> {
     match command {
-        UserCommand::Get(get) => Some(&get.key),
+        UserCommand::Get(get) => get.keys.first().map(String::as_str),
         UserCommand::Manager { key }
         | UserCommand::Reports { key }
         | UserCommand::Groups { key, .. }
@@ -2004,6 +2116,9 @@ async fn run_login(
 /// from `ENTRA_CLIENT_ID` or `ENTRA_AUDIT_CLIENT_ID` belongs to the other kind
 /// of sign-in and is ignored, but the same flag typed by hand is refused.
 fn record_flag_sources(cli: &mut Cli, matches: &ArgMatches) {
+    cli.select_given = matches
+        .value_source("select")
+        .is_some_and(|source| source != ValueSource::DefaultValue);
     let Command::Auth(AuthArgs {
         command: AuthCommand::Login(login),
     }) = &mut cli.command
@@ -2556,13 +2671,14 @@ async fn run_user_get(
     mut get: UserGet,
     allow_sign_in_activity_fallback: bool,
 ) -> Result<()> {
-    let person = resolve_person(graph, output, &get.key).await?;
+    let key = get.keys.first().cloned().unwrap_or_default();
+    let person = resolve_person(graph, output, &key).await?;
     let output = &person.output;
     let sign_in_activity_only = get.sign_in_activity && !get.all && get.groups.is_empty();
     if !(get.all || !get.groups.is_empty() || get.sign_in_activity) {
         let user = match person.user {
             Some(user) => user,
-            None => graph.get_user(&get.key).await?,
+            None => graph.get_user(&key).await?,
         };
         if output.format == OutputFormat::Json {
             return write_pretty_json(io::stdout(), &output.user_json_value(&user)?);
@@ -2590,9 +2706,9 @@ async fn run_user_get(
         Err(error) => return Err(error),
     };
     if sign_in_activity_only {
-        return write_sign_in_activity(io::stdout(), output, &get.key, &record, Utc::now());
+        return write_sign_in_activity(io::stdout(), output, &key, &record, Utc::now());
     }
-    write_deep_record(output, &get.key, &record)
+    write_deep_record(output, &key, &record)
 }
 
 /// The person a user command acts on.
@@ -4123,7 +4239,9 @@ mod tests {
     #[test]
     fn bare_sign_in_activity_requests_only_identity_and_activity() {
         let get = UserGet {
-            key: "person@example.test".into(),
+            keys: vec!["person@example.test".into()],
+            stdin: false,
+            jsonl: false,
             all: false,
             groups: Vec::new(),
             sign_in_activity: true,
@@ -5246,13 +5364,17 @@ mod tests {
     #[test]
     fn only_combined_sign_in_reads_may_degrade_after_all_accounts_refuse() {
         let focused = UserCommand::Get(UserGet {
-            key: "person@example.test".into(),
+            keys: vec!["person@example.test".into()],
+            stdin: false,
+            jsonl: false,
             all: false,
             groups: Vec::new(),
             sign_in_activity: true,
         });
         let full = UserCommand::Get(UserGet {
-            key: "person@example.test".into(),
+            keys: vec!["person@example.test".into()],
+            stdin: false,
+            jsonl: false,
             all: true,
             groups: Vec::new(),
             sign_in_activity: true,

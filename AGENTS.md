@@ -43,6 +43,8 @@ cargo build --release
 - `src/auth.rs` implements device-code and browser authorization-code login,
   refresh, account metadata and the compatibility format for existing tokens.
 - `src/secrets.rs` stores refresh tokens in the operating-system keyring.
+- `src/user_batch.rs` implements `user get --jsonl`: collecting the inputs
+  before sign-in, one JSON line per input, and which errors stop the batch.
 - `src/group.rs` implements the `group` commands (`get`, `members`, `owners`,
   `search`): key checks, the member and owner rows and their output.
 - `src/mfa.rs` implements `mfa registration`, the MFA registration report;
@@ -191,7 +193,8 @@ change of backend must update it.
 
 For user commands without `--account`, try the default authenticated account
 first and fall back to other stored identities only on typed authorization or
-role failures. `licences`, `reports`, `mfa`, `domains` and `policy` commands run under one
+role failures; `user get --jsonl` is the exception and never falls back.
+`licences`, `reports`, `mfa`, `domains` and `policy` commands run under one
 identity, the default or the explicit `--account`, and never fall back; a refusal under the
 default account names `--account`.
 Explicit `--account` is strict but resolves primary mail, UPN

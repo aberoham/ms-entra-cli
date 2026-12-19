@@ -163,7 +163,8 @@ identity.
 
 When `--account` is omitted, `user` and `group` commands try the default credential and then
 other stored credentials only for typed authorization failures. Supplying
-`--account` intentionally disables that fallback.
+`--account` intentionally disables that fallback, and `user get --jsonl`
+never uses it.
 
 ## Login succeeded as the wrong person
 

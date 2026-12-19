@@ -194,7 +194,7 @@ fn every_user_lookup_explains_the_keys_it_accepts() {
             .assert()
             .success()
             .stdout(predicate::str::is_match(
-                r"<UPN\|EMAIL\|ID\|NAME>\s+Sign-in name, email address or alias, object id, or name",
+                r"(<UPN\|EMAIL\|ID\|NAME>|\[UPN\|EMAIL\|ID\|NAME\]\.\.\.)\s+Sign-in name, email address or alias, object id, or name",
             )
             .unwrap())
             .stdout(predicate::str::contains("--wrap-untrusted").not());
@@ -912,6 +912,48 @@ fn mfa_domain_and_policy_arguments_are_checked_before_signing_in() {
 }
 
 #[test]
+fn user_get_batch_flags_are_checked_before_signing_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["a@example.test", "b@example.test"], "add --jsonl"),
+        (&["--stdin"], "add --jsonl"),
+        (
+            &["--jsonl", "a@example.test", "--plain"],
+            "leave out --plain",
+        ),
+        (
+            &["--jsonl", "a@example.test", "--select", "NAME"],
+            "leave out --select",
+        ),
+        (
+            &["--jsonl", "a@example.test", "--all"],
+            "cannot be used with",
+        ),
+        (
+            &["--jsonl", "a@example.test", "--select="],
+            "leave out --select",
+        ),
+        (&["--jsonl", "--stdin"], "no people to look up"),
+    ];
+    for (args, expected) in cases {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+        command
+            .env("ENTRA_CONFIG_DIR", temporary.path())
+            .env_remove("ENTRA_JSON")
+            .env_remove("ENTRA_PLAIN")
+            .env_remove("ENTRA_SELECT")
+            .env_remove("ENTRA_RESULTS_ONLY")
+            .args(["user", "get"])
+            .args(*args)
+            .write_stdin("\n  \n")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(*expected))
+            .stderr(predicate::str::contains("no authenticated accounts").not());
+    }
+}
+
+#[test]
 fn audit_login_refuses_the_domain_and_policy_flags() {
     for flag in ["--domains", "--policies"] {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
@@ -921,4 +963,46 @@ fn audit_login_refuses_the_domain_and_policy_flags() {
             .failure()
             .stderr(predicate::str::contains("cannot be used with"));
     }
+}
+
+#[test]
+fn user_get_jsonl_with_json_is_a_json_error() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args(["user", "get", "--jsonl", "a@example.test", "--json"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("leave out --json"))
+        .stdout(predicate::str::contains("no authenticated accounts").not());
+}
+
+#[test]
+fn user_get_jsonl_refuses_an_empty_entra_select_and_reports_invalid_keys_without_signing_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .env_remove("ENTRA_JSON")
+        .env_remove("ENTRA_PLAIN")
+        .env_remove("ENTRA_RESULTS_ONLY")
+        .env("ENTRA_SELECT", "")
+        .args(["user", "get", "--jsonl", "a@example.test"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("leave out --select"));
+
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .env_remove("ENTRA_JSON")
+        .env_remove("ENTRA_SELECT")
+        .env_remove("ENTRA_PLAIN")
+        .env_remove("ENTRA_RESULTS_ONLY")
+        .args(["user", "get", "--jsonl", " "])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("\"InvalidKey\""))
+        .stderr(predicate::str::contains("no authenticated accounts").not());
 }

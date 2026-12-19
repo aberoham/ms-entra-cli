@@ -455,6 +455,7 @@ page keeps its HTTP status and Graph code but not Graph's message, and
 ```text
 entra whoami
 entra user get <upn|email|id|name> [--all] [--group GROUP]... [--sign-in-activity]
+entra user get --jsonl [<upn|email|id|name>...] [--stdin]
 entra user manager <upn|email|id|name>
 entra user reports <upn|email|id|name>
 entra user chain <upn|email|id|name> [--depth 10]
@@ -491,6 +492,57 @@ name prefixes, so a short key cannot single out someone by an address such as
 If the name matches more than one person, the command fails with the code
 `AmbiguousUser` and lists up to five of them. It never picks one for you. For
 an audit or a leaver check, pass full addresses or object ids, not names.
+
+The summary record's `--json` output is wrapped in the `{results, count}`
+envelope, so read a field as `.results.mail`, or add `--results-only` to get
+the record alone:
+
+```bash
+entra user get jane.doe@example.com --json | jq -r .results.mail
+entra user get jane.doe@example.com --json --results-only | jq -r .mail
+```
+
+### Several people at once
+
+```bash
+entra user get --jsonl a@example.com b@example.com
+entra user get --jsonl --stdin < addresses.txt
+```
+
+`--jsonl` looks up each key given as an argument and, with `--stdin`, each
+non-blank line of standard input, in order, and writes one JSON line per
+input:
+
+```json
+{"input":"a@example.com","result":{"id":"...","displayName":"...","mail":"..."}}
+{"input":"b@example.com","error":{"code":"ResourceNotFound","status":404,"message":"..."}}
+```
+
+`result` is the summary record that `user get --json --results-only` prints.
+With `--wrap-untrusted`, an error line's `message` is wrapped whole, because
+it can quote the names of the people a key matched.
+A name follows the `--json` rules: it must match a display name or surname
+exactly, writes a `notice:` to standard error, and adds `lookup` to its line.
+An input that matches nobody (`ResourceNotFound`), several people
+(`AmbiguousUser`) or only a name prefix (`InexactNameMatch`), or that is not a
+valid key (`InvalidKey`), or that Graph rejects with HTTP 400 (such as a
+sign-in name starting with `$`), gets an error line that keeps Graph's code
+and status, and the batch goes on. Any other
+failure, such as a refusal or a network error, stops the batch: the lines
+already written are complete, and the error on standard error says which input
+it stopped at. Each line is flushed as it is written.
+
+The exit code is 0 when every input succeeded and 1 when any failed. Several
+keys and `--stdin` need `--jsonl`, and `--jsonl` cannot be combined with
+`--json`, `--plain`, `--select`, `--results-only`, `--all`, `--group` or
+`--sign-in-activity`; `ENTRA_JSON` counts as `--json`. A batch runs under one
+account, the default or `--account`, and does not move to another on a
+refusal. It takes at most 10,000 inputs and refuses a standard input line
+longer than 4,096 bytes before signing in. A batch in which every input is
+empty, too long or holds a control character writes its `InvalidKey` lines
+without signing in. `--wrap-untrusted` wraps each
+record's free text with one marker for the run and writes its notice to
+standard error.
 
 `user get` prints every alias and marks which is primary, which is how to establish
 whether two addresses are one mailbox or two. Mailbox addresses
@@ -791,7 +843,7 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 |---|---|
 | `--json` | Machine-readable output with an envelope |
 | `--plain` | Lists and tables as tab-separated values, no header row; the `user get` summary prints `Label: value` lines, `group get` prints labelled fields followed by an `Addresses:` section, `user get --all`/`--group` print JSON, `auth list` prints rows, and the other `auth` commands and `version` print sentences |
-| `--select COLUMN,COLUMN` | Show only these table or `--plain` columns, by header name such as `NAME,EMAIL`; a name with no matching column is an error; applies to `user get --sign-in-activity`, refused with `audit records --jsonl`, and has no effect on `--json`, the `user chain` tree, the `user get` record and its `--all`/`--group` views, or `group get` |
+| `--select COLUMN,COLUMN` | Show only these table or `--plain` columns, by header name such as `NAME,EMAIL`; a name with no matching column is an error; applies to `user get --sign-in-activity`, refused with `audit records --jsonl` and `user get --jsonl`, and has no effect on `--json`, the `user chain` tree, the `user get` record and its `--all`/`--group` views, or `group get` |
 | `--results-only` | Drop the JSON envelope, leaving the result value |
 | `--account ADDRESS` | Pin execution to a stored identity, selected by primary email, UPN or proxy address |
 | `--timeout N` | Request timeout in seconds; 0 means 60, and values above 600 are clamped to 600 |
@@ -799,7 +851,7 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 | `--color auto\|never\|always` | Accepted for compatibility; output is not coloured |
 | `--no-write` | Refuse any command that creates or changes anything in the tenant; today that is only `audit query create`, refused before sign-in |
 | `--no-input` | Fail rather than prompt; use in automation. Refuses `auth login` and the `audit` commands, which ask for Touch ID |
-| `--wrap-untrusted` | With `--json`, or with `audit records --jsonl`, mark directory free text as untrusted content |
+| `--wrap-untrusted` | With `--json`, or with `audit records --jsonl` or `user get --jsonl`, mark directory free text as untrusted content |
 
 Each has an `ENTRA_`-prefixed environment variable; see
 [auth.md](auth.md#environment-variables).
@@ -816,7 +868,8 @@ first. Only a typed Graph authorization failure causes `entra` to try another
 authenticated account. This is useful when a normal account handles ordinary
 lookups but a separately stored admin identity is required for sign-in
 activity. Diagnostics naming the rejected identity go to standard error,
-keeping JSON stdout valid. Explicit `--account` disables this fallback.
+keeping JSON stdout valid. Explicit `--account` disables this fallback, and
+`user get --jsonl` never uses it.
 
 `--wrap-untrusted` is worth setting whenever output feeds a language model.
 Display names and job titles are free text that people control, and a directory

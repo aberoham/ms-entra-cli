@@ -6,6 +6,8 @@
 - Add `entra domains list` and `entra domains federation`. `federation` shows each federated domain's issuer, protocol, sign-in host, prompt-login behaviour and `federatedIdpMfaBehavior`, which decides whether Entra ID accepts MFA done by the identity provider.
 - Add `entra policy conditional-access`, which summarises each Conditional Access policy's state, users, applications, client app types and grant controls, with `--state` and `--requires-mfa` filters, and `entra policy security-defaults`.
 - Add `--domains` (`Domain.Read.All` and `Domain-InternalFederation.Read.All`) and `--policies` (`Policy.Read.All`) to `auth login` and `auth refresh`; the setup script now includes all three. A refusal from these routes names the permission and a role that may read it, keeping Graph's code and status.
+- `entra user get --jsonl` looks up several people, given as arguments or one per line with `--stdin`, and writes one JSON line per input holding the record or the error, with the input string. An input that matches nobody or several people gets an error line and the batch goes on; a refusal or network error stops it after the complete lines already written. The exit code is 1 if any input failed.
+- The `--json` help and `user get --help` say that the summary record is under `.results`, and that `--results-only` drops the envelope.
 
 ## v0.8.0 - 2026-11-30
 
