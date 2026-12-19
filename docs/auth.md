@@ -54,15 +54,15 @@ that account.
 | `offline_access` | No | Every sign-in | Token renewal and `entra auth refresh` | Issue refresh tokens so you do not sign in again when the access token needs renewal |
 | `User.ReadBasic.All` | No | Every everyday sign-in | `entra user search`; basic `entra user get` | Read display name, given name, surname, mail, sign-in name, object ID and photo for all users |
 | `User.Read.All` | Yes | `--directory`, `--lifecycle`, `--groups`, `--licences`, `--reports` | `user manager`, `user reports`, `user chain`, `user groups`, `user list`, `user disabled-manager`, full `user get`, `--all`, `--group`, `group members` and `group owners` (to name people), `licences holders`, `reports copilot-usage` | Read all users' full profiles, manager relationships and direct reports |
-| `AuditLog.Read.All` | Yes | `--directory` | `--sign-in-activity` and `--group signinactivity` on `user get` and `user list`; `entra mfa registration` | Read directory audit and sign-in logs, including `signInActivity` and the authentication methods registration report |
+| `AuditLog.Read.All` | Yes | `--directory` | `--sign-in-activity` and `--group signinactivity` on `user get` and `user list`; `entra mfa registration`, `entra mfa coverage` | Read directory audit and sign-in logs, including `signInActivity` and the authentication methods registration report |
 | `User-LifeCycleInfo.Read.All` | Yes | `--lifecycle` | `employeeLeaveDateTime` in `--all` and `--group organisation` | Read users' lifecycle dates, including scheduled leave dates |
-| `GroupMember.Read.All` | Yes | `--groups` | `entra user groups`, `entra group` | Read all groups' basic properties and memberships |
+| `GroupMember.Read.All` | Yes | `--groups` | `entra user groups`, `entra group`, group targets in `entra mfa coverage` | Read all groups' basic properties and memberships |
 | `LicenseAssignment.Read.All` | Yes | `--licences` | `entra licences list`; licence names in `licences holders --sku` | Read subscribed stock-keeping units (SKUs) and user licence assignments |
 | `Reports.Read.All` | Yes | `--reports` | `entra reports copilot-usage`, `copilot-summary`, `copilot-trend` | Read Microsoft 365 usage reports, including per-user activity |
 | `ReportSettings.Read.All` | Yes | `--reports` | `entra reports settings` | Read tenant report settings, such as whether user names are concealed |
-| `Domain.Read.All` | Yes | `--domains` | `entra domains list`, `entra domains federation` | Read the tenant's domains and their properties |
-| `Domain-InternalFederation.Read.All` | Yes | `--domains` | `entra domains federation` | Read the federation settings of the tenant's federated domains |
-| `Policy.Read.All` | Yes | `--policies` | `entra policy conditional-access`, `entra policy security-defaults` | Read the tenant's policies, including Conditional Access and Security Defaults |
+| `Domain.Read.All` | Yes | `--domains` | `entra domains list`, `entra domains federation`, `entra mfa coverage` | Read the tenant's domains and their properties |
+| `Domain-InternalFederation.Read.All` | Yes | `--domains` | `entra domains federation`, `entra mfa coverage` | Read the federation settings of the tenant's federated domains |
+| `Policy.Read.All` | Yes | `--policies` | `entra policy conditional-access`, `entra policy security-defaults`, `entra mfa coverage` | Read the tenant's policies, including Conditional Access and Security Defaults |
 
 Note: Microsoft defines which permissions require administrator consent and
 what each scope allows. Tenant policies can also restrict user consent.
@@ -222,6 +222,16 @@ Global Reader or Hybrid Identity Administrator.
 reads `/policies/identitySecurityDefaultsEnforcementPolicy`. Both need
 `Policy.Read.All`; Microsoft lists Security Reader, Global Reader and
 Conditional Access Administrator among the roles that may read policies.
+
+`entra mfa coverage` needs all of the above. It also reads
+`/groups/{id}/transitiveMembers` for groups that policies target, which needs
+`GroupMember.Read.All` (`--groups`), and
+`/roleManagement/directory/roleAssignments` for targeted directory roles,
+which needs `RoleManagement.Read.Directory` and a role such as Directory
+Readers or Global Reader. Neither is required: without them, the users those
+policies target are reported as `coverage-unknown`. Add the second with
+`entra auth refresh --scope RoleManagement.Read.Directory`; it needs
+administrator consent, and the setup script does not request it.
 
 These routes refuse a missing permission and a missing role alike, with HTTP
 403, so `entra` names both, keeping Graph's code and status in the error.

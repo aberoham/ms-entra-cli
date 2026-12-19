@@ -48,6 +48,11 @@ cargo build --release
 - `src/group.rs` implements the `group` commands (`get`, `members`, `owners`,
   `search`): key checks, the member and owner rows and their output.
 - `src/mfa.rs` implements `mfa registration`, the MFA registration report;
+  `src/coverage.rs` implements `mfa coverage`, which joins that report,
+  domain federation, Security Defaults and Conditional Access policies per
+  user, resolving group and role targets through their members, and does not
+  claim to evaluate Conditional Access. Its rows are derived records with no
+  `raw`;
   `src/domains.rs` implements `domains list` and `domains federation`;
   `src/policy.rs` implements `policy conditional-access` and
   `policy security-defaults`. Each keeps Graph's whole object under `raw` in

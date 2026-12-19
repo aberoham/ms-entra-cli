@@ -234,6 +234,17 @@ pub mod columns {
         "PREFERRED",
         "UPDATED",
     ];
+    pub const MFA_COVERAGE: &[&str] = &[
+        "NAME",
+        "SIGN-IN NAME",
+        "TYPE",
+        "CLASS",
+        "DOMAIN",
+        "AUTHENTICATION",
+        "MFA BEHAVIOUR",
+        "POLICIES",
+        "NOTE",
+    ];
     pub const DOMAINS: &[&str] = &["DOMAIN", "VERIFIED", "DEFAULT", "AUTHENTICATION"];
     pub const DOMAIN_FEDERATION: &[&str] = &[
         "DOMAIN",
