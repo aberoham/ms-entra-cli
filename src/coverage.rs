@@ -480,9 +480,11 @@ fn fill_domain(row: &mut CoverageRow, user: &Registration, inputs: &CoverageInpu
     }
 }
 
-/// The `methodsRegistered` values that can satisfy an Entra ID MFA
-/// requirement. Email, security questions, app passwords and Temporary Access
-/// Passes cannot, and an unknown value is not counted.
+/// The `methodsRegistered` values counted as a registered MFA method. Email,
+/// security questions and app passwords cannot satisfy MFA. A Temporary
+/// Access Pass can, but it is a time-limited credential issued to get a user
+/// registered, so it is deliberately left out. An unknown value is not
+/// counted.
 const MFA_METHODS: &[&str] = &[
     "alternateMobilePhone",
     "fido2",

@@ -1,8 +1,8 @@
 //! Batch `user get`: several people in one command, written as JSON Lines,
 //! one line per input holding either the person's record or the error.
 //!
-//! An input that names nobody, several people, or a person only by a prefix
-//! of their name gets an error line and the batch goes on. Any other failure,
+//! An input that names nobody, several people with no clear choice, or a
+//! person only by a prefix of their name gets an error line and the batch goes on. Any other failure,
 //! such as a refusal, a network error or a Graph server error, stops the
 //! batch, because every later input would fail the same way; the lines
 //! already written stay complete.
@@ -553,5 +553,45 @@ mod tests {
             "{message}"
         );
         assert!(String::from_utf8(stderr).unwrap().contains("by exact name"));
+    }
+
+    #[tokio::test]
+    async fn a_chosen_name_counts_and_names_the_matches_set_aside() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [
+                {"id": ID, "displayName": "Alex Smith", "userPrincipalName": "a@example.test"},
+                {"id": "00000000-0000-4000-8000-000000000003",
+                 "displayName": "Alex Smith\u{202e} Admin\u{7}",
+                 "userPrincipalName": "a.admin@example.test"},
+                {"id": "00000000-0000-4000-8000-000000000004",
+                 "displayName": "Alex Smith Admin", "userPrincipalName": "b.admin@example.test"}
+            ]})))
+            .mount(&server)
+            .await;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let error = run_batch(
+            Some(&graph(&server)),
+            &["Alex Smith".to_owned()],
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        let stdout = String::from_utf8(stdout).unwrap();
+        let line: Value = serde_json::from_str(stdout.trim()).unwrap();
+        // The bidirectional override makes the first twin's name differ from
+        // "alex smith admin", so it is not set aside, and the exact name decides.
+        assert!(error.is_ok(), "{error:?}");
+        assert_eq!(line["result"]["id"], ID);
+        assert_eq!(line["lookup"]["setAside"], 2);
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.contains("setting aside"), "{stderr}");
+        assert!(stderr.contains("b.admin@example.test"), "{stderr}");
+        assert!(
+            !stderr.contains('\u{202e}') && !stderr.contains('\u{7}'),
+            "{stderr:?}"
+        );
     }
 }

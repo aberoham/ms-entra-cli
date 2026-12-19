@@ -247,15 +247,17 @@ ID. `entra` resolves address-shaped inputs over `mail`, `userPrincipalName` and
 to paste an object ID.
 
 A key with no `@` that is not an object ID is treated as a name, matched as a
-prefix of display name or surname (not mail, unlike `user search`). Exactly
-one match is required. With `--json` or `--plain` the key must equal that
+prefix of display name or surname (not mail, unlike `user search`). It must
+match one person, or several that the rule below chooses between. With `--json` or `--plain` the key must equal that
 person's display name or surname; a key that only starts it fails with
 `InexactNameMatch`, naming the person it would have matched. An exact match
 adds `"lookup": {"key", "matchedBy": "exactName", "id"}` to the JSON envelope.
 Table output also accepts a prefix match but opens with a `WARNING:` line.
 Of several matches, an administrator account named after another match
-("Alex Smith Admin" beside "Alex Smith") is set aside, then a single exact
-name is chosen, and the warning or notice names the matches set aside;
+("Alex Smith Admin" beside "Alex Smith") is set aside unless its surname is
+Admin; then the one person left, or a single exact name among those left, is
+chosen, provided no more than 25 people matched. The warning or notice names
+the matches set aside;
 `lookup` then also has `"setAside": <count>`. Anything else fails with
 `AmbiguousUser` and lists up to five candidates. For audits and leaver checks, use full addresses or object IDs:
 a leaver's name can match a current colleague with a similar name.
