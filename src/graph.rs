@@ -1015,17 +1015,14 @@ impl GraphClient {
         })
     }
 
-    /// Reads a domain's federation settings. Graph answers 404 when the
-    /// domain has none; that error is returned unchanged, so a caller can
-    /// treat it as "none" or report it with Graph's code and status.
-    pub async fn domain_federation(&self, domain: &str) -> Result<Value> {
+    /// Reads a domain's federation settings: `None` for an empty list.
+    /// Graph documents a 404 when the domain has none; that error is
+    /// returned unchanged, so a caller can treat it as "none" or report it
+    /// with Graph's code and status.
+    pub async fn domain_federation(&self, domain: &str) -> Result<Option<Value>> {
         let url = self.route_url(&["domains", domain, "federationConfiguration"])?;
         match self.get_all_pages::<Value>(url, None).await {
-            Ok(values) => values.into_iter().next().ok_or_else(|| {
-                EntraError::message(format!(
-                    "Graph returned an empty federation settings list for {domain:?}"
-                ))
-            }),
+            Ok(values) => Ok(values.into_iter().next()),
             Err(error) if error.is_not_found() => Err(error),
             Err(error) if error.is_permission() || error.metadata().1 == 403 => Err(error
                 .scoped_access(
@@ -3340,7 +3337,11 @@ mod tests {
             .unwrap_err();
         assert!(missing.is_not_found());
         assert_eq!(missing.metadata(), ("ResourceNotFound", 404));
-        let settings = graph.domain_federation("fed.example.test").await.unwrap();
+        let settings = graph
+            .domain_federation("fed.example.test")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             settings["federatedIdpMfaBehavior"],
             "rejectMfaByFederatedIdp"

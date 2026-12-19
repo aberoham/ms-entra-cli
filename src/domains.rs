@@ -191,7 +191,7 @@ pub async fn federated_domains(graph: &GraphClient, domains: &[Domain]) -> Resul
     let mut rows = Vec::new();
     for domain in domains.iter().filter(|domain| domain.is_federated()) {
         let raw = match graph.domain_federation(&domain.id).await {
-            Ok(raw) => Some(raw),
+            Ok(raw) => raw,
             Err(error) if error.is_not_found() => None,
             Err(error) => return Err(error),
         };
@@ -222,16 +222,23 @@ pub async fn run_domains(
             domain: Some(domain),
         } => {
             let domain = domain.trim();
-            let raw = graph.domain_federation(domain).await.map_err(|error| {
-                if error.is_not_found() {
-                    error.context(format!(
-                        "Graph returned no federation settings for {:?}; 'entra domains list' shows whether it is federated",
-                        sanitize(domain)
-                    ))
-                } else {
-                    error
-                }
-            })?;
+            let none_found = || {
+                format!(
+                    "Graph returned no federation settings for {:?}; 'entra domains list' shows whether it is federated",
+                    sanitize(domain)
+                )
+            };
+            let raw = graph
+                .domain_federation(domain)
+                .await
+                .map_err(|error| {
+                    if error.is_not_found() {
+                        error.context(none_found())
+                    } else {
+                        error
+                    }
+                })?
+                .ok_or_else(|| EntraError::message(none_found()))?;
             write_federation(
                 io::stdout(),
                 output,
