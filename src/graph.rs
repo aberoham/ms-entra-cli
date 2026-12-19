@@ -85,7 +85,9 @@ pub struct NamedUser {
 /// every match. First an administrator account named after another match,
 /// such as "Alex Smith Admin" beside "Alex Smith", is set aside, unless its
 /// surname is "Admin", which makes it a person. If one match is left, it is
-/// chosen; otherwise a single exact display name or surname among the rest
+/// chosen; otherwise a single exact display name among the rest. A surname
+/// alone never chooses, because "Lee" can be one person's surname and
+/// another's first name.
 /// is. Anything else is left ambiguous.
 fn choose_named(key: &str, found: &[User]) -> Option<usize> {
     let lowered: Vec<String> = found
@@ -106,7 +108,12 @@ fn choose_named(key: &str, found: &[User]) -> Option<usize> {
     }
     let exact: Vec<usize> = rest
         .into_iter()
-        .filter(|&index| name_match(key, &found[index]) == NameMatch::Exact)
+        .filter(|&index| {
+            found[index]
+                .display_name
+                .trim()
+                .eq_ignore_ascii_case(key.trim())
+        })
         .collect();
     match exact[..] {
         [only] => Some(only),
@@ -2015,7 +2022,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_admin_twin_or_a_single_exact_name_is_chosen_from_several_matches() {
-        let cases: [(&str, &[&str], Option<&str>); 7] = [
+        let cases: [(&str, &[&str], Option<&str>); 8] = [
             (
                 "Alex Smith",
                 &["Alex Smith", "Alex Smith Admin"],
@@ -2034,6 +2041,7 @@ mod tests {
                 None,
             ),
             ("Kim", &["Kim Admin", "Kim Park"], None),
+            ("Lee", &["Ann Lee|Lee", "Lee Chan"], None),
             ("Alex S", &["Alex Smith", "Alex Smith Admin|Admin"], None),
         ];
         for (key, names, expected) in cases {

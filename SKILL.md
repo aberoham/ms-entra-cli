@@ -255,7 +255,7 @@ adds `"lookup": {"key", "matchedBy": "exactName", "id"}` to the JSON envelope.
 Table output also accepts a prefix match but opens with a `WARNING:` line.
 Of several matches, an administrator account named after another match
 ("Alex Smith Admin" beside "Alex Smith") is set aside unless its surname is
-Admin; then the one person left, or a single exact name among those left, is
+Admin; then the one person left, or a single exact display name among those left, is
 chosen, provided no more than 25 people matched. The warning or notice names
 the matches set aside;
 `lookup` then also has `"setAside": <count>`. Anything else fails with

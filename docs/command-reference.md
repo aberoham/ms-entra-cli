@@ -570,7 +570,7 @@ If the name matches more than one person, an administrator account named
 after another match, such as "Alex Smith Admin" beside "Alex Smith", is set
 aside first, unless its surname is Admin. A choice is made only when no more
 than 25 people matched, so that every match was read. If one person is left, or exactly one of those left has the exact
-display name or surname, that person is chosen; the warning or notice names
+display name, that person is chosen (a surname alone never chooses); the warning or notice names
 the matches set aside, and `lookup` adds `"setAside"` with their count.
 Otherwise the command fails with the code `AmbiguousUser` and lists up to five
 of them. For

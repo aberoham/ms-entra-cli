@@ -242,7 +242,7 @@ display name or surname starts with it, or when the rule below chooses one. Tabl
 warning naming that person; `--json` and `--plain` accept only an exact name.
 When several people match, an administrator account named after another
 match ("Alex Smith Admin" beside "Alex Smith") is set aside unless its surname
-is Admin, then the one person left, or a single exact name among those left,
+is Admin, then the one person left, or a single exact display name among those left,
 is chosen, provided no more than 25 people matched; otherwise the command
 refuses with a list of candidates.
 

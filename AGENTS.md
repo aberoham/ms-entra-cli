@@ -152,7 +152,7 @@ refused before authentication, and a match without an object id is an error,
 not a skipped row. Of several matches, `choose_named` first sets aside an
 administrator account named after another match ("Alex Smith Admin" beside
 "Alex Smith") unless its surname is Admin, then chooses the one match left or
-a single exact display name or surname among those left. It chooses only when
+a single exact display name (not surname) among those left. It chooses only when
 the search read every match, up to `NAME_CHOICE_LIMIT`; anything else fails
 with `AmbiguousUser` and picks none. The warning or notice names
 the matches set aside, and `lookup` counts them as `setAside`. None is

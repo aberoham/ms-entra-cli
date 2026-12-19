@@ -70,7 +70,7 @@ matched against display names and surnames that start with it; case is \
 ignored. When several people match, an administrator account named after \
 another match, such as \"Alex Smith Admin\" beside \"Alex Smith\", is set \
 aside unless its surname is Admin. If one person is left, or exactly one of \
-those left has the exact display name or surname, that person is chosen, \
+those left has the exact display name, that person is chosen, \
 provided no more than 25 people matched. Otherwise the command fails instead \
 of choosing. Table output opens with a WARNING \
 line naming the person matched and any matches set aside. --json and --plain \
