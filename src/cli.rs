@@ -146,8 +146,8 @@ Signed-in account to use, by primary email, sign-in name or alias. \
 'entra auth list' shows the accounts.
 
 Without it, user and group commands start with the default account and retry \
-with each other signed-in account when one is refused. licences and reports use \
-the default account only. audit commands match --account exactly against a \
+with each other signed-in account when one is refused. licences, reports, \
+mfa, domains and policy use the default account only. audit commands match --account exactly against a \
 stored address, and without it use the default or the only stored account."
     )]
     account: Option<String>,

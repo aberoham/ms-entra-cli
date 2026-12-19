@@ -131,8 +131,11 @@ fn strings(value: &Value) -> Vec<String> {
 /// Summarises one side of a policy's user scope: the special values Graph
 /// puts in the user list (`All`, `None`, `GuestsOrExternalUsers`), then
 /// counts of named users, groups and roles, and the guest or external user
-/// selection if there is one.
-fn audience(users: &Value, side: &str) -> String {
+/// selection if there is one. Policies for workload identities keep their
+/// scope under `clientApplications` instead, so service principals are
+/// summarised the same way.
+fn audience(conditions: &Value, side: &str) -> String {
+    let users = &conditions["users"];
     let mut parts = Vec::new();
     let mut named = 0;
     for user in strings(&users[format!("{side}Users")]) {
@@ -153,6 +156,24 @@ fn audience(users: &Value, side: &str) -> String {
     }
     if users[format!("{side}GuestsOrExternalUsers")].is_object() {
         parts.push("guests or external users".to_owned());
+    }
+    let clients = &conditions["clientApplications"];
+    let mut principals = 0;
+    for principal in strings(&clients[format!("{side}ServicePrincipals")]) {
+        if principal == "ServicePrincipalsInMyTenant" {
+            parts.push(principal);
+        } else {
+            principals += 1;
+        }
+    }
+    if principals > 0 {
+        parts.push(format!("{principals} service principals"));
+    }
+    if clients["servicePrincipalFilter"]["mode"]
+        .as_str()
+        .is_some_and(|mode| mode.eq_ignore_ascii_case(side))
+    {
+        parts.push("service principals matching a filter".to_owned());
     }
     parts.join(", ")
 }
@@ -242,14 +263,13 @@ fn grant(controls: &Value) -> (String, bool) {
 impl ConditionalAccessPolicy {
     pub fn from_graph(raw: Value) -> Self {
         let conditions = &raw["conditions"];
-        let users = &conditions["users"];
         let (grant, requires_mfa) = grant(&raw["grantControls"]);
         Self {
             id: raw["id"].as_str().unwrap_or_default().to_owned(),
             display_name: raw["displayName"].as_str().unwrap_or_default().to_owned(),
             state: raw["state"].as_str().unwrap_or_default().to_owned(),
-            includes: audience(users, "include"),
-            excludes: audience(users, "exclude"),
+            includes: audience(conditions, "include"),
+            excludes: audience(conditions, "exclude"),
             applications: applications(conditions),
             client_app_types: strings(&conditions["clientAppTypes"]),
             grant,
@@ -569,6 +589,26 @@ mod tests {
         let unnamed = ConditionalAccessPolicy::from_graph(json!({"id": "x"})).wrap_untrusted("abc");
         assert!(unnamed.raw.get("displayName").is_none());
         assert!(unnamed.raw.get("grantControls").is_none());
+    }
+
+    #[test]
+    fn workload_identity_scope_is_shown_beside_users() {
+        let conditions = json!({
+            "users": {"includeUsers": ["None"]},
+            "clientApplications": {
+                "includeServicePrincipals": ["ServicePrincipalsInMyTenant"],
+                "excludeServicePrincipals": ["00000000-0000-4000-8000-000000000007"],
+                "servicePrincipalFilter": {"mode": "exclude", "rule": "x"}
+            }
+        });
+        assert_eq!(
+            audience(&conditions, "include"),
+            "None, ServicePrincipalsInMyTenant"
+        );
+        assert_eq!(
+            audience(&conditions, "exclude"),
+            "1 service principals, service principals matching a filter"
+        );
     }
 
     #[test]
