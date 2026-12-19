@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A name that matches several people now resolves when the choice is clear: an administrator account named after another match, such as "Alex Smith Admin" beside "Alex Smith", is set aside, and then a single exact display name or surname is chosen. This applies to every user command and to `user get --jsonl`. The warning or notice names the matches set aside, and the JSON `lookup` record adds `setAside` with their count. Other cases still fail with `AmbiguousUser`.
 - `mfa coverage` decides `registered` from the methods in `methodsRegistered` that can satisfy MFA, not from `isMfaRegistered`. A live tenant reported `isMfaRegistered` false for every member, including members with Authenticator, passkeys or Windows Hello, so all of them were classed as unregistered.
 
 ## v0.9.0 - 2026-12-19

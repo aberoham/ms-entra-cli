@@ -240,7 +240,9 @@ object ID, `entra` resolves an address-shaped key over `mail`,
 A bare name such as `entra user get Smith` also works when exactly one
 person's display name or surname starts with it. Table output opens with a
 warning naming that person; `--json` and `--plain` accept only an exact name.
-Several matches are refused with a list of candidates.
+When several people match, an administrator account named after another
+match ("Alex Smith Admin" beside "Alex Smith") is set aside, then a single
+exact name is chosen; otherwise the command refuses with a list of candidates.
 
 `entra user get` prints the full alias list and marks the primary. That is how
 to settle whether two addresses are one mailbox or two.

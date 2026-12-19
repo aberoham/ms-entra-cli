@@ -206,13 +206,13 @@ fn every_user_lookup_explains_the_keys_it_accepts() {
                 "sign-in name, primary email address or any of their aliases",
             ))
             .stdout(predicate::str::contains(
-                "display name or surname starts with it",
+                "display names and surnames that start with it",
             ))
             .stdout(predicate::str::contains(
                 "--json and --plain accept only an exact display name or surname",
             ))
             .stdout(predicate::str::contains(
-                "When several people match, the command fails instead of choosing",
+                "Otherwise the command fails instead of choosing",
             ))
             .stdout(predicate::str::contains("--wrap-untrusted"));
     }

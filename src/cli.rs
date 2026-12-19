@@ -65,13 +65,16 @@ address or any alias, object id, or name.
 An address matches a person's sign-in name, primary email address or any \
 of their aliases.
 
-Anything else that has no '@' and is not an object id is treated as a name. \
-It must match exactly one person whose display name or surname starts with \
-it; case is ignored. Table output opens with a WARNING line naming the person \
-matched. --json and --plain accept only an exact display name or surname \
-and print a notice on stderr. When --json prints the {results, count} \
-envelope, it also records the match there as \"lookup\". When several people \
-match, the command fails instead of choosing.";
+Anything else that has no '@' and is not an object id is treated as a name, \
+matched against display names and surnames that start with it; case is \
+ignored. When several people match, an administrator account named after \
+another match, such as \"Alex Smith Admin\" beside \"Alex Smith\", is set \
+aside, and then a single exact display name or surname is chosen. Otherwise \
+the command fails instead of choosing. Table output opens with a WARNING \
+line naming the person matched and any matches set aside. --json and --plain \
+accept only an exact display name or surname and print a notice on stderr. \
+When --json prints the {results, count} envelope, it also records the match \
+there as \"lookup\", with \"setAside\" counting the matches set aside.";
 
 /// Long help for `--group`, which lists the valid attribute group names.
 const ATTRIBUTE_GROUP_LONG_HELP: &str = "\
@@ -2771,6 +2774,9 @@ async fn resolve_person_to(
         },
         "id": named.user.id,
     }));
+    if !named.set_aside.is_empty() {
+        output.lookup.as_mut().unwrap()["setAside"] = json!(named.set_aside.len());
+    }
     Ok(Person {
         graph_key: named.user.id.clone(),
         user: Some(named.user),
@@ -2788,11 +2794,15 @@ fn announce_name_match(
     format: OutputFormat,
 ) -> Result<()> {
     let key = sanitize(key);
-    let person = person_label(&named.user);
+    let person = format!(
+        "{}{}",
+        person_label(&named.user),
+        crate::graph::set_aside_clause(&named.set_aside)
+    );
     match (format, named.matched) {
         (OutputFormat::Table, NameMatch::Prefix) => writeln!(
             stdout,
-            "WARNING: {key:?} is not an exact name. Showing the only person whose display name or surname starts with it: {person}.\nWARNING: If you meant someone else, or someone who has left, pass a full address or object id.\n"
+            "WARNING: {key:?} is not an exact name. Showing the person whose display name or surname starts with it: {person}.\nWARNING: If you meant someone else, or someone who has left, pass a full address or object id.\n"
         )?,
         (OutputFormat::Table, NameMatch::Exact) => writeln!(
             stdout,

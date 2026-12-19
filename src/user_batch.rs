@@ -153,11 +153,19 @@ async fn look_up(
     }
     writeln!(
         notices,
-        "notice: {:?} matched {} by exact name",
+        "notice: {:?} matched {} by exact name{}",
         sanitize(key),
-        person_label(&named.user)
+        person_label(&named.user),
+        crate::graph::set_aside_clause(&named.set_aside)
     )?;
-    let lookup = json!({"key": key, "matchedBy": "exactName", "id": named.user.id});
+    let mut lookup = json!({
+        "key": key,
+        "matchedBy": "exactName",
+        "id": named.user.id,
+    });
+    if !named.set_aside.is_empty() {
+        lookup["setAside"] = json!(named.set_aside.len());
+    }
     Ok(Found {
         user: named.user,
         lookup: Some(lookup),

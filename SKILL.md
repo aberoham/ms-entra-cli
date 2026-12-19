@@ -253,8 +253,11 @@ person's display name or surname; a key that only starts it fails with
 `InexactNameMatch`, naming the person it would have matched. An exact match
 adds `"lookup": {"key", "matchedBy": "exactName", "id"}` to the JSON envelope.
 Table output also accepts a prefix match but opens with a `WARNING:` line.
-More than one match fails with `AmbiguousUser` and lists up to five
-candidates. For audits and leaver checks, use full addresses or object IDs:
+Of several matches, an administrator account named after another match
+("Alex Smith Admin" beside "Alex Smith") is set aside, then a single exact
+name is chosen, and the warning or notice names the matches set aside;
+`lookup` then also has `"setAside": <count>`. Anything else fails with
+`AmbiguousUser` and lists up to five candidates. For audits and leaver checks, use full addresses or object IDs:
 a leaver's name can match a current colleague with a similar name.
 
 **`user get` is how you settle whether two addresses are one mailbox or two.**
