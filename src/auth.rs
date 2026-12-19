@@ -27,6 +27,9 @@ pub const SCOPE_USER_LIFECYCLE_READ_ALL: &str = "User-LifeCycleInfo.Read.All";
 pub const SCOPE_LICENSE_ASSIGNMENT_READ_ALL: &str = "LicenseAssignment.Read.All";
 pub const SCOPE_REPORTS_READ_ALL: &str = "Reports.Read.All";
 pub const SCOPE_REPORT_SETTINGS_READ_ALL: &str = "ReportSettings.Read.All";
+pub const SCOPE_DOMAIN_READ_ALL: &str = "Domain.Read.All";
+pub const SCOPE_DOMAIN_INTERNAL_FEDERATION_READ_ALL: &str = "Domain-InternalFederation.Read.All";
+pub const SCOPE_POLICY_READ_ALL: &str = "Policy.Read.All";
 pub const SCOPE_OFFLINE_ACCESS: &str = "offline_access";
 /// The one audit permission that returns eDiscovery audit records. Each
 /// single-service `AuditLogsQuery-*` permission creates queries that succeed
@@ -116,6 +119,21 @@ pub struct ScopeFlags {
     pub groups: bool,
     pub licences: bool,
     pub reports: bool,
+    pub domains: bool,
+    pub policies: bool,
+}
+
+impl ScopeFlags {
+    /// Whether any optional permission set was asked for.
+    pub fn any(self) -> bool {
+        self.directory
+            || self.lifecycle
+            || self.groups
+            || self.licences
+            || self.reports
+            || self.domains
+            || self.policies
+    }
 }
 
 /// The scopes a login or refresh asks for. `directory` adds full profiles and
@@ -123,10 +141,13 @@ pub struct ScopeFlags {
 /// date, which Graph returns empty rather than refusing when this permission
 /// is missing; `groups` adds full profiles and group memberships; `licences`
 /// adds full profiles and the tenant's subscribed licences; `reports` adds
-/// full profiles, Microsoft 365 usage reports and the report settings. All
-/// five need administrator consent. The last four stay outside `directory`
-/// because a login that asks for an unconsented permission fails outright,
-/// which would break `directory` wherever they have not been granted.
+/// full profiles, Microsoft 365 usage reports and the report settings;
+/// `domains` adds the tenant's domains and their federation settings;
+/// `policies` adds Conditional Access policies and the Security Defaults
+/// switch. All seven need administrator consent. The others stay outside
+/// `directory` because a login that asks for an unconsented permission fails
+/// outright, which would break `directory` wherever they have not been
+/// granted.
 pub fn requested_scopes(flags: ScopeFlags, extras: &[String]) -> Vec<String> {
     let mut base = if flags.directory {
         directory_scopes()
@@ -151,6 +172,18 @@ pub fn requested_scopes(flags: ScopeFlags, extras: &[String]) -> Vec<String> {
             ]
             .map(str::to_owned),
         );
+    }
+    if flags.domains {
+        base.extend(
+            [
+                SCOPE_DOMAIN_READ_ALL,
+                SCOPE_DOMAIN_INTERNAL_FEDERATION_READ_ALL,
+            ]
+            .map(str::to_owned),
+        );
+    }
+    if flags.policies {
+        base.push(SCOPE_POLICY_READ_ALL.to_owned());
     }
     merge_scopes(base, extras)
 }
@@ -1402,6 +1435,7 @@ mod tests {
                 groups: false,
                 licences: true,
                 reports: false,
+                ..ScopeFlags::default()
             },
             &[]
         )
@@ -1467,6 +1501,46 @@ mod tests {
     }
 
     #[test]
+    fn domain_and_policy_scopes_are_opt_in_and_need_no_full_profiles() {
+        assert_eq!(
+            requested_scopes(
+                ScopeFlags {
+                    domains: true,
+                    policies: true,
+                    ..ScopeFlags::default()
+                },
+                &[]
+            ),
+            vec![
+                "offline_access",
+                "User.Read",
+                "User.ReadBasic.All",
+                "Domain.Read.All",
+                "Domain-InternalFederation.Read.All",
+                "Policy.Read.All"
+            ]
+        );
+        let everything_else = ScopeFlags {
+            directory: true,
+            lifecycle: true,
+            groups: true,
+            licences: true,
+            reports: true,
+            ..ScopeFlags::default()
+        };
+        assert!(!everything_else.domains && !everything_else.policies);
+        assert!(!requested_scopes(everything_else, &[])
+            .iter()
+            .any(|scope| scope.starts_with("Domain") || scope.starts_with("Policy")));
+        assert!(!ScopeFlags::default().any());
+        assert!(ScopeFlags {
+            policies: true,
+            ..ScopeFlags::default()
+        }
+        .any());
+    }
+
+    #[test]
     fn licence_scope_is_opt_in_and_brings_full_profiles() {
         let everything_else = ScopeFlags {
             directory: true,
@@ -1474,6 +1548,7 @@ mod tests {
             groups: true,
             licences: false,
             reports: true,
+            ..ScopeFlags::default()
         };
         assert!(!requested_scopes(everything_else, &[])
             .iter()

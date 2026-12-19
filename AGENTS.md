@@ -45,6 +45,11 @@ cargo build --release
 - `src/secrets.rs` stores refresh tokens in the operating-system keyring.
 - `src/group.rs` implements the `group` commands (`get`, `members`, `owners`,
   `search`): key checks, the member and owner rows and their output.
+- `src/mfa.rs` implements `mfa registration`, the MFA registration report;
+  `src/domains.rs` implements `domains list` and `domains federation`;
+  `src/policy.rs` implements `policy conditional-access` and
+  `policy security-defaults`. Each keeps Graph's whole object under `raw` in
+  JSON, and runs under one identity with no account fallback.
 - `src/audit.rs` implements `audit query create`, `list` and `get`: argument
   checks, the create request body, reconciliation and `--wait`.
   `src/audit_record_types.rs` lists Graph's audit record types.
@@ -186,8 +191,8 @@ change of backend must update it.
 
 For user commands without `--account`, try the default authenticated account
 first and fall back to other stored identities only on typed authorization or
-role failures. `licences` and `reports` commands run under one identity, the
-default or the explicit `--account`, and never fall back; a refusal under the
+role failures. `licences`, `reports`, `mfa`, `domains` and `policy` commands run under one
+identity, the default or the explicit `--account`, and never fall back; a refusal under the
 default account names `--account`.
 Explicit `--account` is strict but resolves primary mail, UPN
 and proxy aliases against each stored identity's `/me` profile. Never switch an

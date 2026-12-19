@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Add `entra mfa registration`, which reads Microsoft's authentication methods registration report: per user, whether they registered a multifactor authentication (MFA) method in Entra ID, whether policy lets them use it, their methods and the system-preferred method. `--not-registered`, `--user-type member|guest` and `--admins` filter the tenant listing; a person's address, object id or name shows one row. It needs `AuditLog.Read.All` from `--directory`, a role such as Reports Reader and a Microsoft Entra ID P1 or P2 licence.
+- Add `entra domains list` and `entra domains federation`. `federation` shows each federated domain's issuer, protocol, sign-in host, prompt-login behaviour and `federatedIdpMfaBehavior`, which decides whether Entra ID accepts MFA done by the identity provider.
+- Add `entra policy conditional-access`, which summarises each Conditional Access policy's state, users, applications, client app types and grant controls, with `--state` and `--requires-mfa` filters, and `entra policy security-defaults`.
+- Add `--domains` (`Domain.Read.All` and `Domain-InternalFederation.Read.All`) and `--policies` (`Policy.Read.All`) to `auth login` and `auth refresh`; the setup script now includes all three. A refusal from these routes names the permission and a role that may read it, keeping Graph's code and status.
+
 ## v0.8.0 - 2026-11-30
 
 - Add `entra group get`, `members`, `owners` and `search`, which read groups and distribution lists. `user get` and `user search` cannot find a group, because they read only `/users`. `get` shows a group's kind, where it is managed, its description and every address it answers at. `members` marks each member direct, nested or unknown, and `--type` filters by kind. `owners` lists the owners Graph returns. `search` matches name, mail and alias prefixes and shows each group's object id.

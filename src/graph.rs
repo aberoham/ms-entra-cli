@@ -30,6 +30,7 @@ const SIGN_IN_ACTIVITY_PAGE_SIZE: &str = "500";
 const MANAGER_EXPANSION: &str = "manager($select=id,displayName,userPrincipalName,accountEnabled)";
 const SKU_FIELDS: &str = "skuId,skuPartNumber,consumedUnits,prepaidUnits";
 const BETA_FROM_V1: &str = "../beta/";
+const REGISTRATION_DETAILS: &str = "userRegistrationDetails";
 const COMPANY_FIELDS: &[&str] = &[
     "id",
     "displayName",
@@ -961,6 +962,95 @@ impl GraphClient {
         Ok(serde_json::from_value(body)?)
     }
 
+    /// Reads the MFA registration report for every enabled user, or for
+    /// those matching `filter`, which the caller builds from fixed text. The
+    /// report leaves out disabled accounts.
+    pub async fn registration_details(&self, filter: Option<&str>) -> Result<Vec<Value>> {
+        let mut url =
+            self.route_url(&["reports", "authenticationMethods", REGISTRATION_DETAILS])?;
+        if let Some(filter) = filter {
+            url.query_pairs_mut().append_pair("$filter", filter);
+        }
+        self.get_all_pages(url, None)
+            .await
+            .map_err(|error| registration_refusal(error, "reading the MFA registration report"))
+    }
+
+    /// Reads one user's row of the MFA registration report by object id.
+    /// Graph returns the row inside a `value` object.
+    pub async fn registration_detail(&self, id: &str) -> Result<Value> {
+        let url =
+            self.route_url(&["reports", "authenticationMethods", REGISTRATION_DETAILS, id])?;
+        let mut body: Value = self.get_json(url).await.map_err(|error| {
+            registration_refusal(error, "reading the user's MFA registration details")
+        })?;
+        if body["value"].is_object() {
+            body = body["value"].take();
+        }
+        if let Value::Object(fields) = &mut body {
+            fields.remove("@odata.context");
+        }
+        Ok(body)
+    }
+
+    /// Lists the tenant's domains.
+    pub async fn list_domains(&self) -> Result<Vec<Value>> {
+        let url = self.route_url(&["domains"])?;
+        self.get_all_pages(url, None).await.map_err(|error| {
+            if error.is_permission() || error.metadata().1 == 403 {
+                error.scoped_access(
+                    "list the tenant's domains",
+                    "Domain.Read.All",
+                    "--domains",
+                    "Directory Readers, Security Reader or Global Reader",
+                )
+            } else {
+                error.context("listing the tenant's domains")
+            }
+        })
+    }
+
+    /// Reads a domain's federation settings. Graph answers 404 when the
+    /// domain has none, which is `None` here.
+    pub async fn domain_federation(&self, domain: &str) -> Result<Option<Value>> {
+        let url = self.route_url(&["domains", domain, "federationConfiguration"])?;
+        match self.get_all_pages::<Value>(url, None).await {
+            Ok(mut values) => Ok(values.drain(..).next()),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) if error.is_permission() || error.metadata().1 == 403 => Err(error
+                .scoped_access(
+                    "read domain federation settings",
+                    "Domain-InternalFederation.Read.All",
+                    "--domains",
+                    "Security Reader, Global Reader or Hybrid Identity Administrator",
+                )),
+            Err(error) => {
+                Err(error.context(format!("reading the federation settings of {domain:?}")))
+            }
+        }
+    }
+
+    /// Lists the tenant's Conditional Access policies, in every state.
+    pub async fn conditional_access_policies(&self) -> Result<Vec<Value>> {
+        let url = self.route_url(&["identity", "conditionalAccess", "policies"])?;
+        self.get_all_pages(url, None)
+            .await
+            .map_err(|error| policy_refusal(error, "read Conditional Access policies"))
+    }
+
+    /// Reads the Security Defaults switch.
+    pub async fn security_defaults(&self) -> Result<Value> {
+        let url = self.route_url(&["policies", "identitySecurityDefaultsEnforcementPolicy"])?;
+        let mut body: Value = self
+            .get_json(url)
+            .await
+            .map_err(|error| policy_refusal(error, "read the Security Defaults setting"))?;
+        if let Value::Object(fields) = &mut body {
+            fields.remove("@odata.context");
+        }
+        Ok(body)
+    }
+
     /// Lists every user's sign-in name, company and department, for joining
     /// usage report rows to the directory.
     pub async fn list_user_companies(&self) -> Result<Vec<User>> {
@@ -1292,6 +1382,31 @@ impl GraphClient {
         Ok(url)
     }
 
+    /// A URL made of fixed segments and caller values, each sent as one
+    /// path segment. An empty, `.` or `..` segment would address another
+    /// route, so it is refused.
+    fn route_url(&self, segments: &[&str]) -> Result<Url> {
+        if let Some(bad) = segments
+            .iter()
+            .find(|segment| matches!(segment.trim(), "" | "." | ".."))
+        {
+            return Err(EntraError::message(format!(
+                "{bad:?} cannot be part of a Graph route"
+            )));
+        }
+        let mut url = self.base_url.clone();
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?;
+            path.pop_if_empty();
+            for segment in segments {
+                path.push(segment);
+            }
+        }
+        Ok(url)
+    }
+
     fn group_url(&self, key: &str) -> Result<Url> {
         if matches!(key.trim(), "" | "." | "..") {
             return Err(EntraError::GroupNotFound {
@@ -1493,6 +1608,34 @@ fn audit_refusal(error: EntraError, operation: &str) -> EntraError {
         ))
     } else {
         error.context(operation)
+    }
+}
+
+/// The registration report refuses a missing scope, role or licence with
+/// 403, so the status decides, as for usage reports.
+fn registration_refusal(error: EntraError, operation: &str) -> EntraError {
+    if error.is_permission() || error.metadata().1 == 403 {
+        error.scoped_access(
+            "read the MFA registration report",
+            "AuditLog.Read.All",
+            "--directory",
+            "Reports Reader, Security Reader or Global Reader (the report also needs a Microsoft Entra ID P1 or P2 licence)",
+        )
+    } else {
+        error.context(operation)
+    }
+}
+
+fn policy_refusal(error: EntraError, action: &'static str) -> EntraError {
+    if error.is_permission() || error.metadata().1 == 403 {
+        error.scoped_access(
+            action,
+            "Policy.Read.All",
+            "--policies",
+            "Security Reader, Global Reader or Conditional Access Administrator",
+        )
+    } else {
+        error.context(format!("trying to {action}"))
     }
 }
 
@@ -3071,5 +3214,157 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_registration_report_sends_the_fixed_filter_and_unwraps_one_row() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/v1.0/reports/authenticationMethods/userRegistrationDetails",
+            ))
+            .and(query_param("$filter", "isMfaRegistered eq false"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [{"id": "00000000-0000-4000-8000-000000000001", "isMfaRegistered": false}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/v1.0/reports/authenticationMethods/userRegistrationDetails/00000000-0000-4000-8000-000000000001",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#x",
+                "value": {"id": "00000000-0000-4000-8000-000000000001", "isMfaRegistered": true}
+            })))
+            .mount(&server)
+            .await;
+        let graph = client(&server).await;
+        let rows = graph
+            .registration_details(Some("isMfaRegistered eq false"))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = graph
+            .registration_detail("00000000-0000-4000-8000-000000000001")
+            .await
+            .unwrap();
+        assert_eq!(row["isMfaRegistered"], true);
+        assert!(row.get("@odata.context").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_registration_report_names_the_scope_role_and_licence() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/v1.0/reports/authenticationMethods/userRegistrationDetails",
+            ))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {"code": "Authentication_RequestFromNonPremiumTenantOrB2CTenant", "message": "no"}
+            })))
+            .mount(&server)
+            .await;
+        let error = client(&server)
+            .await
+            .registration_details(None)
+            .await
+            .unwrap_err();
+        assert!(error.is_authorization_failure(), "{error}");
+        assert_eq!(
+            error.metadata(),
+            ("Authentication_RequestFromNonPremiumTenantOrB2CTenant", 403)
+        );
+        let message = error.to_string();
+        assert!(message.contains("AuditLog.Read.All"), "{message}");
+        assert!(message.contains("Reports Reader"), "{message}");
+        assert!(message.contains("P1 or P2"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_domain_without_federation_settings_is_none_not_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/v1.0/domains/managed.example.test/federationConfiguration",
+            ))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "error": {"code": "Request_ResourceNotFound", "message": "none"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/v1.0/domains/fed.example.test/federationConfiguration",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [{"federatedIdpMfaBehavior": "rejectMfaByFederatedIdp"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/v1.0/domains/refused.example.test/federationConfiguration",
+            ))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {"code": "Authorization_RequestDenied", "message": "no"}
+            })))
+            .mount(&server)
+            .await;
+        let graph = client(&server).await;
+        assert!(graph
+            .domain_federation("managed.example.test")
+            .await
+            .unwrap()
+            .is_none());
+        let settings = graph
+            .domain_federation("fed.example.test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settings["federatedIdpMfaBehavior"],
+            "rejectMfaByFederatedIdp"
+        );
+        let error = graph
+            .domain_federation("refused.example.test")
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Domain-InternalFederation.Read.All"));
+        assert!(error.to_string().contains("--domains"));
+        for bad in ["", "..", "."] {
+            assert!(graph.domain_federation(bad).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_reads_use_their_routes_and_name_policy_read_all_on_refusal() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/identity/conditionalAccess/policies"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [{"id": "00000000-0000-4000-8000-000000000001", "state": "enabled"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/v1.0/policies/identitySecurityDefaultsEnforcementPolicy",
+            ))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {"code": "AccessDenied", "message": "no"}
+            })))
+            .mount(&server)
+            .await;
+        let graph = client(&server).await;
+        assert_eq!(graph.conditional_access_policies().await.unwrap().len(), 1);
+        let error = graph.security_defaults().await.unwrap_err();
+        assert!(error.is_permission(), "{error}");
+        assert!(error.to_string().contains("Policy.Read.All"));
+        assert!(error.to_string().contains("--policies"));
+        assert_eq!(error.metadata(), ("AccessDenied", 403));
     }
 }

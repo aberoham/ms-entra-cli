@@ -42,10 +42,15 @@ For the `reports` commands, add `--reports`; if the token already holds
 signed-in account also needs a role such as Reports
 Reader or AI Administrator. Global Reader cannot read the per-person
 `copilot-usage` report.
+For `mfa registration`, the token needs `AuditLog.Read.All` from
+`--directory`, the account a role such as Reports Reader, Security Reader or
+Global Reader, and the tenant a Microsoft Entra ID P1 or P2 licence. For the
+`domains` commands, add `--domains`, and for the `policy` commands,
+`--policies`; each also needs a role such as Security Reader or Global Reader.
 
 If login succeeds and the error persists, consent was never granted, except
-for the licence and report reads, where a missing role gives the same
-refusal. See
+for the licence, report, MFA registration, domain and policy reads, where a
+missing role gives the same refusal. See
 [auth.md](auth.md#check-that-consent-was-granted).
 
 ## Sign-in fails with an `AADSTS` code

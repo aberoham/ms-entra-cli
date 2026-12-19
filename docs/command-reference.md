@@ -29,6 +29,10 @@ which `--no-write` refuses; see [Audit log queries](#audit-log-queries).
 | `entra licences holders` | `User.Read.All`; a licence name in `--sku` also needs what `licences list` needs |
 | `entra reports copilot-*` | `Reports.Read.All`, and a role such as Reports Reader or AI Administrator (Global Reader cannot read per-person rows); `copilot-usage` also needs `User.Read.All` |
 | `entra reports settings` | `ReportSettings.Read.All`, and a role as for `copilot-*` |
+| `entra mfa registration` | `AuditLog.Read.All`, a role such as Reports Reader, Security Reader or Global Reader, and a Microsoft Entra ID P1 or P2 licence; naming one person by address also reads their profile |
+| `entra domains list` | `Domain.Read.All`, and a role such as Directory Readers or Global Reader |
+| `entra domains federation` | `Domain.Read.All` and `Domain-InternalFederation.Read.All`, and a role such as Security Reader or Global Reader |
+| `entra policy conditional-access`, `security-defaults` | `Policy.Read.All`, and a role such as Security Reader or Global Reader |
 | `entra audit query *`, `entra audit records` | The audit sign-in (`entra auth login --audit`) with `AuditLogsQuery.Read.All`; the account may also need the Audit Logs or View-Only Audit Logs role in Microsoft Purview |
 | `entra auth *` | none beyond sign-in |
 | `entra version` | none |
@@ -38,9 +42,9 @@ See [auth.md](auth.md) for which fields fall on each side of that line.
 ## Auth
 
 ```text
-entra auth login [--client-id ID] [--browser] [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--tenant-id ID] [--scope SCOPE]...
+entra auth login [--client-id ID] [--browser] [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--tenant-id ID] [--scope SCOPE]...
 entra auth login --audit [--audit-client-id ID] [--tenant-id ID] [--browser]
-entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--scope SCOPE]...
+entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--scope SCOPE]...
 entra auth logout [ACCOUNT] [--audit]
 entra auth list
 entra auth status
@@ -68,6 +72,9 @@ licence name in `licences holders --sku` need.
 `reports` commands need.
 Each of `--lifecycle`, `--groups`, `--licences` and `--reports` also requests
 `User.Read.All`.
+`--domains` requests `Domain.Read.All` and `Domain-InternalFederation.Read.All`,
+which the `domains` commands need, and `--policies` requests `Policy.Read.All`,
+which the `policy` commands need. Neither requests `User.Read.All`.
 `auth refresh` silently redeems the selected account's stored refresh token.
 It only ever adds scopes: with no flags it keeps the stored scope set, and
 flags add their scopes to that set once the matching consent has been granted.
@@ -205,6 +212,88 @@ The report routes are read from Graph's beta endpoint, because v1.0 serves
 them only as comma-separated values (CSV). Like `licences`, `reports` commands
 run as one account and
 do not move to another on a refusal.
+
+## MFA registration
+
+```text
+entra mfa registration [--not-registered] [--user-type member|guest] [--admins]
+entra mfa registration <upn|email|id|name>
+```
+
+This reads Microsoft's authentication methods registration report: one row
+per enabled user, with name, sign-in name, user type, whether they hold an
+administrator role, whether they registered a multifactor authentication
+(MFA) method in Entra ID (`REGISTERED`), whether policy lets them use it
+(`CAPABLE`), the methods they registered, the method the system prefers and
+when Microsoft last updated the row. Rows are ordered by sign-in name.
+
+Not registered does not mean a person signs in without MFA. Users on a domain
+federated to another identity provider can complete MFA there and never
+register a method in Entra ID; `entra domains federation` shows whether Entra
+ID accepts that MFA.
+
+`--not-registered` is sent to Graph as a filter. `--user-type` and `--admins`
+are applied after the report is read, because Graph does not document them as
+filters. The filters cannot be combined with one person. The report leaves out
+disabled accounts, and Microsoft updates it within about 36 hours, so a person
+it has no row for gets an error saying so.
+
+A name is resolved as in `user get`. `--json` keeps Graph's whole object for
+each row under `raw`.
+
+## Domains and federation
+
+```text
+entra domains list
+entra domains federation [DOMAIN]
+```
+
+`domains list` shows each domain, whether it is verified, whether it is the
+default, and its authentication type: `Managed` domains sign in to Entra ID
+directly, `Federated` ones through another identity provider.
+
+`domains federation` reads the federation settings of every federated domain,
+or of the one named. Each row shows the identity provider's issuer, the
+preferred protocol, the host of the passive sign-in address, the prompt-login
+behaviour and `federatedIdpMfaBehavior`:
+
+| Value | Entra ID's handling of the provider's MFA |
+|---|---|
+| `acceptIfMfaDoneByFederatedIdp` | Accepted; if the provider did none, Entra ID asks for its own |
+| `enforceMfaByFederatedIdp` | Accepted; if the provider did none, the user is sent back to the provider |
+| `rejectMfaByFederatedIdp` | Never accepted; Entra ID always asks for its own MFA |
+| `(unset)` | Entra ID follows the older `SupportsMfa` setting, which Graph does not show; with neither set it accepts the provider's MFA |
+
+A federated domain for which Graph returns no settings, such as a subdomain
+federated through its root domain, is listed with empty fields; naming such a
+domain is an error. `--json` keeps Graph's whole object under `raw`, which is
+`null` when Graph returned none.
+
+## Conditional Access and Security Defaults
+
+```text
+entra policy conditional-access [--state enabled|disabled|report-only] [--requires-mfa]
+entra policy security-defaults
+```
+
+`policy conditional-access` lists every Conditional Access policy by name,
+with its state, whom it includes and excludes, the applications it targets,
+the client app types and its grant controls. `INCLUDES` and `EXCLUDES` show
+`All`, `None` or `GuestsOrExternalUsers` as Graph stores them, then counts of
+named users, groups and roles. `GRANT` joins the controls with the policy's
+`AND` or `OR`, naming an authentication strength by its display name.
+
+`--requires-mfa` keeps policies whose grant controls include `mfa`, or an
+authentication strength whose `requirementsSatisfied` is `mfa`. A policy that
+joins MFA to another control with `OR` can be met without MFA. The listing
+describes policies; it does not evaluate them for a person, which the
+Conditional Access What If tool in the Entra admin center does. `--json` keeps
+each policy's whole Graph object under `raw`.
+
+`policy security-defaults` shows whether Security Defaults is enabled.
+
+Like `licences`, the `mfa`, `domains` and `policy` commands run as one account
+and do not move to another on a refusal.
 
 ## Audit log queries
 

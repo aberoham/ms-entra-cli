@@ -38,6 +38,11 @@ unified audit log query; `--no-write` refuses it.
   `entra licences holders --sku SPE_E5`
 - Microsoft 365 Copilot use per person or per company:
   `entra reports copilot-usage --by-company`
+- Who has not registered a multifactor authentication (MFA) method in Entra
+  ID, which domains are federated and whether Entra ID accepts their MFA, and
+  which Conditional Access policies require MFA:
+  `entra mfa registration --not-registered`, `entra domains federation`,
+  `entra policy conditional-access --requires-mfa`
 - Microsoft 365 unified audit log queries and records (signed macOS release,
   behind Touch ID): `entra audit query create --days 7 --preset ediscovery`,
   `entra audit records <query-id>`
@@ -184,13 +189,19 @@ Directory Readers on the signed-in account; a SKU id needs only
 (`copilot-usage` also needs `User.Read.All` to match people to the directory),
 and `reports settings` needs `ReportSettings.Read.All`. `--reports` requests
 all three. Each also needs a role such as Reports Reader on the signed-in
-account.
+account. `mfa registration` needs `AuditLog.Read.All` from `--directory`, a
+role such as Reports Reader and a P1 or P2 licence. The `domains` commands
+need `Domain.Read.All` and `Domain-InternalFederation.Read.All`, which
+`--domains` requests, and the `policy` commands need `Policy.Read.All`, which
+`--policies` requests; each needs a role such as Security Reader or Global
+Reader.
 
 When `--account` is omitted, `user` and `group` commands try the default
 signed-in account first. If Graph returns a typed permission or role refusal,
 `entra` tries the other stored accounts in a fixed order and reports the switch
 on standard error. Network failures and ordinary lookup errors never cause a
-change of identity. `licences`, `reports` and `audit` commands use one account
+change of identity. `licences`, `reports`, `mfa`, `domains`, `policy` and
+`audit` commands use one account
 and do not switch. An explicit `--account` is strict:
 
 ```bash
