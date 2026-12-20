@@ -61,7 +61,8 @@ settings, Security Defaults and Conditional Access policies into one row per \
 enabled user, with a class saying whether and why the user can sign in \
 without MFA:
 
-  registered                        an MFA method is registered in Entra ID; \
+  registered                        methodsRegistered holds a method that can \
+satisfy MFA, such as Authenticator, a passkey, Windows Hello or a phone; \
 policies are not checked for these users
   federated-idp-mfa                 Security Defaults or a policy requires \
 MFA, and the federated domain's federatedIdpMfaBehavior accepts the \

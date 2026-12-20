@@ -73,7 +73,10 @@ common ones for this tool:
 ## `"..." matches more than one directory user`
 
 A key with no `@` that is not an object id is looked up as a name, and more
-than one person's display name or surname starts with it. The JSON error code
+than one person's display name or surname starts with it. An administrator
+twin such as "Alex Smith Admin" beside "Alex Smith" is set aside, and the one
+person left, or a single exact display name among those left, is chosen, so this error
+means several people remained, or more than 25 matched. The JSON error code
 is `AmbiguousUser`. The message lists up to five of the matches. Run
 `entra user search <key>`, adding `-n` for more than 25 results, then pass the
 full address or object id of the person you mean.

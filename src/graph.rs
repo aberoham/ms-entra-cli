@@ -38,9 +38,12 @@ const COMPANY_FIELDS: &[&str] = &[
     "companyName",
     "department",
 ];
-// How many matches a name lookup fetches, so an ambiguous name can be
-// reported with some of the people it matches.
+// How many of the people an ambiguous name matched its error lists.
 const NAME_MATCH_LIMIT: usize = 5;
+/// How many name matches are read before choosing among them. A choice needs
+/// every match, so one more is fetched, and a result that fills it is never
+/// chosen from.
+const NAME_CHOICE_LIMIT: usize = 25;
 
 /// Whether `key` can only be a person's name. Graph's `/users/{key}` route
 /// accepts an object id or a sign-in name, and every sign-in name contains
@@ -74,10 +77,62 @@ pub enum NameMatch {
 pub struct NamedUser {
     pub user: User,
     pub matched: NameMatch,
+    /// The other people the name matched, set aside by `choose_named`.
+    pub set_aside: Vec<String>,
+}
+
+/// Picks one of several people a name matched, or none; `found` must hold
+/// every match. First an administrator account named after another match,
+/// such as "Alex Smith Admin" beside "Alex Smith", is set aside, unless its
+/// surname is "Admin", which makes it a person. If one match is left, it is
+/// chosen; otherwise a single exact display name among the rest. A surname
+/// alone never chooses, because "Lee" can be one person's surname and
+/// another's first name.
+/// is. Anything else is left ambiguous.
+fn choose_named(key: &str, found: &[User]) -> Option<usize> {
+    let lowered: Vec<String> = found
+        .iter()
+        .map(|user| user.display_name.trim().to_lowercase())
+        .collect();
+    let is_admin_twin = |index: usize| {
+        !found[index].surname.trim().eq_ignore_ascii_case("admin")
+            && lowered[index]
+                .strip_suffix(" admin")
+                .is_some_and(|base| lowered.iter().any(|name| name == base))
+    };
+    let rest: Vec<usize> = (0..found.len())
+        .filter(|&index| !is_admin_twin(index))
+        .collect();
+    if let [only] = rest[..] {
+        return Some(only);
+    }
+    let exact: Vec<usize> = rest
+        .into_iter()
+        .filter(|&index| {
+            found[index]
+                .display_name
+                .trim()
+                .eq_ignore_ascii_case(key.trim())
+        })
+        .collect();
+    match exact[..] {
+        [only] => Some(only),
+        _ => None,
+    }
 }
 
 /// A person as `Name <sign-in name>`, sanitised because it ends up in error
 /// messages that reach both the terminal and JSON.
+/// The clause a name-match warning or notice adds when other matches were
+/// set aside, or an empty string. The labels are already sanitised.
+pub fn set_aside_clause(set_aside: &[String]) -> String {
+    if set_aside.is_empty() {
+        String::new()
+    } else {
+        format!(", setting aside {}", set_aside.join(", "))
+    }
+}
+
 pub fn person_label(user: &User) -> String {
     format!(
         "{} <{}>",
@@ -783,33 +838,45 @@ impl GraphClient {
     /// Finds the one person a name refers to, by a prefix match on display
     /// name and surname only: a mail or sign-in prefix such as `ann` for
     /// `announcements@` could otherwise single out someone the caller never
-    /// named. More than one match is an error that lists the candidates,
-    /// because every caller acts on exactly one person and must not guess.
+    /// named. Several matches resolve only as `choose_named` decides, and
+    /// only when every match was read; otherwise they are an error that lists
+    /// up to five candidates, because every caller acts on exactly one person
+    /// and must not guess.
     pub async fn resolve_by_name(&self, key: &str) -> Result<NamedUser> {
         let key = key.trim();
         let escaped = odata_literal(key)?;
         let filter =
             format!("startswith(displayName,'{escaped}') or startswith(surname,'{escaped}')");
-        let mut found = self.find_users(&filter, NAME_MATCH_LIMIT, key).await?;
+        let mut found = self.find_users(&filter, NAME_CHOICE_LIMIT + 1, key).await?;
         if found.iter().any(|user| user.id.is_empty()) {
             return Err(EntraError::message(format!(
                 "Graph returned a match for {key:?} without an object id, so the name cannot be resolved safely; pass a full address instead"
             )));
         }
-        match found.len() {
-            0 => Err(EntraError::UserNotFound {
+        if found.is_empty() {
+            return Err(EntraError::UserNotFound {
                 key: key.to_owned(),
-            }),
-            1 => {
-                let user = found.remove(0);
-                let matched = name_match(key, &user);
-                Ok(NamedUser { user, matched })
-            }
-            _ => Err(EntraError::AmbiguousUser {
-                key: key.to_owned(),
-                candidates: found.iter().map(person_label).collect(),
-            }),
+            });
         }
+        let complete = found.len() <= NAME_CHOICE_LIMIT;
+        let Some(chosen) = complete.then(|| choose_named(key, &found)).flatten() else {
+            return Err(EntraError::AmbiguousUser {
+                key: key.to_owned(),
+                candidates: found
+                    .iter()
+                    .take(NAME_MATCH_LIMIT)
+                    .map(person_label)
+                    .collect(),
+            });
+        };
+        let user = found.remove(chosen);
+        let matched = name_match(key, &user);
+        let set_aside = found.iter().map(person_label).collect();
+        Ok(NamedUser {
+            user,
+            matched,
+            set_aside,
+        })
     }
 
     pub async fn search_users(&self, query: &str, top: usize) -> Result<Vec<User>> {
@@ -1893,7 +1960,7 @@ mod tests {
     async fn mount_name_search(server: &MockServer, people: Vec<Value>) {
         Mock::given(method("GET"))
             .and(path("/v1.0/users"))
-            .and(query_param("$top", NAME_MATCH_LIMIT.to_string()))
+            .and(query_param("$top", (NAME_CHOICE_LIMIT + 1).to_string()))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": people })))
             .expect(1)
             .mount(server)
@@ -1951,6 +2018,128 @@ mod tests {
             ]
         );
         assert!(!error.is_not_found());
+    }
+
+    #[tokio::test]
+    async fn an_admin_twin_or_a_single_exact_name_is_chosen_from_several_matches() {
+        let cases: [(&str, &[&str], Option<&str>); 8] = [
+            (
+                "Alex Smith",
+                &["Alex Smith", "Alex Smith Admin"],
+                Some("Alex Smith"),
+            ),
+            (
+                "Alex S",
+                &["Alex Smith Admin", "alex smith"],
+                Some("alex smith"),
+            ),
+            ("Ann Lee", &["Ann Lee", "Ann Leeds"], Some("Ann Lee")),
+            ("Ann Lee", &["Ann Lee", "Ann Lee", "Ann Lee Admin"], None),
+            (
+                "Alex",
+                &["Alex Smith", "Alex Smith Admin", "Alex Jones"],
+                None,
+            ),
+            ("Kim", &["Kim Admin", "Kim Park"], None),
+            ("Lee", &["Ann Lee|Lee", "Lee Chan"], None),
+            ("Alex S", &["Alex Smith", "Alex Smith Admin|Admin"], None),
+        ];
+        for (key, names, expected) in cases {
+            let found: Vec<User> = names
+                .iter()
+                .map(|entry| {
+                    let (name, surname) = entry.split_once('|').unwrap_or((entry, ""));
+                    let mut record = person("00000000-0000-4000-8000-000000000045", name);
+                    record["surname"] = json!(surname);
+                    serde_json::from_value(record).unwrap()
+                })
+                .collect();
+            let chosen = choose_named(key, &found).map(|index| found[index].display_name.as_str());
+            assert_eq!(chosen, expected, "{key:?} among {names:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_exact_match_on_a_later_page_stops_the_choice() {
+        use wiremock::matchers::query_param_is_missing;
+        let server = MockServer::start().await;
+        let second_page = format!("{}/v1.0/users?page=2", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .and(query_param_is_missing("page"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [
+                    person("00000000-0000-4000-8000-000000000048", "Lee"),
+                    person("00000000-0000-4000-8000-000000000049", "Leeds"),
+                ],
+                "@odata.nextLink": second_page,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [person("00000000-0000-4000-8000-000000000050", "Lee")],
+            })))
+            .mount(&server)
+            .await;
+        let error = client(&server)
+            .await
+            .resolve_by_name("Lee")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, EntraError::AmbiguousUser { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_search_that_fills_the_limit_is_never_chosen_from() {
+        let server = MockServer::start().await;
+        let mut people = vec![person("00000000-0000-4000-8000-000000000051", "Lee")];
+        people.extend((0..NAME_CHOICE_LIMIT).map(|index| {
+            person(
+                "00000000-0000-4000-8000-000000000052",
+                &format!("Leeds {index}"),
+            )
+        }));
+        mount_name_search(&server, people).await;
+        let error = client(&server)
+            .await
+            .resolve_by_name("Lee")
+            .await
+            .unwrap_err();
+        let EntraError::AmbiguousUser { candidates, .. } = &error else {
+            panic!("expected an ambiguous user, got {error:?}");
+        };
+        assert_eq!(candidates.len(), NAME_MATCH_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn a_chosen_name_reports_the_matches_it_set_aside() {
+        let server = MockServer::start().await;
+        let id = "00000000-0000-4000-8000-000000000046";
+        mount_name_search(
+            &server,
+            vec![
+                person("00000000-0000-4000-8000-000000000047", "Alex Smith Admin"),
+                person(id, "Alex Smith"),
+            ],
+        )
+        .await;
+        let named = client(&server)
+            .await
+            .resolve_by_name("Alex Smith")
+            .await
+            .unwrap();
+        assert_eq!(named.user.id, id);
+        assert_eq!(named.matched, NameMatch::Exact);
+        assert_eq!(
+            named.set_aside,
+            ["Alex Smith Admin <alex.smith.admin@example.test>"]
+        );
     }
 
     #[tokio::test]

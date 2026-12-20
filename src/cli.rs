@@ -65,13 +65,18 @@ address or any alias, object id, or name.
 An address matches a person's sign-in name, primary email address or any \
 of their aliases.
 
-Anything else that has no '@' and is not an object id is treated as a name. \
-It must match exactly one person whose display name or surname starts with \
-it; case is ignored. Table output opens with a WARNING line naming the person \
-matched. --json and --plain accept only an exact display name or surname \
-and print a notice on stderr. When --json prints the {results, count} \
-envelope, it also records the match there as \"lookup\". When several people \
-match, the command fails instead of choosing.";
+Anything else that has no '@' and is not an object id is treated as a name, \
+matched against display names and surnames that start with it; case is \
+ignored. When several people match, an administrator account named after \
+another match, such as \"Alex Smith Admin\" beside \"Alex Smith\", is set \
+aside unless its surname is Admin. If one person is left, or exactly one of \
+those left has the exact display name, that person is chosen, \
+provided no more than 25 people matched. Otherwise the command fails instead \
+of choosing. Table output opens with a WARNING \
+line naming the person matched and any matches set aside. --json and --plain \
+accept only an exact display name or surname and print a notice on stderr. \
+When --json prints the {results, count} envelope, it also records the match \
+there as \"lookup\", with \"setAside\" counting the matches set aside.";
 
 /// Long help for `--group`, which lists the valid attribute group names.
 const ATTRIBUTE_GROUP_LONG_HELP: &str = "\
@@ -736,8 +741,9 @@ envelope.
 standard input with --stdin, or both. It writes one JSON line per input, in \
 order: {\"input\": ..., \"result\": <summary record>} or {\"input\": ..., \
 \"error\": {\"code\", \"status\", \"message\"}}. A name match adds \"lookup\"; \
-names must match a display name or surname exactly. An input that matches \
-nobody or several people gets an error line and the batch goes on; a \
+names must match a display name or surname exactly, and several matches \
+follow the same choice as one name. An input that matches nobody, or several \
+people with no clear choice, gets an error line and the batch goes on; a \
 refusal or a network error stops it after the lines already written. The \
 exit code is 1 if any input failed. A batch runs under one account, the \
 default or --account, and takes at most 10,000 inputs.",
@@ -839,7 +845,8 @@ Examples:
         long_about = "\
 Find people whose display name, surname, primary email address or sign-in \
 name starts with the text given. Case is ignored. Unlike the other user \
-commands, several matches are listed, not refused.",
+commands, which accept a name only when they can choose one person, it lists \
+the matches, up to --top.",
         after_help = "\
 Examples:
   entra user search jane
@@ -2727,7 +2734,8 @@ pub(crate) struct Person {
 }
 
 /// Resolves the key of a user command. Addresses and object ids pass through
-/// unchanged. A name must match exactly one person. In table output a match
+/// unchanged. A name must match one person, or several that
+/// `GraphClient::resolve_by_name` can choose between. In table output a match
 /// opens with a warning naming that person; JSON and plain output, which
 /// scripts read without looking at warnings, accept only an exact display
 /// name or surname, and record the lookup in the envelope.
@@ -2758,7 +2766,11 @@ async fn resolve_person_to(
     if named.matched == NameMatch::Prefix && output.format != OutputFormat::Table {
         return Err(EntraError::InexactName {
             key: key.to_owned(),
-            candidate: person_label(&named.user),
+            candidate: format!(
+                "{}{}",
+                person_label(&named.user),
+                crate::graph::set_aside_clause(&named.set_aside)
+            ),
         });
     }
     announce_name_match(stdout, stderr, key, &named, output.format)?;
@@ -2771,6 +2783,9 @@ async fn resolve_person_to(
         },
         "id": named.user.id,
     }));
+    if !named.set_aside.is_empty() {
+        output.lookup.as_mut().unwrap()["setAside"] = json!(named.set_aside.len());
+    }
     Ok(Person {
         graph_key: named.user.id.clone(),
         user: Some(named.user),
@@ -2788,11 +2803,15 @@ fn announce_name_match(
     format: OutputFormat,
 ) -> Result<()> {
     let key = sanitize(key);
-    let person = person_label(&named.user);
+    let person = format!(
+        "{}{}",
+        person_label(&named.user),
+        crate::graph::set_aside_clause(&named.set_aside)
+    );
     match (format, named.matched) {
         (OutputFormat::Table, NameMatch::Prefix) => writeln!(
             stdout,
-            "WARNING: {key:?} is not an exact name. Showing the only person whose display name or surname starts with it: {person}.\nWARNING: If you meant someone else, or someone who has left, pass a full address or object id.\n"
+            "WARNING: {key:?} is not an exact name. Showing the person whose display name or surname starts with it: {person}.\nWARNING: If you meant someone else, or someone who has left, pass a full address or object id.\n"
         )?,
         (OutputFormat::Table, NameMatch::Exact) => writeln!(
             stdout,
@@ -6402,7 +6421,7 @@ mod tests {
         let id = "00000000-0000-4000-8000-000000000051";
         wiremock::Mock::given(method("GET"))
             .and(path("/v1.0/users"))
-            .and(query_param("$top", "5"))
+            .and(query_param("$top", "26"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
                 "value": [{"id": id, "displayName": "Alex Smith", "surname": "Smith", "userPrincipalName": "alex@example.test"}]
             })))
@@ -6657,6 +6676,76 @@ mod tests {
             );
             assert!(person.output.lookup.is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn a_chosen_name_names_the_matches_set_aside_in_every_format() {
+        use wiremock::matchers::{method, path};
+        let twin = json!({
+            "id": "00000000-0000-4000-8000-000000000072",
+            "displayName": "Samantha Jones Admin",
+            "userPrincipalName": "sj.admin\u{202e}@example.test"
+        });
+        for output in [table_output(), json_output(false), plain_output()] {
+            let server = licence_server().await;
+            wiremock::Mock::given(method("GET"))
+                .and(path("/v1.0/users"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(json!({ "value": [twin.clone(), samantha()] })),
+                )
+                .mount(&server)
+                .await;
+            let table = output.format == OutputFormat::Table;
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let person = resolve_person_to(
+                &graph_for(&server),
+                &output,
+                "Samantha Jones",
+                &mut stdout,
+                &mut stderr,
+            )
+            .await
+            .unwrap();
+            let shown = String::from_utf8(if table { stdout } else { stderr }).unwrap();
+            assert!(
+                shown.contains("setting aside Samantha Jones Admin <sj.admin@example.test>"),
+                "{shown:?}"
+            );
+            assert_eq!(person.graph_key, "00000000-0000-4000-8000-000000000071");
+            assert_eq!(person.output.lookup.unwrap()["setAside"], 1);
+        }
+
+        let server = licence_server().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({ "value": [twin, samantha()] })),
+            )
+            .mount(&server)
+            .await;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let Err(error) = resolve_person_to(
+            &graph_for(&server),
+            &json_output(false),
+            "Samantha J",
+            &mut stdout,
+            &mut stderr,
+        )
+        .await
+        else {
+            panic!("a prefix must be refused in JSON output");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("would choose is Samantha Jones"),
+            "{message}"
+        );
+        assert!(
+            message.contains("setting aside Samantha Jones Admin"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

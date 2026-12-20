@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A name that matches several people now resolves when the choice is clear: an administrator account named after another match, such as "Alex Smith Admin" beside "Alex Smith", is set aside unless its surname is Admin, and then the one person left, or a single exact display name among those left, is chosen; a surname alone never chooses. A choice is made only when no more than 25 people matched, so every match was read. This applies to every user command and to `user get --jsonl`. The warning or notice names the matches set aside, and the JSON `lookup` record adds `setAside` with their count. Other cases still fail with `AmbiguousUser`.
+- `mfa coverage` decides `registered` from the methods in `methodsRegistered` that can satisfy MFA, not from `isMfaRegistered`. A live tenant reported `isMfaRegistered` false for every member, including members with Authenticator, passkeys or Windows Hello, so all of them were classed as unregistered.
+
 ## v0.9.0 - 2026-12-19
 
 - Add `entra mfa registration`, which reads Microsoft's authentication methods registration report: per user, whether they registered a multifactor authentication (MFA) method in Entra ID, whether policy lets them use it, their methods and the system-preferred method. `--not-registered`, `--user-type member|guest` and `--admins` filter the tenant listing; a person's address, object id or name shows one row. It needs `AuditLog.Read.All` from `--directory`, a role such as Reports Reader and a Microsoft Entra ID P1 or P2 licence.

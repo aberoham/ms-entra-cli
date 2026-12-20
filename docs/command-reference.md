@@ -255,13 +255,13 @@ without MFA:
 
 | Class | Meaning |
 |---|---|
-| `registered` | An MFA method is registered in Entra ID. Policies are not checked for these users, so a registered user may still sign in without MFA where no policy asks for it |
+| `registered` | The registration report's `methodsRegistered` holds one of these MFA methods: Microsoft Authenticator, a software or hardware one-time passcode, a passkey or FIDO2 key, Windows Hello for Business, Platform Credential for macOS, or a phone. Email, security questions and app passwords cannot satisfy MFA and do not count. A Temporary Access Pass can, but it is a time-limited credential for getting a user registered, so it is left out. A user whose only other methods are ones `entra` does not recognise, such as one Microsoft adds later, is `coverage-unknown`, and `NOTE` names the method. `isMfaRegistered` is not used, because a live tenant reported it false for every member, including members with these methods. Policies are not checked for these users, so a registered user may still sign in without MFA where no policy asks for it |
 | `federated-idp-mfa` | Not registered; Security Defaults or a counted policy requires MFA, and the user's domain, or its nearest parent, is federated with `federatedIdpMfaBehavior` `acceptIfMfaDoneByFederatedIdp` (Entra ID accepts MFA the provider did, and asks for its own otherwise) or `enforceMfaByFederatedIdp` (Entra ID sends the sign-in back to the provider for MFA) |
 | `federated-entra-mfa-unregistered` | Not registered; Security Defaults or a counted policy requires MFA, but the federated domain's `federatedIdpMfaBehavior` is `rejectMfaByFederatedIdp`, so Entra ID asks for a method the user does not have |
 | `managed-security-defaults` | Not registered; Security Defaults is on |
 | `managed-policy-covered` | Not registered; an enabled policy that counts requires MFA for the user |
 | `managed-uncovered` | Not registered; neither Security Defaults nor a counted policy requires MFA for the user. A federated user lands here too, whatever `federatedIdpMfaBehavior` says; `NOTE` says partial policies and the provider's own policy may still require MFA, and `MFA BEHAVIOUR` still shows the setting |
-| `coverage-unknown` | Could not be decided, and `NOTE` says why: a federated domain with no settings or an unset `federatedIdpMfaBehavior` (Entra ID then follows the legacy `SupportsMfa` setting, which Graph does not show), group or role members that could not be read, a guest selection, a report row without `isMfaRegistered`, or Security Defaults not reported |
+| `coverage-unknown` | Could not be decided, and `NOTE` says why: a federated domain with no settings or an unset `federatedIdpMfaBehavior` (Entra ID then follows the legacy `SupportsMfa` setting, which Graph does not show), group or role members that could not be read, a guest selection, a report row without a `methodsRegistered` list or with only methods `entra` does not recognise, or Security Defaults not reported |
 | `guest-security-defaults`, `guest-policy-covered`, `guest-uncovered`, `guest-coverage-unknown` | The same split for guests, whose home tenant may satisfy MFA |
 
 `federatedIdpMfaBehavior` decides who performs MFA once Entra ID requires it,
@@ -566,8 +566,14 @@ name prefixes, so a short key cannot single out someone by an address such as
   Plain output, `--results-only` and deep `user get --all/--group` JSON have
   no envelope, so there the notice on standard error is the only sign.
 
-If the name matches more than one person, the command fails with the code
-`AmbiguousUser` and lists up to five of them. It never picks one for you. For
+If the name matches more than one person, an administrator account named
+after another match, such as "Alex Smith Admin" beside "Alex Smith", is set
+aside first, unless its surname is Admin. A choice is made only when no more
+than 25 people matched, so that every match was read. If one person is left, or exactly one of those left has the exact
+display name, that person is chosen (a surname alone never chooses); the warning or notice names
+the matches set aside, and `lookup` adds `"setAside"` with their count.
+Otherwise the command fails with the code `AmbiguousUser` and lists up to five
+of them. For
 an audit or a leaver check, pass full addresses or object ids, not names.
 
 The summary record's `--json` output is wrapped in the `{results, count}`
@@ -600,7 +606,8 @@ With `--wrap-untrusted`, an error line's `message` is wrapped whole, because
 it can quote the names of the people a key matched.
 A name follows the `--json` rules: it must match a display name or surname
 exactly, writes a `notice:` to standard error, and adds `lookup` to its line.
-An input that matches nobody (`ResourceNotFound`), several people
+Several matches follow the same choice as a single name lookup. An input that
+matches nobody (`ResourceNotFound`), several people with no clear choice
 (`AmbiguousUser`) or only a name prefix (`InexactNameMatch`), or that is not a
 valid key (`InvalidKey`), or that Graph rejects with HTTP 400 (such as a
 sign-in name starting with `$`), gets an error line that keeps Graph's code

@@ -149,8 +149,14 @@ once, through `GraphClient::resolve_by_name`, a prefix match on display name
 and surname only, before the command's first read. Summary `user get` uses the
 matched record; every other command passes its object id on. An empty key is
 refused before authentication, and a match without an object id is an error,
-not a skipped row. Several matches fail with `AmbiguousUser` and never pick
-one; none is `UserNotFound`. Addresses and object ids never trigger the name
+not a skipped row. Of several matches, `choose_named` first sets aside an
+administrator account named after another match ("Alex Smith Admin" beside
+"Alex Smith") unless its surname is Admin, then chooses the one match left or
+a single exact display name (not surname) among those left. It chooses only when
+the search read every match, up to `NAME_CHOICE_LIMIT`; anything else fails
+with `AmbiguousUser` and picks none. The warning or notice names
+the matches set aside, and `lookup` counts them as `setAside`. None is
+`UserNotFound`. Addresses and object ids never trigger the name
 search.
 
 A name match must never reach a script unannounced. Table output opens with a
