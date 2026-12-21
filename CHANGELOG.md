@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## v0.9.1 - 2026-12-20
 
-- A name that matches several people now resolves when the choice is clear: an administrator account named after another match, such as "Alex Smith Admin" beside "Alex Smith", is set aside unless its surname is Admin, and then the one person left, or a single exact display name among those left, is chosen; a surname alone never chooses. A choice is made only when no more than 25 people matched, so every match was read. This applies to every user command and to `user get --jsonl`. The warning or notice names the matches set aside, and the JSON `lookup` record adds `setAside` with their count. Other cases still fail with `AmbiguousUser`.
-- `mfa coverage` decides `registered` from the methods in `methodsRegistered` that can satisfy MFA, not from `isMfaRegistered`. A live tenant reported `isMfaRegistered` false for every member, including members with Authenticator, passkeys or Windows Hello, so all of them were classed as unregistered.
+- A name that matches several people now resolves when the choice is clear: an administrator account named after another match, such as "Alex Smith Admin" beside "Alex Smith", is set aside unless its surname is Admin, and then the one person left, or a single exact display name among those left, is chosen; a surname alone never chooses. A choice is made only when no more than 25 people matched, so every match was read. This applies wherever a name is resolved to one person: `user get` (including `--jsonl`), `manager`, `reports`, `chain`, `groups` and `mfa registration`. `user search` still lists every match. Other cases still fail with `AmbiguousUser`.
+- The warning or notice for a chosen name names the other matches, which were set aside, and the JSON `lookup` record adds `setAside` with their count when there are any. JSON, plain and `--jsonl` output still refuse a match on the start of a name with `InexactNameMatch`, whose message now names the person the lookup would choose and the matches it would set aside.
+- `mfa coverage` decides `registered` from the methods in `methodsRegistered` that can satisfy MFA, not from `isMfaRegistered`. A live tenant reported `isMfaRegistered` false for every member, including members with Authenticator, passkeys or Windows Hello, so all of them were classed as unregistered. A Temporary Access Pass does not count as an MFA method, and an empty list counts as unregistered. A user with no recognised MFA method but a method value `entra` does not recognise, or with no `methodsRegistered` list, is `coverage-unknown` (`guest-coverage-unknown` for guests), with the reason named.
 
 ## v0.9.0 - 2026-12-19
 
