@@ -185,7 +185,17 @@ jobs:
             test "$(readlink "smoke/${package}/bin/entra")" = ../Entra.app/Contents/MacOS/entra
           fi
           if [[ "$CROSS" == true ]]; then
-            test "$(lipo -archs "smoke/${package}/Entra.app/Contents/MacOS/entra")" = arm64
+            binary="smoke/${package}/Entra.app/Contents/MacOS/entra"
+            test "$(lipo -archs "$binary")" = arm64
+            # It cannot run here, so look for the subcommand's name, which
+            # only a build with the feature holds. A pre-release must hold it,
+            # which shows that the search still works.
+            found=false
+            if LC_ALL=C grep -a -q "keychain-selftest" "$binary"; then found=true; fi
+            if [[ "$found" != "$PRERELEASE" ]]; then
+              echo "auth keychain-selftest: found is ${found}, pre-release is ${PRERELEASE}" >&2
+              exit 1
+            fi
             echo "Not native to this runner; run-apple-silicon runs the signed archive."
             exit 0
           fi
