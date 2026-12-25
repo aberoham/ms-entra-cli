@@ -51,6 +51,13 @@ list during unconditional cleanup. It does not change certificate trust or
 import credentials into the login keychain. The public intermediate is from
 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer.
 
+Both macOS builds are compiled and signed on GitHub's Intel image, the Apple
+silicon one by cross-compilation, because GitHub at times has no arm64 macOS
+runner to assign. The `run-apple-silicon` job runs the signed Apple silicon
+archive on arm64, and the release does not wait for it. When that job never
+started, run it again, or run the published binary on an Apple silicon Mac
+before announcing the release.
+
 ## Provisioning profile
 
 The maintainer creates the profile once, in the Certificates, Identifiers and
