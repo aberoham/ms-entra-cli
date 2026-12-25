@@ -190,8 +190,13 @@ jobs:
             # It cannot run here, so look for the subcommand's name, which
             # only a build with the feature holds. A pre-release must hold it,
             # which shows that the search still works.
-            found=false
-            if LC_ALL=C grep -a -q "keychain-selftest" "$binary"; then found=true; fi
+            status=0
+            LC_ALL=C grep -a -q "keychain-selftest" "$binary" || status=$?
+            case "$status" in
+              0) found=true ;;
+              1) found=false ;;
+              *) echo "Could not search ${binary}" >&2; exit 1 ;;
+            esac
             if [[ "$found" != "$PRERELEASE" ]]; then
               echo "auth keychain-selftest: found is ${found}, pre-release is ${PRERELEASE}" >&2
               exit 1
