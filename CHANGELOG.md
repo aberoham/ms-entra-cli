@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The macOS release archives are both built and signed on GitHub's Intel image, the Apple silicon one by cross-compilation, because arm64 macOS runners were often unavailable. The signed Apple silicon archive is still run on Apple silicon, but the release no longer waits for that.
+
 ## v0.9.1 - 2026-12-20
 
 - A name that matches several people now resolves when the choice is clear: an administrator account named after another match, such as "Alex Smith Admin" beside "Alex Smith", is set aside unless its surname is Admin, and then the one person left, or a single exact display name among those left, is chosen; a surname alone never chooses. A choice is made only when no more than 25 people matched, so every match was read. This applies wherever a name is resolved to one person: `user get` (including `--jsonl`), `manager`, `reports`, `chain`, `groups` and `mfa registration`. `user search` still lists every match. Other cases still fail with `AmbiguousUser`.
