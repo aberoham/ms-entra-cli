@@ -51,9 +51,12 @@ list during unconditional cleanup. It does not change certificate trust or
 import credentials into the login keychain. The public intermediate is from
 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer.
 
-Both macOS builds are compiled and signed on GitHub's Intel image, the Apple
-silicon one by cross-compilation, because GitHub at times has no arm64 macOS
-runner to assign. The `run-apple-silicon` job runs the signed Apple silicon
+Both macOS builds are compiled and signed on the maintainer's own runner, an
+Apple silicon Mac that gives each job a clean virtual machine and deletes it
+afterwards. The repository variable `MAC_RUNNER` holds its label. It runs the
+Intel build through Rosetta. When the variable is unset, the jobs use GitHub's
+Intel image, which cannot run the Apple silicon build. The `run-apple-silicon`
+job runs the signed Apple silicon
 archive on arm64, and the release does not wait for it. When that job never
 started, run it again, or run the published binary on an Apple silicon Mac
 before announcing the release.
