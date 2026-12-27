@@ -69,9 +69,12 @@ jobs:
     strategy:
       matrix:
         include:
+          # Cross-compiled on the Intel image, whose runners stay available
+          # when arm64 ones do not (Observed). run-apple-silicon runs it.
           - target: aarch64-apple-darwin
-            runner: macos-latest
+            runner: macos-15-intel
             archive: tar.gz
+            cross: true
           - target: x86_64-apple-darwin
             runner: macos-15-intel
             archive: tar.gz
@@ -87,6 +90,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.ref_name }}
       TARGET: ${{ matrix.target }}
+      CROSS: ${{ matrix.cross || false }}
       PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
     # No build cache: a release artifact must not depend on state that an
     # earlier, less trusted workflow run could have written.
@@ -174,19 +178,39 @@ jobs:
           package="entra-${RELEASE_TAG}-${TARGET}"
           mkdir smoke
           tar xzf "${package}.tar.gz" -C smoke
-          "smoke/${package}/bin/entra" version
-          "smoke/${package}/bin/entra" --help >/dev/null
+          test -f "smoke/${package}/share/doc/entra/LICENSE"
+          test -f "smoke/${package}/share/doc/entra/docs/auth.md"
+          test -x "smoke/${package}/share/doc/entra/contrib/resign.sh"
           if [[ "$TARGET" == *-apple-darwin ]]; then
             test "$(readlink "smoke/${package}/bin/entra")" = ../Entra.app/Contents/MacOS/entra
           fi
+          if [[ "$CROSS" == true ]]; then
+            binary="smoke/${package}/Entra.app/Contents/MacOS/entra"
+            test "$(lipo -archs "$binary")" = arm64
+            # It cannot run here, so look for the subcommand's name, which
+            # only a build with the feature holds. A pre-release must hold it,
+            # which shows that the search still works.
+            status=0
+            LC_ALL=C grep -a -q "keychain-selftest" "$binary" || status=$?
+            case "$status" in
+              0) found=true ;;
+              1) found=false ;;
+              *) echo "Could not search ${binary}" >&2; exit 1 ;;
+            esac
+            if [[ "$found" != "$PRERELEASE" ]]; then
+              echo "auth keychain-selftest: found is ${found}, pre-release is ${PRERELEASE}" >&2
+              exit 1
+            fi
+            echo "Not native to this runner; run-apple-silicon runs the signed archive."
+            exit 0
+          fi
+          "smoke/${package}/bin/entra" version
+          "smoke/${package}/bin/entra" --help >/dev/null
           if [[ "$PRERELEASE" != true ]] &&
             "smoke/${package}/bin/entra" auth keychain-selftest --help >/dev/null 2>&1; then
             echo "A stable build must not contain auth keychain-selftest" >&2
             exit 1
           fi
-          test -f "smoke/${package}/share/doc/entra/LICENSE"
-          test -f "smoke/${package}/share/doc/entra/docs/auth.md"
-          test -x "smoke/${package}/share/doc/entra/contrib/resign.sh"
 
       # The Linux archives promise a static binary that runs on any
       # distribution, so it must have no program interpreter and no shared
@@ -228,7 +252,7 @@ jobs:
   sign-macos:
     name: Sign macOS ${{ matrix.target }}
     needs: build
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     # Defense in depth; the environment reviewer and tag ruleset are the boundary.
     if: github.repository_owner_id == 586805 && github.actor == 'aberoham' && github.triggering_actor == 'aberoham'
     environment: release
@@ -291,21 +315,18 @@ jobs:
         if: always()
         run: python3 .github/scripts/macos-signing.py cleanup
 
-  # The archive smoke test ran before signing. This unpacks the archive that
-  # will be published, on each architecture, and checks what signing added.
-  # It cannot show that the keychain honours the profile; a person checks
-  # that on a Mac with a pre-release build (docs/macos-signing.md).
+  # The archive smoke test ran before signing. This unpacks each macOS archive
+  # that will be published, on an Intel Mac, and checks what signing added;
+  # run-apple-silicon launches the arm64 one. Neither can show that the
+  # keychain honours the profile; a person checks that on a Mac with a
+  # pre-release build (docs/macos-signing.md).
   verify-macos:
     name: Verify signed macOS ${{ matrix.target }}
     needs: sign-macos
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15-intel
     strategy:
       matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     env:
       RELEASE_TAG: ${{ github.ref_name }}
       TARGET: ${{ matrix.target }}
@@ -313,7 +334,7 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: entra-${{ matrix.target }}
-      - name: Check the signature, ticket and launch through the link
+      - name: Check the signature and ticket, and launch the Intel build
         shell: bash
         run: |
           set -euo pipefail
@@ -335,7 +356,44 @@ jobs:
           xcrun stapler validate "$app"
           spctl --assess --type execute --verbose=2 "$app"
           test "$(readlink "signed/${package}/bin/entra")" = ../Entra.app/Contents/MacOS/entra
+          if [[ "$TARGET" == x86_64-* ]]; then
+            "signed/${package}/bin/entra" version
+          else
+            echo "Not native to this runner; run-apple-silicon runs it."
+          fi
+
+  # Runs the signed arm64 bundle on Apple silicon. The release job does not
+  # wait for it, because GitHub at times assigns no arm64 macOS runner. A
+  # failure or a missing runner marks this run as failed after the release is
+  # out: read the log, and run the job again if it never started.
+  run-apple-silicon:
+    name: Run signed macOS aarch64-apple-darwin
+    needs: [verify-tag, sign-macos]
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      TARGET: aarch64-apple-darwin
+      PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: entra-aarch64-apple-darwin
+      - name: Launch through the link
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="entra-${RELEASE_TAG}-${TARGET}"
+          mkdir signed
+          tar xzf "${package}.tar.gz" -C signed
+          spctl --assess --type execute --verbose=2 "signed/${package}/Entra.app"
           "signed/${package}/bin/entra" version
+          "signed/${package}/bin/entra" --help >/dev/null
+          if [[ "$PRERELEASE" != true ]] &&
+            "signed/${package}/bin/entra" auth keychain-selftest --help >/dev/null 2>&1; then
+            echo "A stable build must not contain auth keychain-selftest" >&2
+            exit 1
+          fi
 
   release:
     name: Create release
@@ -382,3 +440,16 @@ jobs:
             flags+=(--prerelease)
           fi
           gh release create "$RELEASE_TAG" "${flags[@]}" entra-* checksums-sha256.txt
+
+      # The release is out by now, so this note must not fail the job.
+      - name: Say what the release did not wait for
+        continue-on-error: true
+        shell: bash
+        run: |
+          {
+            echo "### Check Apple silicon before announcing this release"
+            echo
+            echo "This job did not wait for an arm64 Mac to run the signed Apple silicon archive."
+            echo "Check that **Run signed macOS aarch64-apple-darwin** passed in" \
+              "[this run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}), and the **Apple silicon** workflow on this tag."
+          } >>"$GITHUB_STEP_SUMMARY"

@@ -51,6 +51,13 @@ list during unconditional cleanup. It does not change certificate trust or
 import credentials into the login keychain. The public intermediate is from
 https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer.
 
+Both macOS builds are compiled and signed on GitHub's Intel image, the Apple
+silicon one by cross-compilation, because GitHub at times has no arm64 macOS
+runner to assign. The `run-apple-silicon` job runs the signed Apple silicon
+archive on arm64, and the release does not wait for it. When that job never
+started, run it again, or run the published binary on an Apple silicon Mac
+before announcing the release.
+
 ## Provisioning profile
 
 The maintainer creates the profile once, in the Certificates, Identifiers and
@@ -108,11 +115,11 @@ keeps its own sign-ins.
 
 The signing job also notarizes each bundle with the team API key. `APPLE_NOTARY_KEY_P8_BASE64` is a `release` environment secret; `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID` are variables. The key reaches only the sign step, and is decoded into a private temporary directory for one submission. The job fails unless Apple returns `Accepted`. The helper submits a `ditto` zip of the bundle, then staples the ticket to the bundle itself, so Gatekeeper can check it offline. The workflow unpacks and repacks the archive in separate steps, so only the helper has the profile and the notary key in its environment. Last, the helper makes every file in the bundle readable by all users, because it runs under a private umask.
 
-After signing, a separate job unpacks each published macOS archive on its own architecture and checks the signature, the entitlements, the stapled ticket, Gatekeeper's assessment, and that `bin/entra version` runs through the link. That job cannot show that the keychain honours the profile.
+After signing, a separate job unpacks each macOS archive to be published on an Intel Mac and checks the signature, the entitlements, the stapled ticket and Gatekeeper's assessment, and for the Intel archive that `bin/entra version` runs through the link. `run-apple-silicon`, which the release does not wait for, runs the Apple silicon archive. Neither job can show that the keychain honours the profile.
 
 ## Verification builds
 
-A tag whose version has a hyphen before any `+` build metadata, such as `v0.7.0-rc.1`, is published as a pre-release and built with the `keychain-selftest` cargo feature. It adds `entra auth keychain-selftest`, which adds, reads, updates and deletes one fixed Touch ID protected item, reports each step and how long it took, and never prints the item's value. It runs those operations through the same keychain store that holds the audit sign-in, so it also checks whether Touch ID is available, whether the prompt shows the store's reason text, and whether the in-place update, which reuses the read's authentication context, raises a prompt of its own. `--keep` leaves the item in place and `--read-only` only reads it, so a second build can be tested against an item the release created. The build job fails a stable build whose binary accepts the subcommand.
+A tag whose version has a hyphen before any `+` build metadata, such as `v0.7.0-rc.1`, is published as a pre-release and built with the `keychain-selftest` cargo feature. It adds `entra auth keychain-selftest`, which adds, reads, updates and deletes one fixed Touch ID protected item, reports each step and how long it took, and never prints the item's value. It runs those operations through the same keychain store that holds the audit sign-in, so it also checks whether Touch ID is available, whether the prompt shows the store's reason text, and whether the in-place update, which reuses the read's authentication context, raises a prompt of its own. `--keep` leaves the item in place and `--read-only` only reads it, so a second build can be tested against an item the release created. The build job fails a stable build whose binary accepts the subcommand or, for the cross-compiled Apple silicon binary, contains its name.
 
 Run it on a Mac with Touch ID from the unpacked pre-release archive, through `bin/entra`. It writes a report for a person and refuses `--json`, `--plain` and `--no-input`. With `--read-only` the entitlements line is information only, and the exit status is the read's.
 
