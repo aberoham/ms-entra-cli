@@ -183,13 +183,15 @@ jobs:
           test -x "smoke/${package}/share/doc/entra/contrib/resign.sh"
           if [[ "$TARGET" == *-apple-darwin ]]; then
             test "$(readlink "smoke/${package}/bin/entra")" = ../Entra.app/Contents/MacOS/entra
-          fi
-          if [[ "$TARGET" == aarch64-apple-darwin && "$(uname -m)" == x86_64 ]]; then
             binary="smoke/${package}/Entra.app/Contents/MacOS/entra"
-            test "$(lipo -archs "$binary")" = arm64
-            # It cannot run here, so look for the subcommand's name, which
-            # only a build with the feature holds. A pre-release must hold it,
-            # which shows that the search still works.
+            # Rosetta would run an Intel build in the arm64 archive too.
+            case "$TARGET" in
+              aarch64-*) arch=arm64 ;;
+              *) arch=x86_64 ;;
+            esac
+            test "$(lipo -archs "$binary")" = "$arch"
+            # The self-test's name, which only a build with the feature holds.
+            # A pre-release must hold it, which shows that the search works.
             status=0
             LC_ALL=C grep -a -q "keychain-selftest" "$binary" || status=$?
             case "$status" in
@@ -201,6 +203,8 @@ jobs:
               echo "auth keychain-selftest: found is ${found}, pre-release is ${PRERELEASE}" >&2
               exit 1
             fi
+          fi
+          if [[ "$TARGET" == aarch64-apple-darwin && "$(uname -m)" == x86_64 ]]; then
             echo "Not native to this runner; run-apple-silicon runs the signed archive."
             exit 0
           fi
