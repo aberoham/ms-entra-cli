@@ -12,6 +12,7 @@
 - On macOS and Linux, stop changing the permissions of a configuration directory that already exists, such as one named by `ENTRA_CONFIG_DIR`; only a directory `entra` creates is made private. A directory, or an `accounts` directory in it, that its group or other users can write to is now refused, and a command that saves metadata warns about one they can list.
 - Remove the stored token when a first sign-in fails to save its account file, so no credential is left without an account that `auth logout` can find. A token that was already stored is left alone.
 - Update `serde_json`, `rustls-webpki`, `webpki-roots`, `tokio` and `url` to releases that fix published RustSec advisories, among them a stack overflow when parsing deeply nested JSON and two certificate-verification faults.
+- Replace the `chrono` time library, which RustSec lists as unmaintained, with `jiff`. Stored tokens keep working: an expiry written by an earlier release is still read. New timestamps in the token and account files end in `Z` where they used to end in `+00:00`; both are RFC 3339.
 - Accept a `/me` profile whose `mail` is `null` at sign-in, and name the account by its sign-in name; it used to fail to decode.
 
 ## v0.6.0 - 2026-11-14
