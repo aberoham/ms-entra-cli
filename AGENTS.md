@@ -237,8 +237,8 @@ account stored under its sign-in name can still add an audit sign-in.
 
 Never change the permissions of a configuration directory that already
 exists. Create missing ones with mode `0700` given at creation, refuse the
-directory or its `accounts` directory before reading either when its group or
-other users can write to it, and warn when they can list it.
+directory or its `accounts` directory before reading either when another user
+owns it (`root` excepted) or its group or other users can write to it, and warn when they can list it.
 
 On Linux the `keyring` crate's `linux-native` feature stores tokens in the
 kernel key-retention service (keyutils), not Secret Service. Those entries are

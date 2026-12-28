@@ -135,10 +135,23 @@ pub fn set_aside_clause(set_aside: &[String]) -> String {
 
 pub fn person_label(user: &User) -> String {
     format!(
-        "{} <{}>",
+        "{} <{}>{}",
         sanitize(&user.display_name),
-        sanitize(&user.user_principal_name)
+        sanitize(&user.user_principal_name),
+        if is_guest(user) { " (guest)" } else { "" }
     )
+}
+
+/// Whether a person is a guest in this directory. `userType` decides; when
+/// Graph does not give it, the `#EXT#` in a guest's sign-in name does.
+fn is_guest(user: &User) -> bool {
+    if user.user_type.is_empty() {
+        user.user_principal_name
+            .to_ascii_uppercase()
+            .contains("#EXT#")
+    } else {
+        user.user_type.eq_ignore_ascii_case("guest")
+    }
 }
 
 fn name_match(key: &str, user: &User) -> NameMatch {
@@ -921,7 +934,10 @@ impl GraphClient {
         let escaped = odata_literal(key)?;
         let filter =
             format!("startswith(displayName,'{escaped}') or startswith(surname,'{escaped}')");
-        let mut found = self.find_users(&filter, NAME_CHOICE_LIMIT + 1, key).await?;
+        let select = format!("{},userType", PROFILE_FIELDS.join(","));
+        let mut found = self
+            .find_users(&select, &filter, NAME_CHOICE_LIMIT + 1, key)
+            .await?;
         if found.iter().any(|user| user.id.is_empty()) {
             return Err(EntraError::message(format!(
                 "Graph returned a match for {key:?} without an object id, so the name cannot be resolved safely; pass a full address instead"
@@ -958,15 +974,22 @@ impl GraphClient {
         let filter = format!(
             "startswith(displayName,'{escaped}') or startswith(mail,'{escaped}') or startswith(userPrincipalName,'{escaped}') or startswith(surname,'{escaped}')"
         );
-        self.find_users(&filter, top, query).await
+        self.find_users(&PROFILE_FIELDS.join(","), &filter, top, query)
+            .await
     }
 
-    async fn find_users(&self, filter: &str, top: usize, query: &str) -> Result<Vec<User>> {
+    async fn find_users(
+        &self,
+        select: &str,
+        filter: &str,
+        top: usize,
+        query: &str,
+    ) -> Result<Vec<User>> {
         let mut url = self.collection_url("users")?;
         url.query_pairs_mut()
-            .append_pair("$select", &PROFILE_FIELDS.join(","))
+            .append_pair("$select", select)
             .append_pair("$filter", filter)
-            .append_pair("$top", &top.max(1).to_string());
+            .append_pair("$top", &top.clamp(1, MAX_PAGE_SIZE).to_string());
         self.get_all_pages(url, Some(top.max(1)))
             .await
             .map_err(|error| {
@@ -2387,6 +2410,77 @@ mod tests {
             panic!("expected an ambiguous user, got {error:?}");
         };
         assert_eq!(candidates.len(), NAME_MATCH_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn a_large_search_is_read_in_pages_graph_accepts() {
+        let server = MockServer::start().await;
+        let next = format!("{}/v1.0/users?page=2", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .and(query_param("$top", "999"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": vec![person("00000000-0000-4000-8000-000000000046", "Alex Smith"); 999],
+                "@odata.nextLink": next,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [person("00000000-0000-4000-8000-000000000047", "Alex Jones")],
+            })))
+            .mount(&server)
+            .await;
+        let found = client(&server)
+            .await
+            .search_users("Alex", 5_000)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn a_guest_found_by_name_is_named_as_one() {
+        let labelled = |user_type: Value, sign_in_name: &str| {
+            let user: User = serde_json::from_value(json!({
+                "displayName": "Alex Smith",
+                "userPrincipalName": sign_in_name,
+                "userType": user_type,
+            }))
+            .unwrap();
+            person_label(&user)
+        };
+        let external = "alex_example.com#EXT#@example.test";
+        assert!(labelled(json!("Guest"), "alex@example.test").ends_with("> (guest)"));
+        assert!(labelled(json!(null), external).ends_with("> (guest)"));
+        // A member whose account comes from another directory.
+        assert!(labelled(json!("Member"), external).ends_with('>'));
+        assert!(labelled(json!(null), "alex@example.test").ends_with('>'));
+
+        // The name lookup asks for the type, and the record does not show it.
+        let server = MockServer::start().await;
+        let mut guest = person("00000000-0000-4000-8000-000000000046", "Alex Smith");
+        guest["userType"] = json!("Guest");
+        mount_name_search(&server, vec![guest]).await;
+        let named = client(&server)
+            .await
+            .resolve_by_name("Alex Smith")
+            .await
+            .unwrap();
+        assert!(person_label(&named.user).ends_with("> (guest)"));
+        let record = serde_json::to_value(&named.user).unwrap();
+        assert!(record.get("userType").is_none(), "{record}");
+        let requests = server.received_requests().await.unwrap();
+        let select = requests[0]
+            .url
+            .query_pairs()
+            .find(|(name, _)| name == "$select")
+            .unwrap()
+            .1
+            .into_owned();
+        assert!(select.split(',').any(|field| field == "userType"));
     }
 
     #[tokio::test]

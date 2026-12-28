@@ -26,6 +26,9 @@
 # Keep ENTRA_BUNDLE_ID constant once chosen. Changing it, like changing the
 # certificate, makes macOS ask once more.
 #
+# When codesign first asks to use the certificate's key, choose "Allow", not
+# "Always Allow": docs/macos-signing.md explains why.
+#
 # The default target is target/release/entra; explicit binary paths may be
 # supplied as arguments. After a source build:
 #   cargo build --release && ./contrib/resign.sh
@@ -46,10 +49,13 @@ KEYCHAIN="${SIGN_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
 # well. What matters is using the same trusted identity every time.
 CANDIDATES=("${SIGN_IDENTITY:-}" "entra-cli-signer" "teams-cli-signer")
 
+# Read whole before searching: under pipefail, `grep -q` closing a pipe early
+# can make a match look like a failure.
+identities="$(security find-identity -v -p codesigning "$KEYCHAIN")"
 IDENTITY=""
 for candidate in "${CANDIDATES[@]}"; do
   [ -n "$candidate" ] || continue
-  if security find-identity -v -p codesigning "$KEYCHAIN" | grep -qF "$candidate"; then
+  if grep -qF -- "$candidate" <<<"$identities"; then
     IDENTITY="$candidate"
     break
   fi
@@ -75,8 +81,9 @@ for bin in "${BINARIES[@]}"; do
     echo "error: binary is missing or not executable: $bin" >&2
     exit 1
   fi
+  signature="$(codesign -dv "$bin" 2>&1 || true)" # fails when unsigned
   if [ "${ENTRA_RESIGN_RELEASE:-}" != 1 ] &&
-    codesign -dv "$bin" 2>&1 | grep -qx 'TeamIdentifier=2VLHJGU477'; then
+    grep -qx 'TeamIdentifier=2VLHJGU477' <<<"$signature"; then
     echo "error: $bin is a Developer ID signed release; it already keeps keychain" >&2
     echo "grants across upgrades. Set ENTRA_RESIGN_RELEASE=1 to replace its signature anyway." >&2
     exit 1
@@ -89,4 +96,5 @@ done
 
 echo
 echo "Done ($signed signed) with identity '$IDENTITY'."
-echo "The next keychain prompt is the last one: click 'Always Allow'."
+echo "When entra next asks for its stored sign-in, click 'Always Allow': that"
+echo "prompt is the last one. docs/macos-signing.md says what the grant trusts."

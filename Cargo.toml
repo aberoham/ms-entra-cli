@@ -34,6 +34,10 @@ webbrowser = "1"
 # accepts its subcommand.
 keychain-selftest = []
 
+# Already in the build through tokio; names the user running the command.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 # Already in the build through security-framework. The audit credential uses

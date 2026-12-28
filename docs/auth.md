@@ -788,11 +788,11 @@ token, and the later sign-in replaces it.
 On Unix-like systems, a directory that `entra` creates has mode `0700`, and
 metadata files are written atomically with mode `0600`. A directory that
 already exists keeps its permissions, since `ENTRA_CONFIG_DIR` may name one
-used for other things. If its group or other users can write to it or to its
-`accounts` directory, every command that reads the configuration or the
+used for other things. If it or its `accounts` directory belongs to another
+user (`root` excepted), or its group or other users can write to either, every command that reads the configuration or the
 stored accounts refuses to run, because whoever can replace these files
 chooses the app registration and tenant a sign-in goes through; remove that
-access with `chmod go-w`. If they can only list one of them, a command that
+access with `chmod go-w`, or choose a directory of your own. If they can only list one of them, a command that
 saves metadata, such as `auth login`, warns that the names of the signed-in
 accounts are visible and carries on. None of this applies on Windows, where
 the directory inherits the profile's access control.

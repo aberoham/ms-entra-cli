@@ -31,6 +31,29 @@ pub struct ClientConfig {
     pub tenant_id: String,
 }
 
+/// The registration saved for an address, ignoring case. Sign-ins save
+/// lower-case addresses, so that entry wins over one in another case.
+fn registration<'a>(
+    saved: &'a BTreeMap<String, ClientConfig>,
+    email: &str,
+) -> Option<(&'a String, &'a ClientConfig)> {
+    saved
+        .get_key_value(&email.to_ascii_lowercase())
+        .or_else(|| {
+            saved
+                .iter()
+                .find(|(address, _)| address.eq_ignore_ascii_case(email))
+        })
+}
+
+/// Removes every entry for an address, ignoring case, and says whether there
+/// was one.
+fn remove_registrations(saved: &mut BTreeMap<String, ClientConfig>, email: &str) -> bool {
+    let before = saved.len();
+    saved.retain(|address, _| !address.eq_ignore_ascii_case(email));
+    saved.len() != before
+}
+
 impl Config {
     pub fn load() -> Result<Self> {
         refuse_shared_directories()?;
@@ -63,7 +86,10 @@ impl Config {
     }
 
     pub fn client_for(&self, email: &str) -> ClientConfig {
-        let mut client = self.clients.get(email).cloned().unwrap_or_default();
+        let mut client = self
+            .saved_client(email)
+            .map(|(_, client)| client.clone())
+            .unwrap_or_default();
         if client.tenant_id.is_empty() {
             client.tenant_id = DEFAULT_TENANT_ID.to_owned();
         }
@@ -72,12 +98,43 @@ impl Config {
 }
 
 impl Config {
+    /// The everyday registration saved for an account, with the address it
+    /// is saved under.
+    pub fn saved_client(&self, email: &str) -> Option<(&String, &ClientConfig)> {
+        registration(&self.clients, email)
+    }
+
+    /// The registrations in force: `saved_client` for each address, without
+    /// the entries it passes over.
+    pub fn saved_clients(&self) -> impl Iterator<Item = (&String, &ClientConfig)> {
+        self.clients.iter().filter(|(email, _)| {
+            self.saved_client(email)
+                .is_some_and(|(winner, _)| winner == *email)
+        })
+    }
+
+    /// Saves an account's everyday registration in place of any entry for
+    /// the same address in another case.
+    pub fn set_client(&mut self, email: &str, client: ClientConfig) {
+        remove_registrations(&mut self.clients, email);
+        self.clients.insert(email.to_owned(), client);
+    }
+
     /// The audit registration saved for an account, if it has one.
     pub fn audit_client_for(&self, email: &str) -> Option<&ClientConfig> {
-        self.audit_clients
-            .iter()
-            .find(|(account, _)| account.eq_ignore_ascii_case(email))
-            .map(|(_, client)| client)
+        registration(&self.audit_clients, email).map(|(_, client)| client)
+    }
+
+    /// `set_client` for the audit registration.
+    pub fn set_audit_client(&mut self, email: &str, client: ClientConfig) {
+        remove_registrations(&mut self.audit_clients, email);
+        self.audit_clients.insert(email.to_owned(), client);
+    }
+
+    /// Removes an account's audit registration, in whatever case it is
+    /// saved, and says whether there was one.
+    pub fn remove_audit_client(&mut self, email: &str) -> bool {
+        remove_registrations(&mut self.audit_clients, email)
     }
 
     /// Whether any account saved this client id as its audit registration.
@@ -151,14 +208,32 @@ pub fn refuse_shared_directories() -> Result<()> {
     refuse_shared_directory(&accounts_dir()?)
 }
 
-/// Refuses a configuration directory that other users can write to. The
+/// Whether a directory's owner is someone else. The administrator, `root`,
+/// can change any file already, and may use a user's directory, as `sudo`
+/// does on macOS.
+#[cfg(unix)]
+fn owned_by_another(owner: u32, user: u32) -> bool {
+    owner != user && owner != 0 && user != 0
+}
+
+/// Refuses a configuration directory that other users own or can write to. The
 /// files in it choose the app registration and tenant a sign-in goes
 /// through, so whoever can replace them can redirect it. A directory that
 /// does not exist yet is fine: it will be created private.
 pub fn refuse_shared_directory(path: &Path) -> Result<()> {
+    // SAFETY: geteuid takes nothing, cannot fail and touches no memory.
+    #[cfg(unix)]
+    let user = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let user = 0;
+    refuse_shared_directory_as(path, user)
+}
+
+/// `refuse_shared_directory` for the user with this id.
+fn refuse_shared_directory_as(path: &Path, user: u32) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -167,6 +242,12 @@ pub fn refuse_shared_directory(path: &Path) -> Result<()> {
                     .context(format!("checking config directory {}", path.display())));
             }
         };
+        if metadata.is_dir() && owned_by_another(metadata.uid(), user) {
+            return Err(EntraError::message(format!(
+                "config directory {} belongs to another user, who can change the files in it; choose a directory of your own with ENTRA_CONFIG_DIR",
+                path.display()
+            )));
+        }
         let mode = metadata.permissions().mode() & 0o777;
         if metadata.is_dir() && mode & 0o022 != 0 {
             return Err(EntraError::message(format!(
@@ -176,7 +257,7 @@ pub fn refuse_shared_directory(path: &Path) -> Result<()> {
         }
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = (path, user);
     Ok(())
 }
 
@@ -333,6 +414,80 @@ mod tests {
             "an existing directory is left alone"
         );
         assert_eq!(mode(&existing.join("accounts")), 0o700);
+    }
+
+    #[test]
+    fn the_lower_case_registration_wins_and_a_sign_in_replaces_the_others() {
+        let client = |id: &str| ClientConfig {
+            client_id: id.into(),
+            tenant_id: String::new(),
+        };
+        let mut config = Config::default();
+        config
+            .clients
+            .insert("Jane@example.test".into(), client("old"));
+        let saved = |config: &Config, email: &str| {
+            config
+                .saved_client(email)
+                .map(|(_, client)| client.client_id.clone())
+        };
+        assert_eq!(saved(&config, "jane@example.test").unwrap(), "old");
+        config
+            .clients
+            .insert("jane@example.test".into(), client("new"));
+        for email in ["jane@example.test", "Jane@example.test"] {
+            assert_eq!(saved(&config, email).unwrap(), "new");
+            assert_eq!(config.client_for(email).client_id, "new");
+        }
+        let in_force: Vec<_> = config.saved_clients().map(|(email, _)| email).collect();
+        assert_eq!(in_force, ["jane@example.test"]);
+        config.set_client("jane@example.test", client("newest"));
+        assert_eq!(config.clients.len(), 1);
+        assert_eq!(saved(&config, "JANE@example.test").unwrap(), "newest");
+        assert_eq!(saved(&config, "john@example.test"), None);
+
+        // The audit registrations follow the same rules.
+        let audit = |config: &Config| {
+            config
+                .audit_client_for("jane@example.test")
+                .map(|client| client.client_id.clone())
+        };
+        for (email, id) in [("Jane@example.test", "old"), ("jane@example.test", "new")] {
+            config.audit_clients.insert(email.into(), client(id));
+            assert_eq!(audit(&config).unwrap(), id);
+        }
+        let mut signed_in = config.clone();
+        signed_in.set_audit_client("jane@example.test", client("newest"));
+        assert_eq!(signed_in.audit_clients.len(), 1);
+        assert_eq!(audit(&signed_in).unwrap(), "newest");
+        assert!(config.remove_audit_client("jane@example.test"));
+        assert!(config.audit_clients.is_empty());
+        assert!(!config.remove_audit_client("jane@example.test"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_of_another_user_is_not_trusted() {
+        assert!(owned_by_another(502, 501));
+        assert!(!owned_by_another(501, 501));
+        assert!(!owned_by_another(0, 501), "root can change any file anyway");
+        assert!(
+            !owned_by_another(501, 0),
+            "sudo with the user's own directory"
+        );
+
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir().unwrap();
+        let owner = fs::metadata(dir.path()).unwrap().uid();
+        refuse_shared_directory_as(dir.path(), owner).unwrap();
+        // Tests run as root create directories every user accepts.
+        if owner != 0 {
+            let error = refuse_shared_directory_as(dir.path(), owner + 1).unwrap_err();
+            assert!(
+                error.to_string().contains("belongs to another user"),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]

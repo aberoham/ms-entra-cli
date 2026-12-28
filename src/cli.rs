@@ -1320,6 +1320,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         wrap_untrusted: cli.wrap_untrusted,
         lookup: None,
         account: None,
+        announced: Default::default(),
     };
     let store: Arc<dyn CredentialStore> = Arc::new(KeyringStore);
     match cli.command.clone() {
@@ -1829,7 +1830,11 @@ async fn run_auth(
                     vec![
                         listed.account.email.clone(),
                         listed.account.display_name.clone(),
-                        if listed.account.email == config.default_account {
+                        if listed
+                            .account
+                            .email
+                            .eq_ignore_ascii_case(&config.default_account)
+                        {
                             "*".into()
                         } else {
                             String::new()
@@ -1881,13 +1886,7 @@ async fn run_logout(
     // Read again under the lock, so a concurrent audit sign-in's entry is
     // seen and removed rather than overwritten by a stale copy.
     let mut config = Config::load().map_err(|error| error.context("loading config"))?;
-    let mut changed = config
-        .audit_clients
-        .keys()
-        .find(|account| account.eq_ignore_ascii_case(&email))
-        .cloned()
-        .and_then(|key| config.audit_clients.remove(&key))
-        .is_some();
+    let mut changed = config.remove_audit_client(&email);
     if !audit_only {
         let auth = Authenticator::new(store, "", DEFAULT_TENANT_ID)?;
         auth.logout(&email)?;
@@ -2296,7 +2295,7 @@ async fn run_audit_login(
             &signed_in.refresh_token,
         ),
     )?;
-    config.audit_clients.insert(email.clone(), registration);
+    config.set_audit_client(&email, registration);
     config
         .save()
         .map_err(|error| error.context("saving config"))?;
@@ -2429,7 +2428,7 @@ fn directory_tenant(tenant: &str) -> Option<&str> {
 /// signed out names nobody, so the account just signed in replaces it.
 fn record_login(info: &AccountInfo, client: ClientConfig) -> Result<()> {
     let mut config = Config::load().map_err(|error| error.context("loading config"))?;
-    config.clients.insert(info.email.clone(), client);
+    config.set_client(&info.email, client);
     let accounts = crate::auth::list_accounts()?;
     if !is_stored_account(&config.default_account, &accounts) {
         config.default_account = info.email.clone();
@@ -2535,14 +2534,15 @@ fn saved_tenant_for<'a>(
     let preferred = non_empty(account).or(non_empty(Some(&config.default_account)));
     if let Some(tenant) = preferred.and_then(|wanted| {
         config
-            .clients
-            .iter()
-            .find(|(email, _)| email.eq_ignore_ascii_case(wanted))
+            .saved_client(wanted)
             .and_then(|(_, client)| tenant_of(client))
     }) {
         return Ok(Some(tenant));
     }
-    let mut tenants: Vec<&str> = config.clients.values().filter_map(tenant_of).collect();
+    let mut tenants: Vec<&str> = config
+        .saved_clients()
+        .filter_map(|(_, client)| tenant_of(client))
+        .collect();
     tenants.sort_by_key(|tenant| tenant.to_ascii_lowercase());
     tenants.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
     match tenants.as_slice() {
@@ -2562,13 +2562,7 @@ fn saved_registration<'a>(
     let usable = |(email, client): (&'a String, &'a ClientConfig)| {
         (!client.client_id.trim().is_empty()).then_some((email.as_str(), client))
     };
-    let lookup = |wanted: &str| {
-        config
-            .clients
-            .iter()
-            .find(|(email, _)| email.eq_ignore_ascii_case(wanted))
-            .and_then(usable)
-    };
+    let lookup = |wanted: &str| config.saved_client(wanted).and_then(usable);
     if let Some(account) = non_empty(account) {
         return lookup(account).ok_or_else(|| {
             EntraError::message(format!(
@@ -2579,7 +2573,7 @@ fn saved_registration<'a>(
     if let Some(found) = non_empty(Some(&config.default_account)).and_then(lookup) {
         return Ok(found);
     }
-    let saved: Vec<_> = config.clients.iter().filter_map(usable).collect();
+    let saved: Vec<_> = config.saved_clients().filter_map(usable).collect();
     let first = saved.first().copied();
     let shared = first.filter(|(_, first)| {
         saved.iter().all(|(_, client)| {
@@ -3008,6 +3002,12 @@ fn announce_name_match(
         person_label(&named.user),
         crate::graph::set_aside_clause(&named.set_aside)
     );
+    // By object id: two people can share every text shown. The last line
+    // printed always names the person the answer is about.
+    let announcement = format!("{} {:?}", named.user.id, named.matched);
+    if !output.announced.changes_to(announcement) {
+        return Ok(());
+    }
     match (output.format, named.matched) {
         (OutputFormat::Table, NameMatch::Prefix) => writeln!(
             stdout,
@@ -3388,9 +3388,7 @@ fn token_refresher(
 /// generic tenant.
 fn everyday_registration<'a>(config: &'a Config, account: &'a AccountInfo) -> (&'a str, &'a str) {
     let configured = config
-        .clients
-        .iter()
-        .find(|(email, _)| email.eq_ignore_ascii_case(&account.email))
+        .saved_client(&account.email)
         .map(|(_, client)| client);
     let client_id = configured
         .map(|client| client.client_id.as_str())
@@ -3406,9 +3404,7 @@ fn everyday_registration<'a>(config: &'a Config, account: &'a AccountInfo) -> (&
 
 fn configured_tenant<'a>(config: &'a Config, account: &AccountInfo) -> Option<&'a str> {
     config
-        .clients
-        .iter()
-        .find(|(email, _)| email.eq_ignore_ascii_case(&account.email))
+        .saved_client(&account.email)
         .map(|(_, client)| client.tenant_id.as_str())
         .filter(|value| !value.is_empty())
 }
@@ -4590,8 +4586,16 @@ mod tests {
             tenant_id: "00000000-0000-4000-8000-000000000001".into(),
         };
         let stale = ConfigDir::new(&["new@example.test"], "gone@example.test");
+        let mut config = Config::load().unwrap();
+        // An entry written by hand; the sign-in takes its place.
+        config
+            .clients
+            .insert("New@example.test".into(), ClientConfig::default());
+        config.save().unwrap();
         record_login(&account("new@example.test"), client()).unwrap();
         assert_eq!(stale.default_account(), "new@example.test");
+        let saved = Config::load().unwrap().clients;
+        assert_eq!(saved.keys().collect::<Vec<_>>(), ["new@example.test"]);
         drop(stale);
         let valid = ConfigDir::new(
             &["old@example.test", "new@example.test"],
@@ -4892,6 +4896,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         }
     }
 
@@ -5831,6 +5836,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         };
         let mut output = Vec::new();
         write_sign_in_activity(
@@ -5865,6 +5871,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         };
         let mut output = Vec::new();
         write_sign_in_activity(
@@ -7218,6 +7225,49 @@ mod tests {
             stdout.starts_with("WARNING: \"Jones\" was looked up by name"),
             "{stdout}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_retry_announces_the_same_person_once_and_another_one_again() {
+        // The same texts, another person.
+        let namesake = || {
+            let mut namesake = samantha();
+            namesake["id"] = json!("00000000-0000-4000-8000-000000000079");
+            namesake
+        };
+        // The same person, whose address changed between the attempts.
+        let moved = || {
+            let mut moved = samantha();
+            moved["userPrincipalName"] = json!("moved@example.test");
+            moved
+        };
+        for output in [table_output(), json_output(false), plain_output()] {
+            for (person, announced) in [
+                (samantha(), true),
+                (moved(), false),
+                (namesake(), true),
+                (samantha(), true),
+            ] {
+                // Each attempt works on a clone, as a retry does.
+                let (_, stdout, stderr) =
+                    announce(output.clone(), "Samantha Jones", person.clone()).await;
+                let said = stdout + &stderr;
+                assert_eq!(
+                    said.contains("Samantha Jones"),
+                    announced,
+                    "{person}: {said}"
+                );
+            }
+        }
+
+        // The same person by a looser match gets the stronger warning.
+        let output = table_output();
+        announce(output.clone(), "Samantha Jones", samantha()).await;
+        let mut renamed = samantha();
+        renamed["displayName"] = json!("Samantha Jones-Smith");
+        renamed["surname"] = json!("Smith");
+        let (_, stdout, _) = announce(output.clone(), "Samantha Jones", renamed).await;
+        assert!(stdout.starts_with("WARNING:"), "{stdout}");
     }
 
     #[tokio::test]

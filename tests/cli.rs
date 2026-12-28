@@ -395,6 +395,30 @@ fn user_list_group_validation_reports_json_errors_on_stdout() {
 }
 
 #[test]
+fn auth_list_marks_a_default_saved_in_another_case() {
+    let temporary = tempfile::tempdir().unwrap();
+    let accounts = temporary.path().join("accounts");
+    std::fs::create_dir(&accounts).unwrap();
+    std::fs::write(
+        temporary.path().join("config.json"),
+        r#"{"default_account": "Jane@Example.test"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        accounts.join("jane@example.test.json"),
+        r#"{"email": "jane@example.test", "display_name": "Jane", "tenant_id": "", "client_id": "", "login_time": ""}"#,
+    )
+    .unwrap();
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_CONFIG_DIR", temporary.path())
+        .args(["auth", "list", "--plain"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("*"));
+}
+
+#[test]
 fn unknown_group_kind_fails_before_authentication() {
     let temporary = tempfile::tempdir().unwrap();
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));

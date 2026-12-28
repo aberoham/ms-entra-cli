@@ -95,6 +95,43 @@ application identifier, the team identifier and the access group, and does not e
 signature's entitlements with the requested ones exactly. Renew the profile
 before it expires; macOS refuses to launch a bundle whose profile has expired.
 
+## Local builds signed with your own certificate
+
+`contrib/resign.sh` signs a source build with a self-signed certificate from
+your login keychain, so that a keychain "Always Allow" grant outlasts a
+rebuild. That convenience is weaker than a Developer ID release signature,
+and it is worth knowing how.
+
+This concerns the everyday sign-in. A local build cannot reach the audit
+sign-in, which stays behind Touch ID.
+
+After "Always Allow", macOS releases the stored token to any program that is
+signed with the same certificate and carries the same identifier
+(`io.github.aberoham.entra-cli` unless `ENTRA_BUNDLE_ID` says otherwise). It
+no longer checks which binary is asking. The grant is therefore as strong as
+the certificate's private key:
+
+- When `codesign` first uses the key, macOS asks whether to allow it. Choose
+  **Allow**, not **Always Allow**. With **Always Allow**, any program running
+  as you can have `codesign` sign another binary with that certificate and
+  identifier, and that binary then reads the token without a prompt. With
+  **Allow**, each signing asks again.
+- Prefer a certificate used for this tool only, named `entra-cli-signer`, and
+  keep it in the login keychain, which locks when you log out. Without one,
+  the script uses `teams-cli-signer`, the sibling Teams tool's certificate, if
+  it finds it.
+- If something else may have used the key, make a certificate with a new name,
+  sign the build again with `SIGN_IDENTITY` set to that name, and delete the
+  old certificate in Keychain Access. Then run `entra auth logout <email>` and
+  `entra auth login`, with the options you used before such as `--directory`,
+  for each account that `entra auth list` shows. That replaces the keychain
+  items whose grants name the old certificate. A token that was already read survives a
+  logout, so also have the account's sessions revoked in Microsoft Entra.
+
+A build left ad-hoc signed has none of this exposure: its grant names that
+exact binary, which is why macOS asks again after every rebuild. Release
+binaries are signed with a Developer ID key that is not on your machine.
+
 ## Signing your own build
 
 Someone who maintains their own fork can publish signed bundles under their
@@ -118,7 +155,7 @@ keeps its own sign-ins.
 
 The signing job also notarizes each bundle with the team API key. `APPLE_NOTARY_KEY_P8_BASE64` is a `release` environment secret; `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID` are variables. The key reaches only the sign step, and is decoded into a private temporary directory for one submission. The job fails unless Apple returns `Accepted`. The helper submits a `ditto` zip of the bundle, then staples the ticket to the bundle itself, so Gatekeeper can check it offline. The workflow unpacks and repacks the archive in separate steps, so only the helper has the profile and the notary key in its environment. Last, the helper makes every file in the bundle readable by all users, because it runs under a private umask.
 
-After signing, a separate job unpacks each macOS archive to be published on an Intel Mac and checks the signature, the entitlements, the stapled ticket and Gatekeeper's assessment, and for the Intel archive that `bin/entra version` runs through the link. `run-apple-silicon`, which the release does not wait for, runs the Apple silicon archive. Neither job can show that the keychain honours the profile.
+After signing, a separate job unpacks each macOS archive to be published, checks the signature, the entitlements, the stapled ticket and Gatekeeper's assessment, and runs `bin/entra version` through the link. On GitHub's Intel image, used when `MAC_RUNNER` is unset, it cannot run the Apple silicon archive. `run-apple-silicon`, which the release does not wait for, runs the Apple silicon archive. Neither job can show that the keychain honours the profile.
 
 ## Verification builds
 
