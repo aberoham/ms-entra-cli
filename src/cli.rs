@@ -7682,6 +7682,14 @@ mod tests {
             .await
             .unwrap();
 
+        // Compared as a whole: Windows stores one credential under several keys.
+        let sorted_keys = || {
+            let mut keys = store.keys();
+            keys.sort();
+            keys
+        };
+        let before = sorted_keys();
+
         let error = sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
             .await
             .unwrap_err()
@@ -7694,7 +7702,8 @@ mod tests {
             stored_access_token(&store, "jane@example.test").as_deref(),
             Some("guest-access")
         );
-        assert_eq!(store.keys().len(), 1);
+        assert_eq!(sorted_keys(), before);
+        assert_eq!(crate::auth::list_accounts().unwrap().len(), 1);
     }
 
     #[tokio::test]
