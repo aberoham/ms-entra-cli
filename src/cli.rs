@@ -152,9 +152,9 @@ sentences."
 Signed-in account to use, by primary email, sign-in name or alias. \
 'entra auth list' shows the accounts.
 
-Without it, user and group commands start with the default account and retry \
-with each other signed-in account when one is refused; 'user get --jsonl' does \
-not. licences, reports, mfa, domains and policy use the default account only. \
+Without it, user and group commands start with the default account and, when \
+it is refused, retry with each other account signed in to the same directory; \
+'user get --jsonl' does not. licences, reports, mfa, domains and policy use the default account only. \
 audit commands match --account exactly against a \
 stored address, and without it use the default or the only stored account."
     )]
@@ -274,7 +274,8 @@ There is no command that walks the whole tree downwards. Use 'entra user list \
 from that.
 
 Without --account, a command refused for the default account is retried with \
-each other signed-in account; 'user get --jsonl' is not.",
+each other account signed in to the same directory; 'user get --jsonl' is \
+not.",
         after_help = "\
 Examples:
   entra user get jane.doe@example.com
@@ -299,7 +300,7 @@ names are not unique, so find a group by name with 'search'.
 
 These commands need GroupMember.Read.All: sign in with 'entra auth login \
 --directory --groups'. Without --account, a command refused for the default \
-account is retried with each other signed-in account.",
+account is retried with each other account signed in to the same directory.",
         after_help = "\
 Examples:
   entra group get sales-team@example.com
@@ -2523,7 +2524,8 @@ fn tenant_or_default(tenant: Option<&str>) -> String {
 }
 
 /// A command that reads the directory with the everyday sign-in and may be
-/// retried with another signed-in account when one is refused.
+/// retried with another account signed in to the same directory when one is
+/// refused.
 #[derive(Debug, Clone)]
 enum DirectoryCommand {
     User(UserCommand),
