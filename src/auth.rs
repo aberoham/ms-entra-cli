@@ -486,7 +486,7 @@ fn account_name(
     sign_in_name: &str,
     object_id: &str,
     tenant_id: &str,
-    stored: impl Fn(&str) -> Option<AccountInfo>,
+    stored: impl Fn(&str) -> Result<Option<AccountInfo>>,
 ) -> Result<(String, bool)> {
     let mail = mail.trim().to_ascii_lowercase();
     let sign_in_name = sign_in_name.trim().to_ascii_lowercase();
@@ -500,13 +500,14 @@ fn account_name(
             "profile response contained no mail or userPrincipalName",
         ));
     }
-    let taken = |name: &str| {
-        stored(name).is_some_and(|stored| is_another_object(&stored, object_id, tenant_id))
+    // An account that cannot be read is an error, not a free name.
+    let taken = |name: &str| -> Result<bool> {
+        Ok(stored(name)?.is_some_and(|stored| is_another_object(&stored, object_id, tenant_id)))
     };
-    if !taken(&first) {
+    if !taken(&first)? {
         return Ok((first, false));
     }
-    if !sign_in_name.is_empty() && sign_in_name != first && !taken(&sign_in_name) {
+    if !sign_in_name.is_empty() && sign_in_name != first && !taken(&sign_in_name)? {
         return Ok((sign_in_name, true));
     }
     Err(EntraError::message(format!(
@@ -998,17 +999,15 @@ impl Authenticator {
         refuse_everyday_grant("the account signing in", &token.scope)?;
         let me = self.signed_in_profile(&token.access_token).await?;
         let mail = me.mail.trim().to_ascii_lowercase();
-        // An address that cannot name a file names no stored account either.
+        // Checked again here: the directory may have changed while the
+        // person was signing in, and the account files decide the name.
+        config::refuse_shared_directories()?;
         let (email, renamed) = account_name(
             &mail,
             &me.user_principal_name,
             &me.id,
             &self.tenant_id,
-            |name| {
-                account_file_path(name)
-                    .ok()
-                    .and_then(|path| read_account(&path))
-            },
+            stored_account,
         )?;
         if renamed {
             eprintln!(
@@ -1418,8 +1417,28 @@ fn account_file_path(email: &str) -> Result<PathBuf> {
 }
 
 /// The account a file records, or `None` when there is no readable one.
-fn read_account(path: &std::path::Path) -> Option<AccountInfo> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+/// The account saved under `name`, for deciding whose name it is. A name
+/// that cannot name a file names no stored account. A file that is there
+/// but cannot be read or decoded is an error: taking it for a free name
+/// would let a sign-in replace the token of whoever it belongs to.
+fn stored_account(name: &str) -> Result<Option<AccountInfo>> {
+    let Ok(path) = account_file_path(name) else {
+        return Ok(None);
+    };
+    let unreadable = |reason: String| {
+        EntraError::message(format!(
+            "the account file {} cannot be read ({reason}), so this sign-in cannot tell whether {} is already another account; repair or remove the file, then sign in again",
+            sanitize_multiline(&path.display().to_string()),
+            sanitize_multiline(name)
+        ))
+    };
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| unreadable(error.to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable(error.to_string())),
+    }
 }
 
 fn save_account(info: &AccountInfo) -> Result<()> {
@@ -2032,10 +2051,10 @@ mod tests {
         stored: &[(&str, AccountInfo)],
     ) -> Result<(String, bool)> {
         account_name(mail, sign_in_name, object, tenant, |name| {
-            stored
+            Ok(stored
                 .iter()
                 .find(|(stored_name, _)| *stored_name == name)
-                .map(|(_, account)| account.clone())
+                .map(|(_, account)| account.clone()))
         })
     }
 

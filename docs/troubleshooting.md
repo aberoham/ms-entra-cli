@@ -220,7 +220,8 @@ no longer accepted: run `entra auth login`. One that says it "could not be
 refreshed" carries the reason after it. A network failure or a busy
 credential store passes, so retry; a refusal from Microsoft Entra, such as a
 revoked or expired refresh token, needs `entra auth login`. `auth status`
-never refreshes after a 401, so it shows the stored token as it is, and the
+does not refresh after a 401 in its own check, so it shows the stored token as
+it is, and the
 audit commands never do either.
 
 To pick up a newly consented permission deliberately, use `auth refresh`:

@@ -7979,6 +7979,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_account_file_that_cannot_be_decoded_stops_a_sign_in_under_its_name() {
+        let config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+        sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+            .await
+            .unwrap();
+        let file = config
+            .directory
+            .path()
+            .join("accounts")
+            .join("jane@example.test.json");
+        std::fs::write(&file, b"{ not json").unwrap();
+
+        // The guest carries the same mail. With the file unreadable nothing
+        // says whose name it is, so the home token must not be replaced.
+        let error = sign_in(store.clone(), DIRECTORY_B, "guest-access", guest_profile())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot be read"), "{error}");
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-access")
+        );
+    }
+
+    #[tokio::test]
     async fn a_first_sign_in_that_cannot_save_its_account_leaves_no_token() {
         let config = ConfigDir::new(&[], "");
         let store = Arc::new(crate::secrets::test_support::MemoryStore::default());

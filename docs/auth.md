@@ -777,7 +777,13 @@ object replaces its token as before. For a stored account with no `object_id`,
 the two are different only when both were signed in through a specific tenant
 ID and the IDs differ. When the sign-in name is taken by a different object
 too, or is the same address, there is no free name: `auth login` fails and
-names the stored account to sign out first.
+names the stored account to sign out first. It also fails when the account
+file under that name is there but cannot be read, and names the file.
+
+The check reads the account files of the configuration directory in use.
+The credential store is shared by every `ENTRA_CONFIG_DIR`, so two
+configuration directories that sign in under the same account name share one
+token, and the later sign-in replaces it.
 
 On Unix-like systems, a directory that `entra` creates has mode `0700`, and
 metadata files are written atomically with mode `0600`. A directory that
@@ -810,8 +816,10 @@ expiry (`expires_at`). When background refresh runs:
   token once and repeats the read. If that refresh fails, or Graph refuses
   the new token too, the command fails and names `entra auth login`. A 401
   that names a missing permission (`Authentication_MSGraphPermissionMissing`)
-  is a permission refusal and is not retried this way. `auth status` does not
-  do this: it reports on the stored token as it is. Neither do the audit
+  is a permission refusal and is not retried this way. The check `auth status`
+  makes does not do this: it reports on the stored token as it is. (Resolving
+  an `--account` alias reads each stored account's profile first, as for any
+  command, and that read can refresh.) Neither do the audit
   commands, which never renew their token during a command, and the request
   that creates an audit query is never sent twice.
 
