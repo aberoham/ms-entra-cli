@@ -90,3 +90,38 @@ jobs:
         run: |
           cargo clippy --all-targets --locked --features keychain-selftest -- -D warnings
           cargo test --all-targets --locked --features keychain-selftest
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup installs the release named in rust-toolchain.toml.
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup component add llvm-tools-preview
+          rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-llvm-cov
+      # Line coverage of the tests on Linux. It reports and does not gate:
+      # the figure says where tests are missing, not whether they are good.
+      - name: Measure coverage
+        run: |
+          cargo llvm-cov --all-targets --locked --lcov --output-path lcov.info
+          {
+            echo '### Test coverage'
+            echo '```'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: error
