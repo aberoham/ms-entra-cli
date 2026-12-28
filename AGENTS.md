@@ -202,8 +202,11 @@ An account is named by primary mail, else sign-in name, as `account_name` in
 `auth.rs` decides. When that mail already names a stored account for a
 different directory object, the sign-in is stored under its sign-in name, so
 a guest sign-in in another tenant cannot replace the home account's token.
-When no name is free the sign-in is refused; it is never stored over another
-object's token. The audit sign-in keeps the plain address, mail else sign-in
+When no name is free the sign-in is refused, and so is one whose name is held
+by an account file that cannot be read. Two limits: a stored account with no
+`object_id` is another object only when both tenants are specific and differ,
+and the credential store is shared by every `ENTRA_CONFIG_DIR`, so the check
+sees only the accounts of the directory in use. The audit sign-in keeps the plain address, mail else sign-in
 name.
 
 Never change the permissions of a configuration directory that already

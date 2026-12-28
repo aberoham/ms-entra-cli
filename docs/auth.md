@@ -765,7 +765,13 @@ object replaces its token as before. For a stored account with no `object_id`,
 the two are different only when both were signed in through a specific tenant
 ID and the IDs differ. When the sign-in name is taken by a different object
 too, or is the same address, there is no free name: `auth login` fails and
-names the stored account to sign out first.
+names the stored account to sign out first. It also fails when the account
+file under that name is there but cannot be read, and names the file.
+
+The check reads the account files of the configuration directory in use.
+The credential store is shared by every `ENTRA_CONFIG_DIR`, so two
+configuration directories that sign in under the same account name share one
+token, and the later sign-in replaces it.
 
 On Unix-like systems, a directory that `entra` creates has mode `0700`, and
 metadata files are written atomically with mode `0600`. A directory that
