@@ -190,8 +190,7 @@ userPrincipalName,manager.
 
 It has no effect on --json output, on the 'user chain' tree, on the \
 'user get' record and its --all or --group views, on the 'group get' record, \
-or on any other single record that --plain prints as 'field<TAB>value' lines. \
-It does apply to the 'user get --sign-in-activity' table. 'audit records --jsonl' and 'user get --jsonl' refuse it."
+or on any single record's --plain lines. It does apply to the 'user get --sign-in-activity' table. 'audit records --jsonl' and 'user get --jsonl' refuse it."
     )]
     select: String,
     /// Whether --select or ENTRA_SELECT was given, even as an empty value.
