@@ -92,8 +92,19 @@ cargo build --release
 
 - Human table/detail output is the default. `--json` emits
   `{ "results": ..., "count": ... }`; `--results-only` removes that envelope.
-- Deep `user get --all/--group` output is Graph's unmapped object in JSON/plain
-  modes, matching the original command contract.
+- Deep `user get --all/--group` output in JSON is Graph's unmapped object,
+  with no envelope.
+- `--plain` is always tab-separated with no header row. A list is one row per
+  item. A single record is one `field<TAB>value` line per field, named as in
+  `--json`, through `write_plain_record`; a deep record has a line for every
+  requested attribute. A list or object value is compact JSON, null is empty,
+  and every value is sanitised so it holds no tab or line break. Where the
+  table prints a sentence, `--plain` prints nothing. A deep `user list` has
+  too many columns for a table and needs `--json` or `--plain`; its columns
+  lead with `id` and never depend on the order or repetition of `--group`.
+  `audit query create` and `get`, `policy security-defaults` and `reports
+  settings` keep their two-column label and value rows. JSON wins over
+  `--plain` when both are requested, with a `warning:` on standard error.
 - JSON errors are `{ "error": { "code": ..., "status": ..., "message": ... } }`.
   Human errors go to stderr. Do not place diagnostics on JSON stdout.
 - Commands return exit code `0` on success and `1` on failure, including
@@ -105,8 +116,7 @@ cargo build --release
   and Unicode spaces into one space; `sanitize_multiline` keeps line breaks
   and tabs. Both keep other non-ASCII code points, because real names use
   them; removing joiners or variation selectors can still change how some
-  text renders. JSON output, including deep `--plain` records, keeps the
-  directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
+  text renders. JSON output keeps the directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
   result types.
 - `--no-write` refuses `audit query create` before account lookup, any
   prompt or any network call; every other command only reads and still runs.
@@ -431,7 +441,9 @@ Preserve these rules:
 - Keep asynchronous I/O under Tokio and carry request timeouts through the
   shared clients.
 - Use `wiremock` for HTTP behaviour, in-memory credential stores for token
-  tests, and `assert_cmd` for process-level CLI contracts. Never require live
+  tests, and `assert_cmd` for process-level CLI contracts. Use `proptest` for
+  functions that must hold for any directory text, such as `sanitize` and
+  `odata_literal`. Never require live
   tenant credentials in automated tests.
 - Keep `README.md`, `docs/command-reference.md`, `docs/auth.md`,
   `docs/troubleshooting.md`, and `SKILL.md` consistent with user-visible flags,
