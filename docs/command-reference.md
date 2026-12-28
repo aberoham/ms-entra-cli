@@ -754,8 +754,8 @@ entra group search <text> [-n 25]
 These commands read groups of every kind: distribution lists, mail-enabled
 security groups, Microsoft 365 groups and security groups. They use the
 `--groups` sign-in (`GroupMember.Read.All`) and, like the user commands, retry
-a refused command with each other signed-in account unless `--account` is
-given.
+a refused command with each other account signed in to the same directory
+unless `--account` is given.
 
 `get`, `members` and `owners` take the group's primary email address, any of
 its aliases, or its object id. An address is matched against `mail` and every

@@ -1757,7 +1757,9 @@ impl GraphClient {
         self.get_with_token(&url, shown, &fresh)
             .await
             .map_err(|error| {
-                if error.metadata().1 == 401 {
+                // A missing permission met with the new token is that
+                // refusal, not a second stale token.
+                if error.metadata().1 == 401 && !error.is_authorization_failure() {
                     error.context(AGAIN)
                 } else {
                     error

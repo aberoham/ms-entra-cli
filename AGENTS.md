@@ -209,8 +209,11 @@ An account is named by primary mail, else sign-in name, as `account_name` in
 `auth.rs` decides. When that mail already names a stored account for a
 different directory object, the sign-in is stored under its sign-in name, so
 a guest sign-in in another tenant cannot replace the home account's token.
-When no name is free the sign-in is refused; it is never stored over another
-object's token. The audit sign-in keeps the plain address, mail else sign-in
+When no name is free the sign-in is refused, and so is one whose name is held
+by an account file that cannot be read. Two limits: a stored account with no
+`object_id` is another object only when both tenants are specific and differ,
+and the credential store is shared by every `ENTRA_CONFIG_DIR`, so the check
+sees only the accounts of the directory in use. The audit sign-in keeps the plain address, mail else sign-in
 name.
 
 Never change the permissions of a configuration directory that already
@@ -450,7 +453,7 @@ For shell changes, also run `bash -n` and ShellCheck. For workflow changes,
 run `actionlint` and `zizmor`. For dependency changes, run
 `cargo deny check advisories bans sources`; `.github/workflows/audit.yml`
 runs it weekly and whenever the dependencies change, against `deny.toml`,
-where an accepted advisory is listed with its reason. CI also reports line
+where any accepted advisory must be listed with its reason; none is today. CI also reports line
 coverage from `cargo llvm-cov` and does not gate on it. Mock tests need loopback access because
 `wiremock` binds a local port. A passing suite is not evidence that the tenant
 granted the advertised scopes; report live Graph validation separately and use

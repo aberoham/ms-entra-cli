@@ -96,7 +96,8 @@ entra auth login --browser --directory \
 For `user` and `group` commands, omit `--account` unless a particular identity is required.
 The default credential is tried first; a typed Graph permission or role refusal
 makes the tool try the other accounts signed in to the same directory, and
-`--json` then names the one that answered as `"account"`. An account in
+`--json` then names the one that answered as `"account"` in the envelope
+(deep `user get` records and `--results-only` have no envelope). An account in
 another directory is never tried. `user get --jsonl` is the
 exception: a batch uses one account and stops on a refusal. An ordinary default account
 and a separate administrator identity can therefore coexist without making
