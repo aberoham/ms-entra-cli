@@ -413,7 +413,7 @@ consent can change existing tenant-wide grants, so check the grants afterwards
 4. Under **Redirect URI**, select **Public client/native (mobile & desktop)**
    and enter `http://localhost/callback`. Select **Register**.
 
-   Browser sign-in binds a random loopback port on `127.0.0.1` and sends
+   Browser sign-in binds a random loopback port on `127.0.0.1` and `::1` and sends
    `http://localhost:<port>/callback`. Microsoft Entra ignores the port when
    matching `http://localhost` redirect URIs on public clients, so one entry
    covers any port.
@@ -554,7 +554,7 @@ example when Conditional Access blocks device-code flows or requires a
 compliant device).
 
 Pass `--browser` to use the authorization code flow with PKCE and a loopback
-listener on `127.0.0.1`:
+listener on `127.0.0.1` and `::1`:
 
 ```bash
 entra auth login --browser --directory \
@@ -573,7 +573,8 @@ that commands make.
 
 When sign-in finishes, `entra` reads `/me` and stores the account under
 lowercase `mail`, falling back to lowercase `userPrincipalName` when `mail` is
-empty. Confirm the stored account with:
+empty or already names a different stored person (see
+[Configuration and account metadata files](#configuration-and-account-metadata-files)). Confirm the stored account with:
 
 ```bash
 entra auth list
@@ -680,7 +681,7 @@ entra auth logout jane.doe@example.com
 the same way as `--account`.
 
 Logout deletes the credential from the operating system (OS) store and removes
-`accounts/<lowercase-email>.json`. It also removes the account's audit
+the account's file under `accounts/`. It also removes the account's audit
 sign-in, if any; `auth logout --audit` removes only that (see
 [Status, listing and sign-out](#status-listing-and-sign-out)). Removing the current `default_account`
 moves `default_account` to the first remaining stored account in
@@ -691,8 +692,9 @@ revoke Microsoft sessions or remove saved registration entries from
 ## Token storage
 
 Tokens live only in the OS credential store under service name **`entra`** and
-key `entra:token:<lowercase-email>`. Here `<lowercase-email>` is the lowercase
-`mail` (or lowercase `userPrincipalName` when `mail` is empty) from `/me`.
+key `entra:token:<lowercase-email>`. Here `<lowercase-email>` is the account
+name that `entra auth list` shows: the lowercase `mail` from `/me`, or the
+lowercase `userPrincipalName` when `mail` is empty or already taken.
 Tokens are never written to plain files, and the service name stays separate
 from other Microsoft Graph tools.
 
@@ -748,11 +750,34 @@ Metadata files:
   `audit_clients` map of the audit registration's `client_id` and
   `tenant_id`. Loading `config.json` rejects symlinks and, on
   Unix-like systems, repairs file permissions broader than `0600`.
-- `accounts/<lowercase-email>.json`: holds `email`, `display_name`,
-  `tenant_id`, `client_id` and `login_time` for each signed-in account.
+- `accounts/<account>.json`: holds `email`, `display_name`, `tenant_id`,
+  `client_id`, `login_time` and `object_id` for each signed-in account. Files
+  written before `object_id` was recorded do not have it.
 
-On Unix-like systems, directories are created with mode `0700` and metadata
-files are written atomically with mode `0600`.
+An account is named by the lowercase primary email address of the person who
+signed in, or by their sign-in name when they have no mail address. One
+exception keeps two different people apart: when that email address already
+names a stored account for a different directory object, the new sign-in is
+stored under its sign-in name instead, and `auth login` says so on standard
+error. This happens when you sign in as a guest in a second tenant, where
+your mail address is normally your home address. Signing in again as the same
+object replaces its token as before. For a stored account with no `object_id`,
+the two are different only when both were signed in through a specific tenant
+ID and the IDs differ. When the sign-in name is taken by a different object
+too, or is the same address, there is no free name: `auth login` fails and
+names the stored account to sign out first.
+
+On Unix-like systems, a directory that `entra` creates has mode `0700`, and
+metadata files are written atomically with mode `0600`. A directory that
+already exists keeps its permissions, since `ENTRA_CONFIG_DIR` may name one
+used for other things. If its group or other users can write to it or to its
+`accounts` directory, every command that reads the configuration or the
+stored accounts refuses to run, because whoever can replace these files
+chooses the app registration and tenant a sign-in goes through; remove that
+access with `chmod go-w`. If they can only list one of them, a command that
+saves metadata, such as `auth login`, warns that the names of the signed-in
+accounts are visible and carries on. None of this applies on Windows, where
+the directory inherits the profile's access control.
 
 ### Token renewal and fallback
 
@@ -970,7 +995,8 @@ All `auth` commands honour `--json`, returning `{"results": ..., "count":
 - `auth login --audit --json`: `{"account", "audit": true, "scope"}`.
 - `auth logout --json`: `{"account", "signedOut", "auditSignedOut"}`.
 - `auth list --json`: array of `{"email", "display_name", "tenant_id",
-  "client_id", "login_time", "audit"}` objects.
+  "client_id", "login_time", "audit"}` objects, with `"object_id"` for an
+  account signed in since it was recorded.
 - `auth status --json`: the `whoami` user profile in `results`, with
   `"account"`, `"audit"` and `"expiresAt"` (the actual expiry of the token
   used, even if persistence failed) added to the envelope.

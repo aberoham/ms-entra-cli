@@ -1006,3 +1006,44 @@ fn user_get_jsonl_refuses_an_empty_entra_select_and_reports_invalid_keys_without
         .stdout(predicate::str::contains("\"InvalidKey\""))
         .stderr(predicate::str::contains("no authenticated accounts").not());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_config_directory_others_can_write_to_is_refused_and_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = tempfile::tempdir().unwrap();
+    let shared = temporary.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_CONFIG_DIR", &shared)
+        .args(["auth", "status"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("other users can change the files"));
+    let mode = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o777);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_accounts_directory_others_can_write_to_is_refused_before_it_is_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = tempfile::tempdir().unwrap();
+    let accounts = temporary.path().join("accounts");
+    std::fs::create_dir(&accounts).unwrap();
+    std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o777)).unwrap();
+    for arguments in [
+        &["auth", "list"][..],
+        &["user", "get", "someone@example.test"],
+    ] {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+        command
+            .env("ENTRA_CONFIG_DIR", temporary.path())
+            .args(arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("other users can change the files"));
+    }
+}
