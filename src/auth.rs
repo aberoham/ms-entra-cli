@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
+use jiff::{SignedDuration, Timestamp};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -258,8 +259,10 @@ impl std::fmt::Debug for TokenData {
 }
 
 impl TokenData {
-    fn parsed_expiry(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-        chrono::DateTime::parse_from_rfc3339(&self.expires_at).ok()
+    /// The recorded expiry. Any RFC 3339 offset is read, since releases
+    /// built on another time library wrote `+00:00` where this writes `Z`.
+    fn parsed_expiry(&self) -> Option<Timestamp> {
+        self.expires_at.parse().ok()
     }
 
     fn needs_refresh(&self) -> bool {
@@ -270,7 +273,7 @@ impl TokenData {
             return false;
         }
         self.parsed_expiry().is_none_or(|expiry| {
-            expiry <= chrono::Utc::now() + chrono::Duration::seconds(EXPIRY_SKEW_SECS)
+            expiry <= Timestamp::now() + SignedDuration::from_secs(EXPIRY_SKEW_SECS)
         })
     }
 
@@ -282,7 +285,7 @@ impl TokenData {
             return false;
         }
         self.parsed_expiry()
-            .is_none_or(|expiry| expiry <= chrono::Utc::now())
+            .is_none_or(|expiry| expiry <= Timestamp::now())
     }
 }
 
@@ -325,9 +328,7 @@ fn refreshed_token_data(
         } else {
             response.refresh_token
         },
-        expires_at: (chrono::Utc::now()
-            + chrono::Duration::seconds(safe_expires_in(response.expires_in)))
-        .to_rfc3339(),
+        expires_at: expiry_after(safe_expires_in(response.expires_in)),
         email: email.to_owned(),
         scope: if response.scope.is_empty() {
             requested_scope.unwrap_or(&previous.scope).to_owned()
@@ -876,9 +877,7 @@ impl Authenticator {
             &TokenData {
                 access_token: token.access_token,
                 refresh_token: token.refresh_token,
-                expires_at: (chrono::Utc::now()
-                    + chrono::Duration::seconds(safe_expires_in(token.expires_in)))
-                .to_rfc3339(),
+                expires_at: expiry_after(safe_expires_in(token.expires_in)),
                 email: email.clone(),
                 scope: if token.scope.is_empty() {
                     requested_scopes.join(" ")
@@ -1186,7 +1185,12 @@ pub fn list_accounts() -> Result<Vec<AccountInfo>> {
 }
 
 fn system_time_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    Timestamp::now().to_string()
+}
+
+/// The RFC 3339 time `seconds` from now, as stored beside an access token.
+fn expiry_after(seconds: i64) -> String {
+    (Timestamp::now() + SignedDuration::from_secs(seconds)).to_string()
 }
 
 #[cfg(test)]
@@ -1599,6 +1603,37 @@ mod tests {
     }
 
     #[test]
+    fn an_expiry_written_by_any_release_is_read_the_same() {
+        let token = |expires_at: &str| TokenData {
+            access_token: "opaque-access".into(),
+            refresh_token: "refresh".into(),
+            expires_at: expires_at.into(),
+            ..TokenData::default()
+        };
+        // Earlier releases wrote a numeric offset and nanoseconds.
+        for past in [
+            "2020-01-01T00:00:00.123456789+00:00",
+            "2020-01-01T00:00:00Z",
+            "2020-01-01T01:00:00+01:00",
+        ] {
+            assert!(token(past).is_hard_expired(), "{past}");
+        }
+        for future in [
+            "2999-01-01T00:00:00.123456789+00:00",
+            "2999-01-01T00:00:00Z",
+            "2999-01-01T00:00:00-08:00",
+        ] {
+            assert!(!token(future).needs_refresh(), "{future}");
+        }
+        // What this release writes is RFC 3339 in UTC, and it reads it back.
+        let written = expiry_after(3600);
+        assert!(written.ends_with('Z'), "{written}");
+        assert!(!token(&written).needs_refresh());
+        assert!(token(&expiry_after(EXPIRY_SKEW_SECS - 5)).needs_refresh());
+        assert!(!token(&expiry_after(EXPIRY_SKEW_SECS - 5)).is_hard_expired());
+    }
+
+    #[test]
     fn token_without_expiry_is_assumed_valid_but_malformed_expiry_is_not() {
         let mut token = TokenData {
             access_token: "opaque-access".into(),
@@ -1632,7 +1667,7 @@ mod tests {
                 &serde_json::json!({
                     "access_token": "cached-access",
                     "refresh_token": "refresh",
-                    "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                    "expires_at": expiry_after(3600),
                     "email": account
                 })
                 .to_string(),
@@ -1712,7 +1747,7 @@ mod tests {
             serde_json::from_str(&get_value(store.as_ref(), &token_key(account)).unwrap()).unwrap();
         assert_eq!(stored.refresh_token, "new-refresh");
         assert_eq!(stored.access_token, "new-access");
-        assert!(chrono::DateTime::parse_from_rfc3339(&stored.expires_at).is_ok());
+        assert!(stored.expires_at.parse::<Timestamp>().is_ok());
     }
 
     #[tokio::test]
@@ -1726,7 +1761,7 @@ mod tests {
                 &serde_json::json!({
                     "access_token": "still-usable",
                     "refresh_token": "old-refresh",
-                    "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+                    "expires_at": expiry_after(30),
                     "email": account,
                     "scope": "User.Read offline_access"
                 })
@@ -2208,7 +2243,7 @@ mod tests {
                 &serde_json::json!({
                     "access_token": "usable",
                     "refresh_token": "refresh",
-                    "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                    "expires_at": expiry_after(3600),
                     "email": account,
                     "scope": "User.Read AuditLogsQuery.Read.All"
                 })
@@ -2229,7 +2264,7 @@ mod tests {
         let original = serde_json::json!({
             "access_token": "still-usable",
             "refresh_token": "old-refresh",
-            "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+            "expires_at": expiry_after(30),
             "email": account,
             "scope": "User.Read offline_access"
         })

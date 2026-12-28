@@ -421,7 +421,7 @@ For shell changes, also run `bash -n` and ShellCheck. For workflow changes,
 run `actionlint` and `zizmor`. For dependency changes, run
 `cargo deny check advisories bans sources`; `.github/workflows/audit.yml`
 runs it weekly and whenever the dependencies change, against `deny.toml`,
-where an accepted advisory is listed with its reason. CI also reports line
+where any accepted advisory must be listed with its reason; none is today. CI also reports line
 coverage from `cargo llvm-cov` and does not gate on it. Mock tests need loopback access because
 `wiremock` binds a local port. A passing suite is not evidence that the tenant
 granted the advertised scopes; report live Graph validation separately and use

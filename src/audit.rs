@@ -11,8 +11,10 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
 use crate::audit_record_types::AUDIT_RECORD_TYPES;
@@ -310,7 +312,7 @@ impl QueryRequest {
     /// Checks the arguments and builds the request. `now` sets `--days` and
     /// the default name; `suffix` is the random part of the name. Nothing
     /// here echoes a filter value, because filter values are directory data.
-    pub fn build(args: &CreateArgs, now: DateTime<Utc>, suffix: &str) -> Result<Self> {
+    pub fn build(args: &CreateArgs, now: Timestamp, suffix: &str) -> Result<Self> {
         let (start, end) = time_range(args, now)?;
         let mut record_types = Vec::new();
         if args.preset == Some(Preset::Ediscovery) {
@@ -328,12 +330,16 @@ impl QueryRequest {
         }
         let base = match &args.name {
             Some(name) => checked_text("--name", 1, name, MAX_NAME_CHARS)?.to_owned(),
-            None => format!("entra {}", now.format("%Y-%m-%dT%H:%MZ")),
+            None => format!(
+                "entra {}",
+                now.to_zoned_datetime(TimeZone::UTC)
+                    .strftime("%Y-%m-%dT%H:%MZ")
+            ),
         };
         Ok(Self {
             display_name: format!("{base} {suffix}"),
-            filter_start_date_time: start.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-            filter_end_date_time: end.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+            filter_start_date_time: rfc3339_utc(start),
+            filter_end_date_time: rfc3339_utc(end),
             record_type_filters: record_types,
             operation_filters: checked_all("--operation", &args.operations, |flag, n, value| {
                 checked_text(flag, n, value, MAX_OPERATION_CHARS).map(str::to_owned)
@@ -390,9 +396,12 @@ pub fn name_suffix() -> Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn time_range(args: &CreateArgs, now: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+fn time_range(args: &CreateArgs, now: Timestamp) -> Result<(Timestamp, Timestamp)> {
     if let Some(days) = args.days {
-        return Ok((now - chrono::Duration::days(i64::from(days)), now));
+        let start = now
+            .checked_sub(SignedDuration::from_hours(24 * i64::from(days)))
+            .map_err(|_| EntraError::message("--days reaches too far back"))?;
+        return Ok((start, now));
     }
     let (Some(from), Some(to)) = (&args.from, &args.to) else {
         return Err(EntraError::message(
@@ -407,14 +416,29 @@ fn time_range(args: &CreateArgs, now: DateTime<Utc>) -> Result<(DateTime<Utc>, D
     Ok((start, end))
 }
 
-fn parse_time(flag: &str, value: &str) -> Result<DateTime<Utc>> {
+/// A time as Graph's audit filters take it: RFC 3339 in UTC, with no
+/// fraction or with three, six or nine digits of one.
+fn rfc3339_utc(time: Timestamp) -> String {
+    let utc = time.to_zoned_datetime(TimeZone::UTC);
+    let whole = utc.strftime("%Y-%m-%dT%H:%M:%S");
+    match utc.subsec_nanosecond() {
+        0 => format!("{whole}Z"),
+        nanos if nanos % 1_000_000 == 0 => format!("{whole}.{:03}Z", nanos / 1_000_000),
+        nanos if nanos % 1_000 == 0 => format!("{whole}.{:06}Z", nanos / 1_000),
+        nanos => format!("{whole}.{nanos:09}Z"),
+    }
+}
+
+fn parse_time(flag: &str, value: &str) -> Result<Timestamp> {
     let value = value.trim();
-    if let Ok(time) = DateTime::parse_from_rfc3339(value) {
-        return Ok(time.with_timezone(&Utc));
+    if let Ok(time) = value.parse::<Timestamp>() {
+        return Ok(time);
     }
     if value.len() == 10 {
-        if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-            return Ok(date.and_time(chrono::NaiveTime::MIN).and_utc());
+        let midnight = Date::strptime("%Y-%m-%d", value)
+            .and_then(|date| TimeZone::UTC.to_timestamp(date.at(0, 0, 0, 0)));
+        if let Ok(time) = midnight {
+            return Ok(time);
         }
     }
     Err(EntraError::message(format!(
@@ -773,10 +797,8 @@ mod tests {
     const SECRET_KEYWORD: &str = "secret-keyword";
     const SECRET_IP: &str = "192.0.2.77";
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn now() -> Timestamp {
+        "2026-11-29T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     fn args() -> CreateArgs {
