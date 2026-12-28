@@ -922,9 +922,11 @@ impl Authenticator {
                 }
                 Some("access_denied" | "invalid_grant") => {
                     let base = oauth_error("token request failed", status, &body);
-                    return Err(EntraError::message(format!(
-                        "{base} (if your organization blocks device code flow or requires a compliant device, retry with --browser)"
-                    )));
+                    return Err(EntraError::quoted(
+                        "",
+                        base,
+                        " (if your organization blocks device code flow or requires a compliant device, retry with --browser)",
+                    ));
                 }
                 _ => return Err(oauth_error("token request failed", status, &body)),
             }
@@ -1357,10 +1359,14 @@ fn callback_result(
     }
     match (query.get("code"), query.get("error")) {
         (Some(code), None) if !code.is_empty() => Ok(code.clone()),
-        (_, Some(error)) => Err(EntraError::message(format!(
-            "browser authentication failed: {error}: {}",
-            query.get("error_description").map_or("", String::as_str)
-        ))),
+        (_, Some(error)) => Err(EntraError::quoted(
+            "browser authentication failed: ",
+            format!(
+                "{error}: {}",
+                query.get("error_description").map_or("", String::as_str)
+            ),
+            "",
+        )),
         (_, None) => Err(EntraError::message(
             "browser callback did not contain an authorization code",
         )),

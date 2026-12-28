@@ -1032,7 +1032,8 @@ All `auth` commands honour `--json`, returning `{"results": ..., "count":
   used, even if persistence failed) added to the envelope.
 
 In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
-"message": ...}}` on standard output and exit `1`:
+"message": ...}}` on standard output and exit `1`. With `--wrap-untrusted`, an
+`untrustedNotice` beside `error` explains any markers in the message:
 
 | Error code | Meaning |
 |---|---|

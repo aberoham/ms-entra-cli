@@ -561,7 +561,12 @@ mod tests {
             message.starts_with("[UNTRUSTED:") && message.ends_with(']'),
             "{message}"
         );
-        assert!(String::from_utf8(stderr).unwrap().contains("by exact name"));
+        let stderr = String::from_utf8(stderr).unwrap();
+        let notice = stderr
+            .lines()
+            .find(|line| line.contains("by exact name"))
+            .unwrap();
+        assert!(notice.contains(" matched [UNTRUSTED:"), "{notice}");
     }
 
     #[tokio::test]

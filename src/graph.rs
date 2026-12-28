@@ -1619,10 +1619,11 @@ impl GraphClient {
             && url.host_str() == self.base_url.host_str()
             && url.port_or_known_default() == self.base_url.port_or_known_default();
         if !same_origin {
-            return Err(EntraError::message(format!(
-                "Graph returned an unsafe cross-origin pagination URL for {:?}",
-                url.origin().ascii_serialization()
-            )));
+            return Err(EntraError::quoted(
+                "Graph returned an unsafe cross-origin pagination URL for ",
+                format!("{:?}", url.origin().ascii_serialization()),
+                "",
+            ));
         }
         Ok(url)
     }
@@ -1720,7 +1721,7 @@ impl GraphClient {
     async fn get_json<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
         let body = self.get_bytes(url).await?;
         serde_json::from_slice(&body)
-            .map_err(|error| EntraError::message(format!("{DECODE_FAILURE}: {error}")))
+            .map_err(|error| EntraError::quoted(format!("{DECODE_FAILURE}: "), error, ""))
     }
 
     /// Sends a GET, retrying connection failures, timeouts, cut-off bodies,
@@ -1902,8 +1903,8 @@ pub fn odata_literal(value: &str) -> Result<String> {
 fn audit_refusal(error: EntraError, operation: &str) -> EntraError {
     // The decoder's message can quote part of the response, which for an
     // audit query may be a filter value: directory data.
-    if let EntraError::Message(message) = &error {
-        if message.starts_with(DECODE_FAILURE) {
+    if let EntraError::Quoted { before, .. } = &error {
+        if before.starts_with(DECODE_FAILURE) {
             return EntraError::message(format!(
                 "{DECODE_FAILURE}: the audit query response did not have the expected shape (detail withheld, because it can contain filter values)"
             ))

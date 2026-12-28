@@ -561,7 +561,7 @@ pub async fn create(
             let query = reconcile(graph, &request.display_name, &reason, entra).await?;
             eprintln!(
                 "notice: the answer to the create request was lost ({}), but a query with the name entra gave it was found",
-                sanitize(&reason)
+                output.diagnostic_text(&reason)?
             );
             created_notice(entra, &query.id);
             write_query(writer, output, &query)
@@ -603,21 +603,18 @@ async fn reconcile(
     reason: &str,
     entra: &str,
 ) -> Result<AuditQuery> {
-    let unknown = |found: &str| EntraError::AuditQueryOutcomeUnknown {
+    let unknown = |search_error: Option<String>| EntraError::AuditQueryOutcomeUnknown {
         name: name.to_owned(),
         reason: reason.to_owned(),
-        found: found.to_owned(),
+        search_error,
         entra: entra.to_owned(),
     };
     match graph.list_audit_queries().await {
         Ok(queries) => queries
             .into_iter()
             .find(|query| query.display_name == name && !query.id.is_empty())
-            .ok_or_else(|| unknown("No query with its name was listed yet. ")),
-        Err(error) => Err(unknown(&format!(
-            "Listing the queries to look for it also failed ({}). ",
-            sanitize(&error.to_string())
-        ))),
+            .ok_or_else(|| unknown(None)),
+        Err(error) => Err(unknown(Some(sanitize(&error.to_string())))),
     }
 }
 
