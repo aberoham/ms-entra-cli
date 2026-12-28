@@ -603,21 +603,18 @@ async fn reconcile(
     reason: &str,
     entra: &str,
 ) -> Result<AuditQuery> {
-    let unknown = |found: &str| EntraError::AuditQueryOutcomeUnknown {
+    let unknown = |search_error: Option<Box<EntraError>>| EntraError::AuditQueryOutcomeUnknown {
         name: name.to_owned(),
         reason: reason.to_owned(),
-        found: found.to_owned(),
+        search_error,
         entra: entra.to_owned(),
     };
     match graph.list_audit_queries().await {
         Ok(queries) => queries
             .into_iter()
             .find(|query| query.display_name == name && !query.id.is_empty())
-            .ok_or_else(|| unknown("No query with its name was listed yet. ")),
-        Err(error) => Err(unknown(&format!(
-            "Listing the queries to look for it also failed ({}). ",
-            sanitize(&error.to_string())
-        ))),
+            .ok_or_else(|| unknown(None)),
+        Err(error) => Err(unknown(Some(Box::new(error)))),
     }
 }
 
@@ -688,7 +685,13 @@ async fn wait_for(
             ))
         })?;
         if query.status != last_status {
-            eprintln!("audit query {}: {}", sanitize(id), sanitize(&query.status));
+            // Any other status ends the wait with an error that reports it.
+            if matches!(
+                query.status.as_str(),
+                "notStarted" | "running" | "succeeded" | "failed" | "cancelled"
+            ) {
+                eprintln!("audit query {}: {}", sanitize(id), query.status);
+            }
             last_status.clone_from(&query.status);
         }
         match query.status.as_str() {

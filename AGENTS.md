@@ -105,7 +105,8 @@ cargo build --release
   `audit query create` and `get`, `policy security-defaults` and `reports
   settings` keep their two-column label and value rows. JSON wins over
   `--plain` when both are requested, with a `warning:` on standard error.
-- JSON errors are `{ "error": { "code": ..., "status": ..., "message": ... } }`.
+- JSON errors are `{ "error": { "code": ..., "status": ..., "message": ... } }`,
+  with `untrustedNotice` beside `error` when the message holds markers.
   Human errors go to stderr. Do not place diagnostics on JSON stdout.
 - Commands return exit code `0` on success and `1` on failure, including
   argument validation failures.
@@ -117,7 +118,14 @@ cargo build --release
   and tabs. Both keep other non-ASCII code points, because real names use
   them; removing joiners or variation selectors can still change how some
   text renders. JSON output keeps the directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
-  result types.
+  result types. It also covers JSON errors: `EntraError::with_untrusted_marked`
+  marks the people, groups and Graph text inside a message, so give a new
+  variant that carries such text an arm there. Never format server or
+  directory text into `EntraError::message` or `context`, where it can no
+  longer be told apart: use `EntraError::quoted`, and
+  `OutputOptions::diagnostic_text` for notices. Addresses, sign-in names,
+  aliases and object ids stay unmarked outside audit output, because the next
+  command takes them as input.
 - `--no-write` refuses `audit query create` before account lookup, any
   prompt or any network call; every other command only reads and still runs.
   Any further mutation needs a new, explicitly reviewed safety design and

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- With `--wrap-untrusted`, mark the text a JSON error takes from the directory or from Graph: the people or groups an ambiguous key matched, the near match of an inexact name, and what Graph or the sign-in service answered. An `untrustedNotice` beside `error` explains the markers. `error.code` and `error.status` are unchanged, and the instructions `entra` adds stay outside the markers. Someone who could choose a display name could until now put unmarked text into the error of a command that had asked for markers.
+- With `--wrap-untrusted`, mark the same kind of text in notices and warnings on standard error, such as the person a name matched, and in the error that stops a `--jsonl` run. `--verbose` lines are not marked. One run now uses one marker id throughout, and the notice says that only a closing marker with that id counts.
+- Say in the help and documentation that `--wrap-untrusted` leaves addresses, sign-in names, aliases and object IDs unmarked outside audit output.
+
 ## v0.9.3 - 2026-12-28
 
 - Warn on standard error when both JSON and plain output are requested, as when `ENTRA_JSON=true` is set and `--plain` is typed. JSON still wins, as before.

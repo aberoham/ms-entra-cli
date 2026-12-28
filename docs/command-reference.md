@@ -954,7 +954,7 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 | `-v`, `--verbose` | Underlying request detail on stderr |
 | `--no-write` | Refuse any command that creates or changes anything in the tenant; today that is only `audit query create`, refused before sign-in |
 | `--no-input` | Fail rather than prompt; use in automation. Refuses `auth login` and the `audit` commands, which ask for Touch ID |
-| `--wrap-untrusted` | With `--json`, or with `audit records --jsonl` or `user get --jsonl`, mark directory free text as untrusted content |
+| `--wrap-untrusted` | With `--json`, or with `audit records --jsonl` or `user get --jsonl`, mark directory free text as untrusted content, in results and in error messages (see below) |
 
 Each has an `ENTRA_`-prefixed environment variable; see
 [auth.md](auth.md#environment-variables).
@@ -982,6 +982,32 @@ disables this fallback, and
 `--wrap-untrusted` is worth setting whenever output feeds a language model.
 Display names and job titles are free text that people control, and a directory
 is not a trusted source of instructions.
+
+It covers failures too. In a JSON error, the people or groups the message names
+and the text Graph sent are marked, `entra`'s own instructions are not, and an
+`untrustedNotice` beside `error` explains the markers:
+
+```json
+{
+  "error": {
+    "code": "AmbiguousUser",
+    "status": 0,
+    "message": "\"Smith\" matches more than one directory user: [UNTRUSTED:1a2b3c4d]Alex Smith <alex@example.com>[/UNTRUSTED:1a2b3c4d]; ..."
+  },
+  "untrustedNotice": "SECURITY NOTICE: ..."
+}
+```
+
+Notices and warnings on standard error mark such text too, and with `--jsonl` so
+does the error that stops a run. `--verbose` lines are not marked. One run uses
+one identifier throughout. Text inside a marker can imitate a closing marker, so
+only one with that identifier ends it.
+
+Outside audit output, these fields are left unmarked even though the directory
+supplies them, because the next command takes them as input: `mail`,
+`userPrincipalName`, `proxyAddresses`, `otherMails`, `mailNickname`,
+`onPremisesSamAccountName` and object ids. `otherMails` and X.500 entries in
+`proxyAddresses` can hold fairly free text, so treat them as data as well.
 
 ## Examples
 
