@@ -49,7 +49,10 @@ cargo build --release
   keychain access. `contrib/install.sh` owns the verified signed installation
   to the per-user `~/.local/bin/entra` location.
 - `.github/workflows/ci.yml` runs formatting, lint and tests on Linux, macOS
-  and Windows. `.github/workflows/release.yml` builds the release archives
+  and Windows, and reports line coverage from `cargo llvm-cov` without gating
+  on it. `.github/workflows/audit.yml` runs `cargo deny` against `deny.toml`
+  weekly and whenever the dependencies change; an accepted advisory is
+  listed there with its reason. `.github/workflows/release.yml` builds the release archives
   when a `v*` tag is pushed; the tag must equal `v` plus the `Cargo.toml`
   version. The Homebrew formula lives in the separate `aberoham/homebrew-tap`
   repository, which reads new releases by itself.
@@ -59,8 +62,16 @@ cargo build --release
 
 - Human table/detail output is the default. `--json` emits
   `{ "results": ..., "count": ... }`; `--results-only` removes that envelope.
-- Deep `user get --all/--group` output is Graph's unmapped object in JSON/plain
-  modes, matching the original command contract.
+- Deep `user get --all/--group` output is Graph's unmapped object in JSON
+  mode, matching the original command contract.
+- `--plain` is always tab-separated with no header row. A list is one row per
+  item. A single record is one `field<TAB>value` line per field, named as in
+  `--json`, through `write_plain_record`; a deep record has a line for every
+  requested attribute. A list or object value is compact JSON, null is empty,
+  and every value is sanitised so it holds no tab or line break. Where the
+  table prints a sentence, `--plain` prints nothing. A deep `user list` has
+  too many columns for a table and needs `--json` or `--plain`; its columns
+  lead with `id` and never depend on the order or repetition of `--group`.
 - JSON errors are `{ "error": { "code": ..., "status": ..., "message": ... } }`.
   Human errors go to stderr. Do not place diagnostics on JSON stdout.
 - Commands return exit code `0` on success and `1` on failure, including
@@ -72,16 +83,18 @@ cargo build --release
   and Unicode spaces into one space; `sanitize_multiline` keeps line breaks
   and tabs. Both keep other non-ASCII code points, because real names use
   them; removing joiners or variation selectors can still change how some
-  text renders. JSON output, including deep `--plain` records, keeps the
-  directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
+  text renders. JSON output keeps the directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
   result types.
-- `--no-write` is a capability guard even though every Graph command is read
-  only. Any future mutation needs a new, explicitly reviewed safety design.
+- There is no write guard flag, because there is nothing to guard: every
+  Graph command is read only. Any future mutation needs a new, explicitly
+  reviewed safety design.
 - `--no-input` must prevent prompts in automation.
 
 ## Graph client behaviour
 
-All Graph calls go through `GraphClient`. Preserve these transport guarantees:
+All Graph calls go through `GraphClient`, except the one `/me` read in
+`auth.rs` that names the account at the end of a sign-in. Preserve these
+transport guarantees:
 
 - Bearer tokens are never logged and redirects are disabled.
 - User-controlled route values are encoded as one URL path segment; construct
@@ -97,6 +110,12 @@ All Graph calls go through `GraphClient`. Preserve these transport guarantees:
   same host, because v1.0 serves them only as CSV. Every other route uses
   v1.0. Usage-report refusals arrive as 403 with codes such as
   `S2SUnauthorized`, so the reports layer classifies them by status.
+- A 401 makes the client replace its access token once, through the
+  refresher the command layer supplies, and repeat the request. One
+  replacement per client, shared by its clones, so a token Graph keeps
+  refusing cannot loop. A 401 is never an authorization failure and never
+  moves a command to another account. `auth status` builds its client
+  without a refresher, because it reports on the stored token as it is.
 - Graph errors remain typed by HTTP status and Graph code. Human messages may
   add context, but control flow must not depend on Microsoft's prose.
 
@@ -143,7 +162,20 @@ Entra licence and remains opt-in per query.
 Tokens belong only in the OS keyring. Preserve service name `entra`, key
 `entra:token:<lowercase-email>`, and the existing refresh-token JSON shape so
 users do not have to log in again after an upgrade. Preserve the existing
-`config.json` and account-file shapes for the same reason.
+`config.json` and account-file shapes for the same reason; `object_id` in the
+account file is optional, and files without it must keep loading.
+
+An account is named by primary mail, else sign-in name, as `account_name` in
+`auth.rs` decides. When that mail already names a stored account for a
+different directory object, the sign-in is stored under its sign-in name, so
+a guest sign-in in another tenant cannot replace the home account's token.
+When no name is free the sign-in is refused; it is never stored over another
+object's token.
+
+Never change the permissions of a configuration directory that already
+exists. Create missing ones with mode `0700` given at creation, refuse the
+directory or its `accounts` directory before reading either when its group or
+other users can write to it, and warn when they can list it.
 
 On Linux the `keyring` crate's `linux-native` feature stores tokens in the
 kernel key-retention service (keyutils), not Secret Service. Those entries are
@@ -152,7 +184,13 @@ change of backend must update it.
 
 For user commands without `--account`, try the default authenticated account
 first and fall back to other stored identities only on typed authorization or
-role failures. `licences` and `reports` commands run under one identity, the
+role failures, and only to identities signed in to the same directory: equal
+saved tenant IDs, or equal `/organization` IDs when a saved tenant is
+`common` or another name that fits any tenant, or when `config.json` and the
+account file disagree. An account that cannot be shown to share the
+directory, or cannot be opened, is skipped, and the loop goes on to the next;
+`run_user_with_fallback` in `cli.rs` is the one place this is decided. The JSON envelope names an account
+that answered in place of the default as `account`. `licences` and `reports` commands run under one identity, the
 default or the explicit `--account`, and never fall back; a refusal under the
 default account names `--account`.
 Explicit `--account` is strict but resolves primary mail, UPN
@@ -206,7 +244,14 @@ must not touch the real keyring or Microsoft Graph.
 - Keep asynchronous I/O under Tokio and carry request timeouts through the
   shared clients.
 - Use `wiremock` for HTTP behaviour, in-memory credential stores for token
-  tests, and `assert_cmd` for process-level CLI contracts. Never require live
+  tests, and `assert_cmd` for process-level CLI contracts. The binary cannot
+  reach a mock Graph, so `tests/cli.rs` holds only what needs a real process:
+  argument refusals, exit codes and which stream an error goes to. Test
+  behaviour that joins accounts, tokens and Graph in `src/cli.rs`, through
+  the functions that take a client per account (`run_user_with_fallback`,
+  `resolve_account_among`) and a device-code sign-in against a mock tenant.
+  Use `proptest` for functions that must hold for any directory text, such
+  as `sanitize` and `odata_literal`. Never require live
   tenant credentials in automated tests.
 - Keep `README.md`, `docs/command-reference.md`, `docs/auth.md`,
   `docs/troubleshooting.md`, and `SKILL.md` consistent with user-visible flags,
@@ -227,7 +272,8 @@ cargo build --release
 ```
 
 For shell changes, also run `bash -n` and ShellCheck. For workflow changes,
-run `actionlint` and `zizmor`. Mock tests need loopback access because
+run `actionlint` and `zizmor`. For dependency changes, run
+`cargo deny check advisories bans sources`. Mock tests need loopback access because
 `wiremock` binds a local port. A passing suite is not evidence that the tenant
 granted the advertised scopes; report live Graph validation separately and use
 only a test account you are authorised to use.

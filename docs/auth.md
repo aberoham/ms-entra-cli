@@ -101,7 +101,7 @@ When Microsoft Graph rejects a request that includes `signInActivity` with a
 typed permission or unsupported-role error, `entra` handles it as follows:
 
 - Without `--account`, `user` commands first retry the full request across any
-  other stored accounts.
+  other stored accounts in the same directory.
 - If `user get` ran with `--sign-in-activity` together with `--all` or
   `--group`, and no tried account is permitted, `entra` warns on standard
   error and retries the read without `--sign-in-activity`.
@@ -360,8 +360,8 @@ consent can change existing tenant-wide grants, so check the grants afterwards
 4. Under **Redirect URI**, select **Public client/native (mobile & desktop)**
    and enter `http://localhost/callback`. Select **Register**.
 
-   Browser sign-in binds a random loopback port on `127.0.0.1` and sends
-   `http://localhost:<port>/callback`. Microsoft Entra ignores the port when
+   Browser sign-in binds a random loopback port on `127.0.0.1` and, where
+   the machine has one, `::1`, and sends `http://localhost:<port>/callback`. Microsoft Entra ignores the port when
    matching `http://localhost` redirect URIs on public clients, so one entry
    covers any port.
 5. On **Overview**, copy **Application (client) ID** and **Directory (tenant)
@@ -429,7 +429,8 @@ If `auth status` succeeds, the selected identity's token can read `/me`. A
 failure on `user manager` does not automatically prove missing admin consent:
 inspect the actual error code, the scopes requested at sign-in, the target
 user and the account used. Without `--account`, `user` commands can also
-switch to another stored identity on authorization refusals.
+switch to another stored identity in the same directory on authorization
+refusals.
 
 ## Sign in
 
@@ -497,7 +498,7 @@ example when Conditional Access blocks device-code flows or requires a
 compliant device).
 
 Pass `--browser` to use the authorization code flow with PKCE and a loopback
-listener on `127.0.0.1`:
+listener on `127.0.0.1` and `::1`:
 
 ```bash
 entra auth login --browser --directory \
@@ -516,7 +517,8 @@ that commands make.
 
 When sign-in finishes, `entra` reads `/me` and stores the account under
 lowercase `mail`, falling back to lowercase `userPrincipalName` when `mail` is
-empty. Confirm the stored account with:
+empty or already names a different stored person (see
+[Configuration and account metadata files](#configuration-and-account-metadata-files)). Confirm the stored account with:
 
 ```bash
 entra auth list
@@ -542,8 +544,18 @@ fallback follow these rules:
   `entra user` commands try the default account first. If Microsoft Graph
   returns a typed permission or sign-in-activity role refusal, `entra` writes
   a `notice:` line to standard error and tries the remaining stored accounts
-  in case-insensitive email order. Network, timeout and data errors never
-  switch accounts.
+  in case-insensitive email order. Only an account signed in to the same
+  directory as the default one is tried; any other is skipped with a
+  `notice:`, because it would answer about a different directory's people.
+  Two accounts saved against the same tenant ID are in the same directory, and
+  two saved against different tenant IDs are not. When either was saved
+  against a name that fits any tenant (`common`, `organizations` or
+  `consumers`), or `config.json` and its account file disagree about its
+  tenant, `entra` reads each account's directory ID from Graph's
+  `/organization` and compares those; an account whose directory cannot be
+  read is skipped, and so is one whose stored sign-in cannot be opened. When another account answers, `--json`
+  names it as `"account"` in the `{results, count}` envelope. Network, timeout
+  and data errors never switch accounts.
 - **Single-account commands:** `licences`, `reports`, `whoami`, `auth status`
   and `auth refresh` use one selected account (the default or `--account`) and
   never fall back. When a `licences` or `reports` command is refused under the
@@ -615,7 +627,7 @@ entra auth logout jane.doe@example.com
 the same way as `--account`.
 
 Logout deletes the credential from the operating system (OS) store and removes
-`accounts/<lowercase-email>.json`. Removing the current `default_account`
+the account's file under `accounts/`. Removing the current `default_account`
 moves `default_account` to the first remaining stored account in
 case-insensitive email order, or clears it when none remain. Logout does not
 revoke Microsoft sessions or remove saved registration entries from
@@ -624,8 +636,9 @@ revoke Microsoft sessions or remove saved registration entries from
 ## Token storage
 
 Tokens live only in the OS credential store under service name **`entra`** and
-key `entra:token:<lowercase-email>`. Here `<lowercase-email>` is the lowercase
-`mail` (or lowercase `userPrincipalName` when `mail` is empty) from `/me`.
+key `entra:token:<lowercase-email>`. Here `<lowercase-email>` is the account
+name that `entra auth list` shows: the lowercase `mail` from `/me`, or the
+lowercase `userPrincipalName` when `mail` is empty or already taken.
 Tokens are never written to plain files, and the service name stays separate
 from other Microsoft Graph tools.
 
@@ -679,11 +692,34 @@ Metadata files:
 - `config.json`: holds `default_account` and the `clients` map of `client_id`
   and `tenant_id` per account. Loading `config.json` rejects symlinks and, on
   Unix-like systems, repairs file permissions broader than `0600`.
-- `accounts/<lowercase-email>.json`: holds `email`, `display_name`,
-  `tenant_id`, `client_id` and `login_time` for each signed-in account.
+- `accounts/<account>.json`: holds `email`, `display_name`, `tenant_id`,
+  `client_id`, `login_time` and `object_id` for each signed-in account. Files
+  written before `object_id` was recorded do not have it.
 
-On Unix-like systems, directories are created with mode `0700` and metadata
-files are written atomically with mode `0600`.
+An account is named by the lowercase primary email address of the person who
+signed in, or by their sign-in name when they have no mail address. One
+exception keeps two different people apart: when that email address already
+names a stored account for a different directory object, the new sign-in is
+stored under its sign-in name instead, and `auth login` says so on standard
+error. This happens when you sign in as a guest in a second tenant, where
+your mail address is normally your home address. Signing in again as the same
+object replaces its token as before. For a stored account with no `object_id`,
+the two are different only when both were signed in through a specific tenant
+ID and the IDs differ. When the sign-in name is taken by a different object
+too, or is the same address, there is no free name: `auth login` fails and
+names the stored account to sign out first.
+
+On Unix-like systems, a directory that `entra` creates has mode `0700`, and
+metadata files are written atomically with mode `0600`. A directory that
+already exists keeps its permissions, since `ENTRA_CONFIG_DIR` may name one
+used for other things. If its group or other users can write to it or to its
+`accounts` directory, every command that reads the configuration or the
+stored accounts refuses to run, because whoever can replace these files
+chooses the app registration and tenant a sign-in goes through; remove that
+access with `chmod go-w`. If they can only list one of them, a command that
+saves metadata, such as `auth login`, warns that the names of the signed-in
+accounts are visible and carries on. None of this applies on Windows, where
+the directory inherits the profile's access control.
 
 ### Token renewal and fallback
 
@@ -698,6 +734,12 @@ expiry (`expires_at`). When background refresh runs:
   failure only in `--verbose` output.
 - Explicit `entra auth refresh` requires both the network refresh and
   credential-store persistence to succeed.
+- If Microsoft Graph refuses the access token with HTTP 401 although its
+  recorded expiry has not passed, as after a revocation, with a wrong local
+  clock, or for a stored token with no expiry, `entra` redeems the refresh
+  token once and repeats the request. If that refresh fails, or Graph refuses
+  the new token too, the command fails and names `entra auth login`. `auth
+  status` does not do this: it reports on the stored token as it is.
 
 ## Diagnostics
 
@@ -725,7 +767,8 @@ All `auth` commands honour `--json`, returning `{"results": ..., "count":
 - `auth refresh --json`: `{"account", "expiresAt", "scope"}`.
 - `auth logout --json`: `{"account", "signedOut": true}`.
 - `auth list --json`: array of `{"email", "display_name", "tenant_id",
-  "client_id", "login_time"}` objects.
+  "client_id", "login_time", "object_id"}` objects; `object_id` is absent for
+  an account signed in before it was recorded.
 - `auth status --json`: the `whoami` user profile in `results`, with
   `"account"` and `"expiresAt"` (the actual expiry of the token used, even if
   persistence failed) added to the envelope.
@@ -752,16 +795,14 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_TENANT_ID` | `auth login --tenant-id` | Read by `auth login` and `create-entra-app.sh`; ignored by post-login commands |
 | `ENTRA_ACCOUNT` | `--account` | Selects stored identity (or saved registration at `auth login`); also read by `create-entra-app.sh` |
 | `ENTRA_JSON` | `--json` | Boolean (`true` or `false`) |
-| `ENTRA_PLAIN` | `--plain` | Tab-separated or plain output |
+| `ENTRA_PLAIN` | `--plain` | Tab-separated output with no header row: rows for a list, `field<TAB>value` lines for a single record |
 | `ENTRA_SELECT` | `--select` | Comma-separated table or `--plain` column names |
 | `ENTRA_RESULTS_ONLY` | `--results-only` | Omit the `{results, count}` JSON envelope |
 | `ENTRA_TIMEOUT` | `--timeout` | Per-request timeout in seconds for command Graph requests (`0` means `60`, max `600`); OAuth requests and the sign-in `/me` request use a fixed 30-second timeout |
 | `ENTRA_VERBOSE` | `--verbose` | Print request and authentication steps on standard error |
-| `ENTRA_COLOR` | `--color` | Accepts `auto`, `never` or `always`; output is not coloured |
-| `ENTRA_NO_WRITE` | `--no-write` | Guards against directory mutations; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
 | `ENTRA_NO_INPUT` | `--no-input` | Rejects `auth login` before authentication starts; `auth refresh` stays available; does not suppress OS credential-store dialogs |
 | `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output; deep records, several `user list` exports and `auth list` are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
-| `ENTRA_CONFIG_DIR` | none | Override directory for `config.json` and `accounts/`; does not move OS keyring items or Windows `credentials.lock` |
+| `ENTRA_CONFIG_DIR` | none | Override directory for `config.json` and `accounts/`; does not move OS keyring items or Windows `credentials.lock`. On Unix-like systems an existing directory keeps its permissions and is refused if its group or other users can write to it |
 
 ## Microsoft references
 

@@ -120,7 +120,8 @@ Not an error. The person exists and their manager field is empty.
 
 This is a real and reasonably common state. Any process that routes work to a
 person's manager, such as an approval flow, has nowhere to go for that person.
-The tool reports it plainly rather than as a failure, so it can be counted.
+The tool reports it rather than failing, so it can be counted: the table says
+so in a sentence, `--json` returns an empty list and `--plain` prints nothing.
 
 ## `no authenticated accounts are available`
 
@@ -142,8 +143,10 @@ admin account unless it is genuinely recorded as an alias of that admin
 identity.
 
 When `--account` is omitted, user commands try the default credential and then
-other stored credentials only for typed authorization failures. Supplying
-`--account` intentionally disables that fallback.
+other stored credentials only for typed authorization failures, and only
+credentials signed in to the same directory. An account in another directory
+is skipped with a `notice:` on standard error; name it with `--account` to use
+it. Supplying `--account` intentionally disables that fallback.
 
 ## Login succeeded as the wrong person
 
@@ -162,9 +165,10 @@ an account picker.
 
 This reads like "not logged in" and usually means "wrong address".
 
-Tokens are keyed by the account's **primary email address**, not its sign-in
-name. Check with `entra auth list`, which prints the addresses actually
-stored.
+Tokens are keyed by the account name `entra auth list` prints. That is
+normally the **primary email address**, not the sign-in name; it is the
+sign-in name only when the account has no mail address or the address already
+named a different stored account.
 
 On Linux, the same error usually means the token has gone from the kernel
 keyring. `entra` stores Linux tokens in the kernel's key-retention service
@@ -181,6 +185,15 @@ Normal commands refresh an access token shortly before expiry. A transient
 failure during that early window does not discard a token that is still valid;
 the command uses it until hard expiry. Once the access token has expired, a
 failed or revoked refresh token requires a new login.
+
+If Graph answers 401 for a token that still looks valid, the command redeems
+the refresh token once and repeats the request. An error that says Graph
+refused the access token "again after a refresh" means the session itself is
+no longer accepted: run `entra auth login`. One that says it "could not be
+refreshed" carries the reason after it. A network failure or a busy
+credential store passes, so retry; a refusal from Microsoft Entra, such as a
+revoked or expired refresh token, needs `entra auth login`. `auth status`
+never refreshes after a 401, so it shows the stored token as it is.
 
 To pick up a newly consented permission deliberately, use `auth refresh`:
 

@@ -136,10 +136,29 @@ fn membership_error(error: EntraError, key: &str) -> EntraError {
 #[derive(Clone)]
 pub struct GraphClient {
     http: reqwest::Client,
-    access_token: String,
+    token: Arc<tokio::sync::Mutex<TokenState>>,
+    refresher: Option<TokenRefresher>,
     base_url: Url,
     verbose: bool,
     progress: Option<ProgressSink>,
+}
+
+/// Returns a fresh access token to replace the one given, which Graph
+/// refused with 401.
+pub type TokenRefresher = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// The access token every clone of a client shares, and whether it has
+/// already been replaced after a 401. One replacement is allowed for the
+/// life of a client, so a token Graph keeps refusing cannot loop.
+struct TokenState {
+    access_token: String,
+    replaced: bool,
+    /// Why the one replacement failed, for requests that were waiting on it.
+    refresh_failure: Option<Arc<EntraError>>,
 }
 
 /// Receives the number of items read so far while a read spans several
@@ -190,7 +209,12 @@ impl GraphClient {
             .build()?;
         Ok(Self {
             http,
-            access_token: access_token.into(),
+            token: Arc::new(tokio::sync::Mutex::new(TokenState {
+                access_token: access_token.into(),
+                replaced: false,
+                refresh_failure: None,
+            })),
+            refresher: None,
             base_url: Url::parse(GRAPH_V1)?,
             verbose,
             progress: None,
@@ -202,6 +226,56 @@ impl GraphClient {
     pub fn with_progress(mut self, sink: ProgressSink) -> Self {
         self.progress = Some(sink);
         self
+    }
+
+    /// Lets the client replace its access token once when Graph answers 401,
+    /// and repeat the refused request with the new one.
+    pub fn with_token_refresher(mut self, refresher: TokenRefresher) -> Self {
+        self.refresher = Some(refresher);
+        self
+    }
+
+    /// The token to use after Graph refused `refused` with 401: one another
+    /// request of this client has already fetched, or a new one from the
+    /// refresher. `None` when there is no refresher or the one replacement
+    /// has been used.
+    async fn replacement_token(&self, refused: &str) -> Result<Option<String>> {
+        let Some(refresher) = &self.refresher else {
+            return Ok(None);
+        };
+        // Held across the refresh, so concurrent requests refused together
+        // wait for one refresh rather than each starting their own.
+        let mut state = self.token.lock().await;
+        if state.access_token != refused {
+            return Ok(Some(state.access_token.clone()));
+        }
+        if let Some(failure) = &state.refresh_failure {
+            return Err(EntraError::Shared(failure.clone()));
+        }
+        if state.replaced {
+            return Ok(None);
+        }
+        state.replaced = true;
+        // Recorded first, so a refresh that is cancelled part way also
+        // reads as one that did not happen.
+        state.refresh_failure = Some(Arc::new(EntraError::message(
+            "the token refresh did not finish",
+        )));
+        match refresher(refused.to_owned()).await {
+            Ok(fresh) => {
+                state.refresh_failure = None;
+                state.access_token.clone_from(&fresh);
+                Ok(Some(fresh))
+            }
+            // Every request waiting on this refresh gets the same typed
+            // failure, so none of them reports a busy credential store or
+            // a revoked session as a bare message.
+            Err(error) => {
+                let failure = Arc::new(error);
+                state.refresh_failure = Some(failure.clone());
+                Err(EntraError::Shared(failure))
+            }
+        }
     }
 
     #[doc(hidden)]
@@ -683,6 +757,23 @@ impl GraphClient {
         })
     }
 
+    /// The id of the directory (tenant) the token belongs to. Delegated
+    /// `User.Read` is enough to read it, for members and guests alike.
+    pub async fn directory_id(&self) -> Result<String> {
+        let mut url = self.collection_url("organization")?;
+        url.query_pairs_mut().append_pair("$select", "id");
+        let page: Page<Value> = self
+            .get_json(url)
+            .await
+            .map_err(|error| error.context("reading the directory id"))?;
+        page.value
+            .first()
+            .and_then(|organization| organization["id"].as_str())
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| EntraError::message("Graph returned no directory id"))
+    }
+
     pub async fn me(&self) -> Result<User> {
         let mut url = self.collection_url("me")?;
         url.query_pairs_mut()
@@ -898,7 +989,43 @@ impl GraphClient {
             .map_err(|error| EntraError::message(format!("decoding Graph response: {error}")))
     }
 
+    /// Sends a request, and when Graph refuses the access token with 401,
+    /// replaces the token once and sends it again.
     async fn request_bytes(&self, method: Method, url: Url) -> Result<Vec<u8>> {
+        let token = self.token.lock().await.access_token.clone();
+        let refusal = match self.send_with_token(&method, &url, &token).await {
+            Err(error) if error.metadata().1 == 401 => error,
+            outcome => return outcome,
+        };
+        let fresh = match self.replacement_token(&token).await {
+            Ok(Some(fresh)) => fresh,
+            // The one replacement is spent: this is the new token refused.
+            Ok(None) if self.refresher.is_some() => {
+                return Err(refusal.context(
+                    "Graph refused the access token (401) again after a refresh; sign in again with 'entra auth login'",
+                ))
+            }
+            Ok(None) => return Err(refusal),
+            Err(error) => {
+                return Err(error.context(
+                    "Graph refused the access token (401) and it could not be refreshed; sign in again with 'entra auth login'",
+                ))
+            }
+        };
+        self.send_with_token(&method, &url, &fresh)
+            .await
+            .map_err(|error| {
+                if error.metadata().1 == 401 {
+                    error.context(
+                        "Graph refused the access token (401) again after a refresh; sign in again with 'entra auth login'",
+                    )
+                } else {
+                    error
+                }
+            })
+    }
+
+    async fn send_with_token(&self, method: &Method, url: &Url, token: &str) -> Result<Vec<u8>> {
         for attempt in 1..=MAX_ATTEMPTS {
             if self.verbose {
                 eprintln!("[verbose] {} {}", method, url);
@@ -906,7 +1033,7 @@ impl GraphClient {
             let response = match self
                 .http
                 .request(method.clone(), url.clone())
-                .bearer_auth(&self.access_token)
+                .bearer_auth(token)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .send()
                 .await
@@ -1047,6 +1174,128 @@ mod tests {
         GraphClient::new("test-token", Duration::from_secs(2), false)
             .unwrap()
             .with_base_url(Url::parse(&format!("{}/v1.0/", server.uri())).unwrap())
+    }
+
+    fn counting_refresher(
+        fresh: &'static str,
+    ) -> (TokenRefresher, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let refresher: TokenRefresher = Arc::new(move |refused| {
+            let counted = counted.clone();
+            Box::pin(async move {
+                assert_eq!(refused, "test-token");
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(fresh.to_owned())
+            })
+        });
+        (refresher, calls)
+    }
+
+    async fn mount_me(server: &MockServer, token: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me"))
+            .and(header("authorization", format!("Bearer {token}")))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    fn unauthorised() -> ResponseTemplate {
+        ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": "InvalidAuthenticationToken", "message": "expired"}
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_replaced_once_and_the_request_repeated() {
+        let server = MockServer::start().await;
+        mount_me(&server, "test-token", unauthorised()).await;
+        mount_me(
+            &server,
+            "fresh-token",
+            ResponseTemplate::new(200).set_body_json(json!({"id": "1", "displayName": "Al"})),
+        )
+        .await;
+        let (refresher, calls) = counting_refresher("fresh-token");
+        let graph = client(&server).await.with_token_refresher(refresher);
+
+        assert_eq!(graph.me().await.unwrap().display_name, "Al");
+        // Later requests, and clones, use the new token without refreshing.
+        assert_eq!(graph.clone().me().await.unwrap().display_name, "Al");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_token_refused_again_after_a_refresh_is_an_error_not_a_loop() {
+        let server = MockServer::start().await;
+        mount_me(&server, "test-token", unauthorised()).await;
+        mount_me(&server, "fresh-token", unauthorised()).await;
+        let (refresher, calls) = counting_refresher("fresh-token");
+        let graph = client(&server).await.with_token_refresher(refresher);
+
+        for _ in 0..2 {
+            let error = graph.me().await.unwrap_err();
+            assert_eq!(error.metadata(), ("InvalidAuthenticationToken", 401));
+            assert!(error.to_string().contains("entra auth login"), "{error}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_is_reported_as_one_to_every_request_and_not_repeated() {
+        let server = MockServer::start().await;
+        mount_me(&server, "test-token", unauthorised()).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let refresher: TokenRefresher = Arc::new(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Err(EntraError::OAuth {
+                    status: 400,
+                    operation: "token refresh failed".into(),
+                    code: "invalid_grant".into(),
+                    description: "refresh token revoked".into(),
+                })
+            })
+        });
+        let graph = client(&server).await.with_token_refresher(refresher);
+
+        for _ in 0..2 {
+            let error = graph.clone().me().await.unwrap_err();
+            assert_eq!(error.metadata(), ("invalid_grant", 400));
+            let error = error.to_string();
+            assert!(error.contains("could not be refreshed"), "{error}");
+            assert!(error.contains("refresh token revoked"), "{error}");
+            assert!(!error.contains("again after a refresh"), "{error}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_without_a_refresher_is_reported_as_it_is() {
+        let server = MockServer::start().await;
+        mount_me(&server, "test-token", unauthorised()).await;
+        let error = client(&server).await.me().await.unwrap_err();
+        assert_eq!(error.metadata(), ("InvalidAuthenticationToken", 401));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_directory_id_is_read_from_the_organisation() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/organization"))
+            .and(query_param("$select", "id"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [{"id": "00000000-0000-4000-8000-0000000000d1"}]
+            })))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server).await.directory_id().await.unwrap(),
+            "00000000-0000-4000-8000-0000000000d1"
+        );
     }
 
     #[tokio::test]
@@ -1382,6 +1631,34 @@ mod tests {
         // The bound is in bytes: 129 two-byte letters are 258 bytes.
         let error = odata_literal(&"é".repeat(129)).unwrap_err().to_string();
         assert!(error.contains("258 bytes of UTF-8, maximum 256"), "{error}");
+    }
+
+    use proptest::strategy::Strategy as _;
+
+    proptest::proptest! {
+        /// Inside the quotes of an OData string literal, the only way out is
+        /// a quote that is not doubled, and Graph reads `''` as one quote.
+        #[test]
+        fn an_odata_literal_never_ends_its_own_string(
+            text in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::prelude::any::<char>(),
+                    proptest::sample::select(vec!['\'', '\0', '\n', '\u{7f}', ' ', '(', ')', '%']),
+                ],
+                0..96,
+            )
+            .prop_map(|characters| characters.into_iter().collect::<String>())
+        ) {
+            let acceptable = text.len() <= MAX_QUERY_LENGTH && !text.chars().any(char::is_control);
+            match odata_literal(&text) {
+                Ok(literal) => {
+                    proptest::prop_assert!(acceptable);
+                    proptest::prop_assert!(!literal.replace("''", "").contains('\''));
+                    proptest::prop_assert_eq!(literal.replace("''", "'"), text);
+                }
+                Err(_) => proptest::prop_assert!(!acceptable),
+            }
+        }
     }
 
     #[test]

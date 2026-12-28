@@ -259,6 +259,13 @@ pub fn store_value(store: &dyn CredentialStore, key: &str, value: &str) -> Resul
     store_value_with_chunk_size(store, key, value, CHUNK_BYTES)
 }
 
+/// Whether anything is stored under `key`, read under the same lock as
+/// every other storage operation.
+pub fn has_value(store: &dyn CredentialStore, key: &str) -> Result<bool> {
+    let _lock = store.lock()?;
+    Ok(store.get_password(key)?.is_some())
+}
+
 pub fn get_value(store: &dyn CredentialStore, key: &str) -> Result<String> {
     let _lock = store.lock()?;
     let primary = store

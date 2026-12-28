@@ -67,18 +67,23 @@ To narrow a session, sign in again with `auth login`.
 Every `auth` command and `version` honour `--json`, returning the usual
 `{"results": ..., "count": ...}` envelope; `count` is the number of stored
 accounts for `auth list` and 1 for the others. With `--wrap-untrusted`, the
-display name in `auth login` and `auth status` is marked as untrusted:
+display name in `auth login` and `auth status` is marked as untrusted. With
+`--plain`, `auth list` prints one row per account and the others print one
+`field<TAB>value` line per field of `results`; `auth status` prints
+`account`, `displayName` and `expiresAt`.
 
 | Command | `results` |
 |---|---|
 | `auth login` | `{"account", "displayName", "tenantId", "clientId"}`. Sign-in prompts and the `--directory` note go to standard error. |
 | `auth refresh` | `{"account", "expiresAt", "scope"}` |
 | `auth logout` | `{"account", "signedOut": true}` |
-| `auth list` | One `{"email", "display_name", "tenant_id", "client_id", "login_time"}` per stored account |
+| `auth list` | One `{"email", "display_name", "tenant_id", "client_id", "login_time", "object_id"}` per stored account; `object_id` is absent for an account signed in before it was recorded |
 | `auth status` | The signed-in account's profile, as `whoami --json` returns it. The envelope adds `"account"` and `"expiresAt"`, the expiry of the access token the check actually used, including a refreshed token that could not be stored; `--results-only` returns the profile alone. |
 | `version` | `{"version", "commit", "built"}`; `commit` and `built` are `null` in a local build. |
 
-Account files are keyed by the primary email shown by `entra auth list`, but
+Account files are keyed by the primary email shown by `entra auth list`, or by
+the sign-in name when that email already belongs to a different stored
+account, but
 `--account` also accepts that identity's sign-in name/UPN or a proxy address.
 Alternate forms are resolved against `/me`; an explicit account pins the
 operation to that identity and never enables privilege fallback.
@@ -197,7 +202,7 @@ name prefixes, so a short key cannot single out someone by an address such as
   person it would have matched. An exact match adds
   `"lookup": {"key": ..., "matchedBy": "exactName", "id": ...}` to the
   `{results, count}` envelope and writes a `notice:` line to standard error.
-  Plain output, `--results-only` and deep `user get --all/--group` JSON have
+  Plain output, `--results-only` and deep `user get --all/--group` output have
   no envelope, so there the notice on standard error is the only sign.
 
 If the name matches more than one person, the command fails with the code
@@ -253,13 +258,13 @@ than printing a list of nameless groups.
 
 `user get` has two modes. By default it prints a curated summary. With
 `--all` it requests the attributes of every attribute group below except
-`signinactivity`, and returns them as unmapped Graph JSON:
+`signinactivity`. With `--json` it returns them as unmapped Graph JSON:
 
 ```bash
 entra user get someone@example.com --all --json
 ```
 
-Returning Graph's response verbatim is deliberate. Flattening it into a struct
+Returning Graph's record unmapped is deliberate. Flattening it into a struct
 would silently drop any attribute this tool has no field for, and would lose
 the nested shape of `employeeOrgData`, `onPremisesExtensionAttributes` and
 `signInActivity`.
@@ -320,8 +325,9 @@ entra user list [--all] [--group GROUP]... [--sign-in-activity] [--manager]
 writes nothing until the last page has arrived. With no flags it prints the
 same summary columns as `user search`, in any output format.
 
-The flags turn it into an export of unmapped Graph records, written as JSON
-only; any of them without `--json` is rejected before signing in.
+The flags turn it into an export of unmapped Graph records, which has too
+many columns for a table: any of them without `--json` or `--plain` is
+rejected before signing in.
 
 | Flag | Adds |
 |---|---|
@@ -337,6 +343,19 @@ request per person. Every record also carries every property the flags
 select, as `null` where Graph has no value; Graph itself leaves
 `signInActivity` out for anyone who has never signed in. All records
 therefore share one set of keys, which suits `jq`, data frames and CSV.
+
+With `--plain` the export is one row per person and one tab-separated column
+per attribute: the object `id` first, then the attributes of the chosen
+groups, then `signInActivity` and `manager` when asked for. The order is
+fixed for a given set of flags and does not depend on the order they are
+typed in, or on a group being named twice. There is no header row, so list
+the columns you need with `--select` rather than counting positions. A value that is a list or an
+object, such as `proxyAddresses` or `manager`, is compact JSON; a missing
+value is empty. `--select` picks columns by attribute name:
+
+```bash
+entra user list --manager --plain --select userPrincipalName,manager
+```
 
 If any page fails, the command exits 1 and writes nothing to standard output,
 so a script can never mistake a partial directory for a whole one.
@@ -420,14 +439,12 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 | Flag | Effect |
 |---|---|
 | `--json` | Machine-readable output with an envelope |
-| `--plain` | Lists and tables as tab-separated values, no header row; the `user get` summary prints `Label: value` lines, `user get --all`/`--group` print JSON, `auth list` prints rows, and the other `auth` commands and `version` print sentences |
-| `--select COLUMN,COLUMN` | Show only these table or `--plain` columns, by header name such as `NAME,EMAIL`; a name with no matching column is an error; no effect on `--json`, the `user chain` tree, or the `user get` record and its `--all`/`--group` views |
+| `--plain` | Tab-separated values, no header row. A list prints one row per item. A single record (`user get` and its `--all`/`--group` views, `auth login`, `auth refresh`, `auth logout`, `auth status`, `version`) prints one `field<TAB>value` line per field, named as in `--json`. A list or object value is compact JSON, an empty value is empty, and tabs and line breaks inside a value become spaces. Where the table prints a sentence, such as for no manager, `--plain` prints nothing |
+| `--select COLUMN,COLUMN` | Show only these table or `--plain` columns, by header name such as `NAME,EMAIL`, or by attribute name for a deep `user list --plain` export; a name with no matching column is an error; no effect on `--json`, the `user chain` tree, or the `user get` record and its `--all`/`--group` views |
 | `--results-only` | Drop the JSON envelope, leaving the result value |
 | `--account ADDRESS` | Pin execution to a stored identity, selected by primary email, UPN or proxy address |
 | `--timeout N` | Request timeout in seconds; 0 means 60, and values above 600 are clamped to 600 |
 | `--verbose` | Underlying request detail on stderr |
-| `--color auto\|never\|always` | Accepted for compatibility; output is not coloured |
-| `--no-write` | Refuse any mutating operation; every command is read-only today |
 | `--no-input` | Fail rather than prompt; use in automation |
 | `--wrap-untrusted` | Mark directory free-text as untrusted content |
 
@@ -443,10 +460,15 @@ request lines it prints would break the progress line.
 
 For user commands without `--account`, the default stored account is tried
 first. Only a typed Graph authorization failure causes `entra` to try another
-authenticated account. This is useful when a normal account handles ordinary
-lookups but a separately stored admin identity is required for sign-in
-activity. Diagnostics naming the rejected identity go to standard error,
-keeping JSON stdout valid. Explicit `--account` disables this fallback.
+authenticated account, and only one signed in to the same directory. This is
+useful when a normal account handles ordinary lookups but a separately stored
+admin identity is required for sign-in activity. An account in another
+directory, or one whose directory cannot be confirmed, is skipped with a
+`notice:`, because it could answer about different people; `--account`
+selects it deliberately. Diagnostics naming the rejected
+identity go to standard error, keeping JSON stdout valid, and when another
+account answered, the `{results, count}` envelope names it as `"account"`.
+Explicit `--account` disables this fallback.
 
 `--wrap-untrusted` is worth setting whenever output feeds a language model.
 Display names and job titles are free text that people control, and a directory

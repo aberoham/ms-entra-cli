@@ -2,8 +2,9 @@
 
 - **[auth.md](auth.md)** — how sign-in works, exactly which delegated Graph
   permissions each command needs, and how to create and consent to the app
-  registration. Start here; the tool does nothing useful until the
-  `User.Read.All` and `AuditLog.Read.All` grants are in place.
+  registration. Start here: name search and basic profiles work with the
+  default permissions, and managers, reporting lines, full records and
+  sign-in activity need the administrator-consented grants it describes.
 - **[command-reference.md](command-reference.md)** — the command surface, the
   permission each one needs, and the global flags.
 - **[troubleshooting.md](troubleshooting.md)** — error message to cause to fix.

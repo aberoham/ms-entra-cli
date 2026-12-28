@@ -28,6 +28,7 @@ pub struct ClientConfig {
 
 impl Config {
     pub fn load() -> Result<Self> {
+        refuse_shared_directories()?;
         Self::load_from(&config_file_path()?)
     }
 
@@ -84,11 +85,90 @@ pub fn config_file_path() -> Result<PathBuf> {
 
 pub fn ensure_config_dirs() -> Result<PathBuf> {
     let root = config_dir()?;
-    for path in [&root, &root.join("accounts")] {
-        fs::create_dir_all(path)?;
-        set_mode(path, 0o700)?;
-    }
+    ensure_dirs_at(&root)?;
     Ok(root)
+}
+
+/// Makes the configuration directory and its `accounts` directory. One that
+/// `entra` creates is private to the user. One that already exists keeps its
+/// permissions, because `ENTRA_CONFIG_DIR` may name a directory that serves
+/// other purposes: it is refused when other users can write to it, and
+/// reported when they can list it.
+fn ensure_dirs_at(root: &Path) -> Result<()> {
+    for path in [root.to_path_buf(), root.join("accounts")] {
+        let existed = path.is_dir();
+        // The mode is given at creation, so a directory that appears between
+        // the check and here is never changed afterwards, only checked.
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        refuse_shared_directory(&path)?;
+        if existed {
+            warn_if_listable(&path);
+        }
+    }
+    Ok(())
+}
+
+/// Refuses to read account or registration metadata from a configuration
+/// directory, or an `accounts` directory in it, that other users can change.
+pub fn refuse_shared_directories() -> Result<()> {
+    refuse_shared_directory(&config_dir()?)?;
+    refuse_shared_directory(&accounts_dir()?)
+}
+
+/// Refuses a configuration directory that other users can write to. The
+/// files in it choose the app registration and tenant a sign-in goes
+/// through, so whoever can replace them can redirect it. A directory that
+/// does not exist yet is fine: it will be created private.
+pub fn refuse_shared_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(EntraError::from(error)
+                    .context(format!("checking config directory {}", path.display())));
+            }
+        };
+        let mode = metadata.permissions().mode() & 0o777;
+        if metadata.is_dir() && mode & 0o022 != 0 {
+            return Err(EntraError::message(format!(
+                "config directory {} has permissions {mode:o}, so other users can change the files in it; remove their write access (chmod go-w) or choose another directory with ENTRA_CONFIG_DIR",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn warn_if_listable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = fs::metadata(path) {
+            let mode = metadata.permissions().mode() & 0o777;
+            // Listing a directory needs its read bit; search alone does not
+            // show the names in it.
+            if mode & 0o044 != 0 {
+                eprintln!(
+                    "warning: config directory {} has permissions {mode:o}, so other users can see which accounts are signed in; entra did not create it and leaves it as it is (chmod 700 makes it private)",
+                    path.display()
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -174,6 +254,47 @@ mod tests {
         let config = Config::load_from(&path).unwrap();
         assert_eq!(config.default_account, "person@example.test");
         assert_eq!(config.client_for("person@example.test").client_id, "client");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_directories_entra_creates_are_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempdir().unwrap();
+
+        let created = dir.path().join("created");
+        ensure_dirs_at(&created).unwrap();
+        assert_eq!(mode(&created), 0o700);
+        assert_eq!(mode(&created.join("accounts")), 0o700);
+
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dirs_at(&existing).unwrap();
+        assert_eq!(
+            mode(&existing),
+            0o755,
+            "an existing directory is left alone"
+        );
+        assert_eq!(mode(&existing.join("accounts")), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_other_users_can_write_to_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        for mode in [0o777, 0o775, 0o1777] {
+            let shared = dir.path().join(format!("shared-{mode:o}"));
+            fs::create_dir(&shared).unwrap();
+            fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
+            let error = refuse_shared_directory(&shared).unwrap_err().to_string();
+            assert!(error.contains("other users can change"), "{error}");
+            assert!(ensure_dirs_at(&shared).is_err());
+            assert!(!shared.join("accounts").exists());
+        }
+        refuse_shared_directory(&dir.path().join("missing")).unwrap();
     }
 
     #[cfg(unix)]

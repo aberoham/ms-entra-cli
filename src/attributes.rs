@@ -84,22 +84,35 @@ pub fn all_properties() -> Vec<&'static str> {
         .collect()
 }
 
+/// The properties of the named groups, each once, in the order the groups
+/// are defined, not the order they were named in. A headerless export has
+/// only position to tell its columns apart, so the order must not depend on
+/// how the command was typed.
 pub fn group_properties(names: &[String]) -> Result<Vec<&'static str>> {
-    let mut properties = Vec::new();
-    let mut unknown = Vec::new();
-    for raw in names {
-        let name = raw.trim().to_ascii_lowercase();
-        let found = ATTRIBUTE_GROUPS
+    let every_group = || {
+        ATTRIBUTE_GROUPS
             .iter()
             .chain(std::iter::once(&SIGN_IN_ACTIVITY_GROUP))
-            .find(|group| group.name == name);
-        if let Some(group) = found {
-            properties.extend_from_slice(group.properties);
-        } else {
-            unknown.push(raw.as_str());
-        }
-    }
+    };
+    let wanted: Vec<_> = names
+        .iter()
+        .map(|raw| raw.trim().to_ascii_lowercase())
+        .collect();
+    let unknown: Vec<_> = names
+        .iter()
+        .zip(&wanted)
+        .filter(|(_, name)| every_group().all(|group| group.name != name.as_str()))
+        .map(|(raw, _)| raw.as_str())
+        .collect();
     if unknown.is_empty() {
+        let mut properties = Vec::new();
+        for group in every_group().filter(|group| wanted.iter().any(|name| name == group.name)) {
+            for property in group.properties {
+                if !properties.contains(property) {
+                    properties.push(*property);
+                }
+            }
+        }
         return Ok(properties);
     }
     let mut valid: Vec<_> = ATTRIBUTE_GROUPS.iter().map(|group| group.name).collect();
@@ -138,6 +151,35 @@ mod tests {
         for navigation in ["manager", "directReports", "memberOf"] {
             assert!(!properties.contains(&navigation));
         }
+    }
+
+    #[test]
+    fn groups_come_in_defined_order_once_however_they_are_named() {
+        let named = |names: &[&str]| {
+            group_properties(
+                &names
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let (first, second) = (ATTRIBUTE_GROUPS[0].name, ATTRIBUTE_GROUPS[1].name);
+        let forward = named(&[first, second]);
+        assert_eq!(named(&[second, first]), forward);
+        assert_eq!(
+            named(&[second, first, second, &first.to_uppercase()]),
+            forward
+        );
+        assert_eq!(forward[0], ATTRIBUTE_GROUPS[0].properties[0]);
+        let mut unique = forward.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), forward.len());
+        assert_eq!(
+            named(&[SIGN_IN_ACTIVITY_GROUP.name, first]).last(),
+            SIGN_IN_ACTIVITY_GROUP.properties.last()
+        );
     }
 
     #[test]
