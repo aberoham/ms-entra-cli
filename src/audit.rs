@@ -23,8 +23,8 @@ use crate::error::{EntraError, Result};
 use crate::graph::{CreateOutcome, GraphClient};
 use crate::model::AuditQuery;
 use crate::output::{
-    columns, is_default_ignorable, sanitize, write_pretty_json, write_rows, OutputFormat,
-    OutputOptions,
+    columns, is_default_ignorable, sanitize, write_plain_fields, write_pretty_json, write_rows,
+    OutputFormat, OutputOptions,
 };
 
 /// The record types `--preset ediscovery` adds. Question 0 of issue #31 found
@@ -726,6 +726,27 @@ fn write_query(mut writer: impl Write, output: &OutputOptions, query: &AuditQuer
         let value = output.wrapped_json_value(query, AuditQuery::wrap_untrusted)?;
         return write_pretty_json(&mut writer, &value);
     }
+    if output.format == OutputFormat::Plain {
+        let fields = [
+            "id",
+            "displayName",
+            "status",
+            "filterStartDateTime",
+            "filterEndDateTime",
+            "recordTypeFilters",
+            "operationFilters",
+            "userPrincipalNameFilters",
+            "ipAddressFilters",
+            "objectIdFilters",
+            "serviceFilters",
+            "administrativeUnitIdFilters",
+            "keywordFilter",
+            "approximateReturnedRecordCount",
+            "isRecordCountLimitExceeded",
+            "recordCountLimit",
+        ];
+        return write_plain_fields(writer, query, &fields);
+    }
     let rows: Vec<Vec<String>> = [
         ("Id", query.id.clone()),
         ("Name", query.display_name.clone()),
@@ -1407,6 +1428,51 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains('\u{1b}'), "{text:?}");
         assert!(text.contains("name[31m second line"), "{text:?}");
+    }
+
+    #[test]
+    fn a_plain_query_has_every_json_field_whatever_is_set() {
+        let plain = |query: &AuditQuery| {
+            let mut out = Vec::new();
+            let output = OutputOptions {
+                format: OutputFormat::Plain,
+                // No column has this name: --select must not be consulted.
+                select: "NOPE".into(),
+                ..json_output()
+            };
+            write_query(&mut out, &output, query).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let names = |text: &str| -> Vec<String> {
+            text.lines()
+                .map(|line| line.split_once('\t').unwrap().0.to_owned())
+                .collect()
+        };
+        let empty = plain(&AuditQuery::default());
+        let query = AuditQuery {
+            id: QUERY_ID.into(),
+            display_name: "name\u{1b}[31m\nsecond".into(),
+            record_type_filters: vec!["Discovery".into(), "AeD".into()],
+            record_count_limit: Some(1000),
+            ..AuditQuery::default()
+        };
+        let full = plain(&query);
+        assert_eq!(names(&empty), names(&full));
+        // Every field of the JSON record is there, so none added to the
+        // model is forgotten here.
+        let mut listed = names(&full);
+        listed.sort();
+        let json = serde_json::to_value(&query).unwrap();
+        let mut fields: Vec<String> = json.as_object().unwrap().keys().cloned().collect();
+        fields.sort();
+        assert_eq!(listed, fields);
+        assert!(full.contains("displayName\tname[31m second\n"), "{full:?}");
+        assert!(
+            full.contains("recordTypeFilters\t[\"Discovery\",\"AeD\"]\n"),
+            "{full:?}"
+        );
+        assert!(full.contains("recordCountLimit\t1000\n"), "{full:?}");
+        assert!(empty.contains("\nkeywordFilter\t\n"), "{empty:?}");
     }
 
     #[test]

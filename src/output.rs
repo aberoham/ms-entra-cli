@@ -315,6 +315,23 @@ pub fn write_plain_record<'a>(
     Ok(())
 }
 
+/// Writes the named fields of a typed record for `--plain`, in that order.
+/// Every field has a line, empty when the record has no value for it, so
+/// the lines do not depend on the record.
+pub fn write_plain_fields(
+    writer: impl Write,
+    record: &impl Serialize,
+    fields: &[&str],
+) -> Result<()> {
+    let record = serde_json::to_value(record)?;
+    write_plain_record(
+        writer,
+        fields
+            .iter()
+            .map(|field| (*field, record.get(*field).unwrap_or(&Value::Null))),
+    )
+}
+
 /// One value as a `--plain` field: text as it is, nothing for null, and
 /// compact JSON for a number, boolean, list or object. Sanitised, so it can
 /// hold no tab or line break.
@@ -612,6 +629,9 @@ pub fn write_report_settings(
     if options.format == OutputFormat::Json {
         return write_pretty_json(&mut writer, &options.json_value(settings, 1)?);
     }
+    if options.format == OutputFormat::Plain {
+        return write_plain_fields(writer, settings, &["displayConcealedNames"]);
+    }
     let concealed = if settings.display_concealed_names {
         "yes"
     } else {
@@ -839,6 +859,24 @@ pub(crate) fn untrusted_notice(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_report_settings_are_named_as_in_json() {
+        let options = OutputOptions {
+            format: OutputFormat::Plain,
+            results_only: false,
+            select: "NOPE".into(),
+            wrap_untrusted: false,
+            lookup: None,
+            account: None,
+        };
+        let mut out = Vec::new();
+        let settings = ReportSettings {
+            display_concealed_names: true,
+        };
+        write_report_settings(&mut out, &options, &settings).unwrap();
+        assert_eq!(out, b"displayConcealedNames\ttrue\n");
+    }
 
     #[test]
     fn a_plain_record_is_one_tab_separated_line_per_field() {

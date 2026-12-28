@@ -11,7 +11,8 @@ use serde_json::Value;
 use crate::error::{EntraError, Result};
 use crate::graph::GraphClient;
 use crate::output::{
-    columns, sanitize, write_pretty_json, write_rows, OutputFormat, OutputOptions,
+    columns, sanitize, write_plain_fields, write_pretty_json, write_rows, OutputFormat,
+    OutputOptions,
 };
 
 #[derive(Debug, Clone, Args)]
@@ -464,6 +465,10 @@ fn write_security_defaults(
         let value = output.json_value(defaults, 1)?;
         return write_pretty_json(writer, &value);
     }
+    if output.format == OutputFormat::Plain {
+        // `raw` is Graph's whole object, for JSON only, as in the lists.
+        return write_plain_fields(writer, defaults, &["isEnabled"]);
+    }
     let state = match defaults.is_enabled {
         Some(true) => "enabled",
         Some(false) => "disabled",
@@ -714,9 +719,18 @@ mod tests {
         };
         let mut plain = Vec::new();
         write_security_defaults(&mut plain, &options(OutputFormat::Plain), &defaults).unwrap();
-        assert_eq!(
-            String::from_utf8(plain).unwrap(),
-            "Security Defaults\tdisabled\n"
-        );
+        assert_eq!(String::from_utf8(plain).unwrap(), "isEnabled\tfalse\n");
+        // An answer without the switch is an empty value, not "false".
+        let unknown = SecurityDefaults {
+            is_enabled: None,
+            raw: json!({}),
+        };
+        let mut plain = Vec::new();
+        write_security_defaults(&mut plain, &options(OutputFormat::Plain), &unknown).unwrap();
+        assert_eq!(String::from_utf8(plain).unwrap(), "isEnabled\t\n");
+        let mut table = Vec::new();
+        write_security_defaults(&mut table, &options(OutputFormat::Table), &defaults).unwrap();
+        let table = String::from_utf8(table).unwrap();
+        assert!(table.contains("Security Defaults") && table.contains("disabled"));
     }
 }

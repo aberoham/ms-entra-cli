@@ -234,8 +234,9 @@ person.
 output. `--plain` is tab-separated with no header row: one row per item for
 a list, and one `field<TAB>value` line per field for a single record such as
 `user get` or `group get`. `--json` or `ENTRA_JSON=true` wins over `--plain`,
-with a warning on standard error. `--select` picks table and `--plain` columns by
-header name, such as `NAME,EMAIL`; it has no effect on `--json`. `--json`
+with a warning on standard error. `--select` picks table and `--plain` list columns by
+header name, such as `NAME,EMAIL`; it has no effect on `--json` or on a single
+record's `--plain` lines. `--json`
 applies to every command, including `auth status`, whose envelope adds
 `"account"`, `"audit"` and `"expiresAt"` so you can check sign-in before a run. Set
 `--wrap-untrusted` with `--json`, `audit records --jsonl` or `user get --jsonl` when output feeds a

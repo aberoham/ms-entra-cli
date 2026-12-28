@@ -1079,7 +1079,7 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_ACCOUNT` | `--account` | Selects stored identity (or saved registration at `auth login`); also read by `create-entra-app.sh` |
 | `ENTRA_JSON` | `--json` | Boolean (`true` or `false`). It wins over `--plain` and `ENTRA_PLAIN`: the output is JSON, with a `warning:` on standard error |
 | `ENTRA_PLAIN` | `--plain` | Tab-separated output with no header row: rows for a list, `field<TAB>value` lines for a single record |
-| `ENTRA_SELECT` | `--select` | Comma-separated table or `--plain` column names |
+| `ENTRA_SELECT` | `--select` | Comma-separated table or `--plain` list column names; no effect on a single record's `field<TAB>value` lines |
 | `ENTRA_RESULTS_ONLY` | `--results-only` | Omit the `{results, count}` JSON envelope |
 | `ENTRA_TIMEOUT` | `--timeout` | Per-request timeout in seconds for command Graph requests (`0` means `60`, max `600`); OAuth requests and the sign-in `/me` request use a fixed 30-second timeout |
 | `ENTRA_VERBOSE` | `--verbose` | Print request and authentication steps on standard error |
