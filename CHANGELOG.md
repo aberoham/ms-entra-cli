@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Update `serde_json`, `rustls-webpki`, `webpki-roots`, `tokio` and `url` to releases that fix published RustSec advisories, among them a stack overflow when parsing deeply nested JSON and two certificate-verification faults. A weekly `cargo deny` audit now checks the dependencies, and CI reports test coverage.
 - The macOS release archives are built and signed on the maintainer's own Apple silicon runner, in a clean virtual machine per job, because GitHub's macOS runners were often unavailable. The Intel build is tested through Rosetta, no longer on an Intel Mac. The jobs fall back to GitHub's Intel image, where the Apple silicon archive is cross-compiled. The signed Apple silicon archive is still run on Apple silicon, but the release does not wait for that.
 
 ## v0.9.1 - 2026-12-20
