@@ -1439,6 +1439,7 @@ mod tests {
             results_only: false,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         };
         write_coverage(&mut stdout, &mut stderr, &options, &rows, &summary).unwrap();
         assert_eq!(
@@ -1461,6 +1462,7 @@ mod tests {
             results_only: false,
             wrap_untrusted: true,
             lookup: None,
+            account: None,
         };
         let mut stdout = Vec::new();
         write_coverage(&mut stdout, &mut Vec::new(), &options, &rows, &summary).unwrap();
@@ -1665,6 +1667,7 @@ mod tests {
             results_only: false,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         };
         let error = run_coverage(&output, &graph, &CoverageArgs { gaps_only: false }, "")
             .await

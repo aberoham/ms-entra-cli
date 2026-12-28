@@ -6,6 +6,12 @@ pub enum EntraError {
     #[error("{0}")]
     Message(String),
 
+    /// One failure handed to several waiting callers, such as a token
+    /// refresh that concurrent requests were all waiting on. It keeps the
+    /// original error's type, code and status for every one of them.
+    #[error("{0}")]
+    Shared(std::sync::Arc<EntraError>),
+
     #[error("no directory user matches {key:?} by sign-in name, object id, primary mail, proxy address or name")]
     UserNotFound { key: String },
 
@@ -310,6 +316,7 @@ impl EntraError {
             Self::UserNotFound { key } if key.contains('@') => {
                 Some("If it is a group or distribution list, try 'entra group get'.")
             }
+            Self::Shared(source) => source.human_hint(),
             Self::Context { source, .. } => source.human_hint(),
             _ => None,
         }
@@ -399,6 +406,7 @@ impl EntraError {
                     || code.eq_ignore_ascii_case("Request_ResourceNotFound")
                     || code.eq_ignore_ascii_case("ResourceNotFound")
             }
+            Self::Shared(source) => source.is_not_found(),
             Self::Context { source, .. }
             | Self::Permission { source, .. }
             | Self::SignInActivityRole { source }
@@ -417,10 +425,13 @@ impl EntraError {
             | Self::MissingScopes { .. } => true,
             // Graph names a missing delegated permission either way, the second
             // seen on property reads such as signInActivity.
+            // Graph sends the second with 401 as well as 403, so the code
+            // decides and the status does not.
             Self::Graph { code, .. } => {
                 code.eq_ignore_ascii_case("Authorization_RequestDenied")
                     || code.eq_ignore_ascii_case("Authentication_MSGraphPermissionMissing")
             }
+            Self::Shared(source) => source.is_permission(),
             Self::Context { source, .. }
             | Self::SignInActivityRole { source }
             | Self::LicenceAccess { source } => source.is_permission(),
@@ -433,6 +444,7 @@ impl EntraError {
             Self::Graph { code, .. } => {
                 code.eq_ignore_ascii_case("Authentication_RequestFromUnsupportedUserRole")
             }
+            Self::Shared(source) => source.is_sign_in_activity_role_refusal(),
             Self::Context { source, .. }
             | Self::Permission { source, .. }
             | Self::SignInActivityRole { source }
@@ -446,6 +458,7 @@ impl EntraError {
     pub fn is_credential_lock_busy(&self) -> bool {
         match self {
             Self::CredentialLockBusy { .. } => true,
+            Self::Shared(source) => source.is_credential_lock_busy(),
             Self::Context { source, .. } => source.is_credential_lock_busy(),
             _ => false,
         }
@@ -457,6 +470,7 @@ impl EntraError {
     pub fn is_credential_lock_error(&self) -> bool {
         match self {
             Self::CredentialLockBusy { .. } | Self::CredentialLockFailed { .. } => true,
+            Self::Shared(source) => source.is_credential_lock_error(),
             Self::Context { source, .. } => source.is_credential_lock_error(),
             _ => false,
         }
@@ -473,6 +487,7 @@ impl EntraError {
             } => {
                 code.eq_ignore_ascii_case("consent_required") || description.contains("AADSTS65001")
             }
+            Self::Shared(source) => source.is_consent_required(),
             Self::Context { source, .. } => source.is_consent_required(),
             _ => false,
         }
@@ -526,6 +541,7 @@ impl EntraError {
                 (_, 0) => ("Authorization_RequestDenied", 403),
                 graph => graph,
             },
+            Self::Shared(source) => source.metadata(),
             Self::Context { source, .. } => source.metadata(),
             _ => ("CommandFailed", 0),
         }
@@ -637,6 +653,31 @@ mod tests {
         assert!(!error.is_not_found());
         assert!(!error.is_authorization_failure());
         assert_eq!(error.metadata(), ("InexactNameMatch", 0));
+    }
+
+    #[test]
+    fn a_shared_failure_keeps_its_type_code_and_status() {
+        let shared = |error: EntraError| EntraError::Shared(std::sync::Arc::new(error));
+        let busy = shared(EntraError::CredentialLockBusy {
+            path: "credentials.lock".into(),
+            seconds: 5,
+        })
+        .context("refreshing");
+        assert!(busy.is_credential_lock_error() && busy.is_credential_lock_busy());
+        let refused = shared(EntraError::OAuth {
+            status: 400,
+            operation: "token refresh failed".into(),
+            code: "invalid_grant".into(),
+            description: "revoked".into(),
+        });
+        assert_eq!(refused.metadata(), ("invalid_grant", 400));
+        assert!(refused.to_string().contains("revoked"));
+        let denied = shared(EntraError::Graph {
+            status: 403,
+            code: "Authorization_RequestDenied".into(),
+            message: String::new(),
+        });
+        assert!(denied.is_permission() && !denied.is_not_found());
     }
 
     #[test]

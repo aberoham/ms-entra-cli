@@ -362,6 +362,7 @@ mod tests {
             results_only: false,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         }
     }
 

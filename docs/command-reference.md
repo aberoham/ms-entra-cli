@@ -951,10 +951,15 @@ request lines it prints would break the progress line.
 
 For `user` and `group` commands without `--account`, the default stored account is tried
 first. Only a typed Graph authorization failure causes `entra` to try another
-authenticated account. This is useful when a normal account handles ordinary
-lookups but a separately stored admin identity is required for sign-in
-activity. Diagnostics naming the rejected identity go to standard error,
-keeping JSON stdout valid. Explicit `--account` disables this fallback, and
+authenticated account, and only one signed in to the same directory. This is
+useful when a normal account handles ordinary lookups but a separately stored
+admin identity is required for sign-in activity. An account in another
+directory, or one whose directory cannot be confirmed, is skipped with a
+`notice:`, because it could answer about different people; `--account`
+selects it deliberately. Diagnostics naming the rejected identity go to
+standard error, keeping JSON stdout valid, and when another account answered,
+the `{results, count}` envelope names it as `"account"`. Explicit `--account`
+disables this fallback, and
 `user get --jsonl` never uses it.
 
 `--wrap-untrusted` is worth setting whenever output feeds a language model.

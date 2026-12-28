@@ -1293,6 +1293,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         results_only: cli.results_only,
         wrap_untrusted: cli.wrap_untrusted,
         lookup: None,
+        account: None,
     };
     let store: Arc<dyn CredentialStore> = Arc::new(KeyringStore);
     match cli.command.clone() {
@@ -2564,42 +2565,135 @@ async fn run_directory_with_accounts(
         return run_directory(output, &graph, command, true).await;
     }
 
-    let mut refused_accounts = Vec::new();
-    let mut last_refusal = None;
-    for (index, account) in accounts.iter().enumerate() {
-        let graph = graph_client_for_account(cli, store.clone(), &config, account).await?;
-        match run_directory(output, &graph, command.clone(), false).await {
-            Ok(()) => return Ok(()),
+    run_directory_with_fallback(output, &config, &accounts, command, &|account| {
+        Box::pin(graph_client_for_account(
+            cli,
+            store.clone(),
+            &config,
+            account,
+        ))
+    })
+    .await
+}
+
+type ClientFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<GraphClient>> + 'a>>;
+
+/// Runs a directory command as the first account, then, after a typed refusal, as
+/// each other account that is signed in to the same directory. An account
+/// elsewhere would answer about different people, so it is never tried, and
+/// neither is one whose directory cannot be confirmed.
+async fn run_directory_with_fallback<'a>(
+    output: &OutputOptions,
+    config: &Config,
+    accounts: &'a [AccountInfo],
+    command: DirectoryCommand,
+    client_for: &(dyn Fn(&'a AccountInfo) -> ClientFuture<'a> + 'a),
+) -> Result<()> {
+    let first = &accounts[0];
+    let first_graph = client_for(first).await?;
+    let mut refusal = match run_directory(output, &first_graph, command.clone(), false).await {
+        Err(error) if error.is_authorization_failure() => error,
+        outcome => return outcome,
+    };
+    let mut refused_accounts = vec![first.email.clone()];
+    let mut skipped_accounts = Vec::new();
+    let mut first_directory: Option<Option<String>> = None;
+    for account in &accounts[1..] {
+        let mut graph = None;
+        let mut skip = match saved_tenants_match(config, first, account) {
+            Some(true) => None,
+            Some(false) => Some("it is signed in to another directory".to_owned()),
+            None => {
+                if first_directory.is_none() {
+                    first_directory = Some(match first_graph.directory_id().await {
+                        Ok(directory) => Some(directory),
+                        // A 401 here reloads the stored token, which can
+                        // meet a busy credential store.
+                        Err(error) if error.is_credential_lock_error() => return Err(error),
+                        Err(_) => None,
+                    });
+                }
+                let unconfirmed =
+                    || Some("its directory could not be confirmed to be the same".to_owned());
+                match first_directory.as_ref().and_then(Option::as_ref) {
+                    // Without the default account's directory nothing can
+                    // be compared, so the other account is not even opened.
+                    None => unconfirmed(),
+                    Some(first_directory) => match client_for(account).await {
+                        Err(error) if error.is_credential_lock_error() => return Err(error),
+                        Err(error) => Some(unusable_sign_in(&error)),
+                        Ok(client) => match client.directory_id().await {
+                            Ok(directory) if directory.eq_ignore_ascii_case(first_directory) => {
+                                graph = Some(client);
+                                None
+                            }
+                            Ok(_) => Some("it is signed in to another directory".to_owned()),
+                            Err(error) if error.is_credential_lock_error() => return Err(error),
+                            Err(_) => unconfirmed(),
+                        },
+                    },
+                }
+            }
+        };
+        if skip.is_none() && graph.is_none() {
+            match client_for(account).await {
+                Ok(client) => graph = Some(client),
+                Err(error) if error.is_credential_lock_error() => return Err(error),
+                // One account that cannot be opened, as after a Linux reboot
+                // clears its token, must not stop a later one from answering.
+                Err(error) => skip = Some(unusable_sign_in(&error)),
+            }
+        }
+        let Some(graph) = graph else {
+            let reason = skip.unwrap_or_default();
+            eprintln!(
+                "notice: not retrying with {}: {reason}; pass --account {} to use it",
+                sanitize(&account.email),
+                sanitize(&account.email)
+            );
+            skipped_accounts.push(format!("{} ({reason})", account.email));
+            continue;
+        };
+        eprintln!(
+            "notice: account {} is not permitted to run this command; retrying with {}",
+            sanitize(refused_accounts.last().unwrap_or(&first.email)),
+            sanitize(&account.email)
+        );
+        // A caller reading only standard output still learns that another
+        // account answered.
+        let mut answered = output.clone();
+        answered.account = Some(account.email.clone());
+        match run_directory(&answered, &graph, command.clone(), false).await {
             Err(error) if error.is_authorization_failure() => {
                 refused_accounts.push(account.email.clone());
-                if index + 1 < accounts.len() {
-                    let next = &accounts[index + 1];
-                    eprintln!(
-                        "notice: account {} is not permitted to run this command; retrying with {}",
-                        sanitize(&account.email),
-                        sanitize(&next.email)
-                    );
-                }
-                last_refusal = Some(error);
+                refusal = error;
             }
-            Err(error) => return Err(error),
+            outcome => return outcome,
         }
     }
 
     if matches!(&command, DirectoryCommand::User(user) if user_command_can_omit_sign_in_activity(user))
     {
-        let first = &accounts[0];
-        let graph = graph_client_for_account(cli, store, &config, first).await?;
-        return run_directory(output, &graph, command, true).await;
+        return run_directory(output, &first_graph, command, true).await;
     }
 
-    let error = last_refusal.unwrap_or_else(|| {
-        EntraError::message("no authenticated account could run the requested command")
-    });
-    Err(error.context(format!(
-        "none of the authenticated accounts is permitted to run this command; tried {}",
+    let skipped = if skipped_accounts.is_empty() {
+        String::new()
+    } else {
+        format!("; not tried: {}", skipped_accounts.join(", "))
+    };
+    Err(refusal.context(format!(
+        "none of the authenticated accounts in this directory is permitted to run this command; tried {}{skipped}",
         refused_accounts.join(", ")
     )))
+}
+
+fn unusable_sign_in(error: &EntraError) -> String {
+    format!(
+        "its stored sign-in could not be used ({})",
+        sanitize(&error.to_string())
+    )
 }
 
 async fn run_user(
@@ -3106,7 +3200,8 @@ async fn graph_client_and_scope(
         token.access_token.clone(),
         Duration::from_secs(cli.timeout),
         cli.verbose,
-    )?;
+    )?
+    .with_token_refresher(token_refresher(auth, &account.email, cli.verbose));
     let graph = match terminal_progress() {
         Some(sink) => graph.with_progress(sink),
         None => graph,
@@ -3125,10 +3220,32 @@ async fn graph_client_for_account(
         .access_token(&account.email, cli.verbose)
         .await
         .map_err(|error| error.context(format!("getting credentials for {}", account.email)))?;
-    let graph = GraphClient::new(token, Duration::from_secs(cli.timeout), cli.verbose)?;
+    let graph = GraphClient::new(token, Duration::from_secs(cli.timeout), cli.verbose)?
+        .with_token_refresher(token_refresher(auth, &account.email, cli.verbose));
     Ok(match terminal_progress() {
         Some(sink) => graph.with_progress(sink),
         None => graph,
+    })
+}
+
+/// What a Graph client calls when Graph refuses its access token with 401:
+/// the stored token is read again, and redeemed if it is still the refused
+/// one. Only everyday clients get one. The audit commands never renew a
+/// token mid-command, because that would ask for Touch ID.
+fn token_refresher(
+    auth: Authenticator,
+    email: &str,
+    verbose: bool,
+) -> crate::graph::TokenRefresher {
+    let email = email.to_owned();
+    Arc::new(move |refused: String| {
+        let auth = auth.clone();
+        let email = email.clone();
+        Box::pin(async move {
+            auth.replace_refused_token(&email, &refused, verbose)
+                .await
+                .map_err(|error| error.context(format!("refreshing the token for {email}")))
+        })
     })
 }
 
@@ -3151,6 +3268,35 @@ fn everyday_registration<'a>(config: &'a Config, account: &'a AccountInfo) -> (&
         .or_else(|| (!account.tenant_id.is_empty()).then_some(account.tenant_id.as_str()))
         .unwrap_or(DEFAULT_TENANT_ID);
     (client_id, tenant_id)
+}
+
+fn configured_tenant<'a>(config: &'a Config, account: &AccountInfo) -> Option<&'a str> {
+    config
+        .clients
+        .iter()
+        .find(|(email, _)| email.eq_ignore_ascii_case(&account.email))
+        .map(|(_, client)| client.tenant_id.as_str())
+        .filter(|value| !value.is_empty())
+}
+
+/// The specific tenant an account is known to be signed in to, from what is
+/// saved alone. `None` when it was saved against `common` or another name
+/// that fits any tenant, and when the configuration and the account file
+/// name different tenants: one of them is then out of date, and neither says
+/// where the stored token came from.
+fn known_tenant(config: &Config, account: &AccountInfo) -> Option<Uuid> {
+    let configured = configured_tenant(config, account);
+    let recorded = (!account.tenant_id.is_empty()).then_some(account.tenant_id.as_str());
+    match (configured, recorded) {
+        (Some(configured), Some(recorded)) if !configured.eq_ignore_ascii_case(recorded) => None,
+        (configured, recorded) => Uuid::parse_str(configured.or(recorded)?).ok(),
+    }
+}
+
+/// Whether two accounts are known, from what is saved alone, to sign in to
+/// the same directory or to different ones. `None` when only Graph can say.
+fn saved_tenants_match(config: &Config, left: &AccountInfo, right: &AccountInfo) -> Option<bool> {
+    Some(known_tenant(config, left)? == known_tenant(config, right)?)
 }
 
 fn authenticator_for_account(
@@ -3191,6 +3337,26 @@ async fn resolve_account_identifier(
     accounts: &[AccountInfo],
     requested: &str,
 ) -> Result<AccountInfo> {
+    resolve_account_among(accounts, requested, cli.verbose, &|account| {
+        Box::pin(graph_client_for_account(
+            cli,
+            store.clone(),
+            config,
+            account,
+        ))
+    })
+    .await
+}
+
+/// Finds the stored account `requested` names: by its stored name, without
+/// a request, else by the primary mail, sign-in name or proxy address in
+/// each account's own `/me` profile. Never by display name.
+async fn resolve_account_among<'a>(
+    accounts: &'a [AccountInfo],
+    requested: &str,
+    verbose: bool,
+    client_for: &(dyn Fn(&'a AccountInfo) -> ClientFuture<'a> + 'a),
+) -> Result<AccountInfo> {
     let requested = requested.trim();
     if let Some(account) = accounts
         .iter()
@@ -3202,13 +3368,13 @@ async fn resolve_account_identifier(
     let mut matches = Vec::new();
     let mut unavailable = Vec::new();
     for account in accounts {
-        let graph = match graph_client_for_account(cli, store.clone(), config, account).await {
+        let graph = match client_for(account).await {
             Ok(graph) => graph,
             // Contention says nothing about which identity was meant, and a
             // caller can retry it, so it must not become "no account matches".
             Err(error) if error.is_credential_lock_error() => return Err(error),
             Err(error) => {
-                if cli.verbose {
+                if verbose {
                     eprintln!(
                         "[verbose] could not inspect authenticated account {}: {}",
                         sanitize(&account.email),
@@ -3224,8 +3390,11 @@ async fn resolve_account_identifier(
                 matches.push(account.clone());
             }
             Ok(_) => {}
+            // A 401 makes the client reload the stored token, which can meet
+            // the same contention as opening it.
+            Err(error) if error.is_credential_lock_error() => return Err(error),
             Err(error) => {
-                if cli.verbose {
+                if verbose {
                     eprintln!(
                         "[verbose] could not read identity for authenticated account {}: {}",
                         sanitize(&account.email),
@@ -4515,6 +4684,7 @@ mod tests {
             results_only,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         }
     }
 
@@ -4631,6 +4801,7 @@ mod tests {
         let output = OutputOptions {
             wrap_untrusted: true,
             lookup: None,
+            account: None,
             ..json_output(false)
         };
         let mut written = Vec::new();
@@ -5449,6 +5620,7 @@ mod tests {
             results_only: false,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         };
         let mut output = Vec::new();
         write_sign_in_activity(
@@ -5482,6 +5654,7 @@ mod tests {
             results_only: false,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         };
         let mut output = Vec::new();
         write_sign_in_activity(
@@ -5972,6 +6145,7 @@ mod tests {
         let options = OutputOptions {
             wrap_untrusted: true,
             lookup: None,
+            account: None,
             ..json_output(true)
         };
         let mut written = Vec::new();
@@ -6961,6 +7135,427 @@ mod tests {
     const DIRECTORY_A: &str = "00000000-0000-4000-8000-0000000000b1";
     const DIRECTORY_B: &str = "00000000-0000-4000-8000-0000000000b2";
 
+    #[test]
+    fn saved_tenants_decide_a_fallback_only_when_both_are_specific() {
+        const TENANT_A: &str = "00000000-0000-4000-8000-0000000000b1";
+        const TENANT_B: &str = "00000000-0000-4000-8000-0000000000b2";
+        let in_tenant = |email: &str, tenant: &str| AccountInfo {
+            tenant_id: tenant.into(),
+            ..account(email)
+        };
+        let config = Config::default();
+        let a = in_tenant("a@example.test", TENANT_A);
+        assert_eq!(
+            saved_tenants_match(
+                &config,
+                &a,
+                &in_tenant("b@example.test", &TENANT_A.to_uppercase())
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            saved_tenants_match(&config, &a, &in_tenant("b@example.test", TENANT_B)),
+            Some(false)
+        );
+        for vague in ["common", "organizations", ""] {
+            assert_eq!(
+                saved_tenants_match(&config, &a, &in_tenant("b@example.test", vague)),
+                None,
+                "{vague:?}"
+            );
+        }
+        // The configuration fills in for an account file with no tenant,
+        // but when the two disagree neither is believed.
+        let mut config = Config::default();
+        config.clients.insert(
+            "B@example.test".into(),
+            ClientConfig {
+                client_id: String::new(),
+                tenant_id: TENANT_A.into(),
+            },
+        );
+        assert_eq!(
+            saved_tenants_match(&config, &a, &in_tenant("b@example.test", "")),
+            Some(true)
+        );
+        assert_eq!(
+            saved_tenants_match(&config, &a, &in_tenant("b@example.test", TENANT_B)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_answering_account_is_recorded_in_the_envelope_only_after_a_fallback() {
+        let user = User::default();
+        let value = json_output(false).user_json_value(&user).unwrap();
+        assert!(value.get("account").is_none());
+        let answered = OutputOptions {
+            account: Some("admin@example.test".into()),
+            ..json_output(false)
+        };
+        let value = answered.user_json_value(&user).unwrap();
+        assert_eq!(value["account"], "admin@example.test");
+        assert_eq!(
+            answered.users_json_value(&[user]).unwrap()["account"],
+            "admin@example.test"
+        );
+    }
+
+    /// One mock Graph that tells the accounts apart by their access token,
+    /// which here is the account's address.
+    struct Directory {
+        server: wiremock::MockServer,
+        opened: std::sync::Mutex<Vec<String>>,
+        unusable: Vec<&'static str>,
+    }
+
+    impl Directory {
+        async fn new(unusable: &[&'static str]) -> Self {
+            Self {
+                server: wiremock::MockServer::start().await,
+                opened: std::sync::Mutex::new(Vec::new()),
+                unusable: unusable.to_vec(),
+            }
+        }
+
+        async fn answers(&self, account: &str, route: &str, status: u16, body: Value) {
+            use wiremock::matchers::{header, method, path};
+            wiremock::Mock::given(method("GET"))
+                .and(path(format!("/v1.0/{route}")))
+                .and(header("authorization", format!("Bearer {account}")))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+                .mount(&self.server)
+                .await;
+        }
+
+        async fn refuses(&self, account: &str) {
+            let denied = json!({"error": {"code": "Authorization_RequestDenied", "message": "no"}});
+            self.answers(account, "users/someone@example.test", 403, denied)
+                .await;
+        }
+
+        async fn finds(&self, account: &str) {
+            let person = json!({
+                "id": "00000000-0000-4000-8000-0000000000e1",
+                "displayName": "Some One",
+                "userPrincipalName": "someone@example.test"
+            });
+            self.answers(account, "users/someone@example.test", 200, person)
+                .await;
+        }
+
+        async fn is_in(&self, account: &str, directory: &str) {
+            self.answers(
+                account,
+                "organization",
+                200,
+                json!({"value": [{"id": directory}]}),
+            )
+            .await;
+        }
+
+        /// Runs `user get someone@example.test` over the accounts, first one
+        /// first, and returns the outcome with the accounts that were opened.
+        async fn run(&self, accounts: &[AccountInfo]) -> (Result<()>, Vec<String>) {
+            self.run_command(&["entra", "user", "get", "someone@example.test"], accounts)
+                .await
+        }
+
+        /// Runs a `user` or `group` command line over the accounts.
+        async fn run_command(
+            &self,
+            line: &[&str],
+            accounts: &[AccountInfo],
+        ) -> (Result<()>, Vec<String>) {
+            let command = match Cli::try_parse_from(line).unwrap().command {
+                Command::User(args) => DirectoryCommand::User(args.command),
+                Command::Group(args) => DirectoryCommand::Group(args.command),
+                _ => unreachable!(),
+            };
+            let outcome = run_directory_with_fallback(
+                &json_output(false),
+                &Config::default(),
+                accounts,
+                command,
+                &|account| {
+                    Box::pin(async move {
+                        self.opened.lock().unwrap().push(account.email.clone());
+                        if self.unusable.contains(&account.email.as_str()) {
+                            return Err(EntraError::message("no stored credential exists"));
+                        }
+                        Ok(
+                            GraphClient::new(&account.email, Duration::from_secs(2), false)?
+                                .with_base_url(
+                                    reqwest::Url::parse(&format!("{}/v1.0/", self.server.uri()))
+                                        .unwrap(),
+                                ),
+                        )
+                    })
+                },
+            )
+            .await;
+            (outcome, self.opened.lock().unwrap().clone())
+        }
+    }
+
+    fn account_in(email: &str, tenant: &str) -> AccountInfo {
+        AccountInfo {
+            tenant_id: tenant.into(),
+            ..account(email)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_falls_back_past_another_directory_to_an_account_in_the_same_one() {
+        let directory = Directory::new(&[]).await;
+        directory.refuses("a@example.test").await;
+        directory.finds("b@example.test").await;
+        directory.finds("c@example.test").await;
+        let accounts = [
+            account_in("a@example.test", DIRECTORY_A),
+            account_in("b@example.test", DIRECTORY_B),
+            account_in("c@example.test", DIRECTORY_A),
+        ];
+        let (outcome, opened) = directory.run(&accounts).await;
+        outcome.unwrap();
+        // The account in the other directory could have answered and was
+        // never even opened.
+        assert_eq!(opened, ["a@example.test", "c@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn a_group_command_falls_back_by_the_same_rule() {
+        const GROUP: &str = "00000000-0000-4000-8000-0000000000f1";
+        let route = format!("groups/{GROUP}");
+        let directory = Directory::new(&[]).await;
+        let denied = json!({"error": {"code": "Authorization_RequestDenied", "message": "no"}});
+        directory
+            .answers("a@example.test", &route, 403, denied)
+            .await;
+        for account in ["b@example.test", "c@example.test"] {
+            let group = json!({"id": GROUP, "displayName": "Example Group"});
+            directory.answers(account, &route, 200, group).await;
+        }
+        let accounts = [
+            account_in("a@example.test", DIRECTORY_A),
+            account_in("b@example.test", DIRECTORY_B),
+            account_in("c@example.test", DIRECTORY_A),
+        ];
+        let (outcome, opened) = directory
+            .run_command(&["entra", "group", "get", GROUP], &accounts)
+            .await;
+        outcome.unwrap();
+        assert_eq!(opened, ["a@example.test", "c@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn an_account_that_cannot_be_opened_does_not_stop_a_later_one() {
+        let directory = Directory::new(&["b@example.test"]).await;
+        directory.refuses("a@example.test").await;
+        directory.finds("c@example.test").await;
+        let accounts =
+            ["a", "b", "c"].map(|name| account_in(&format!("{name}@example.test"), DIRECTORY_A));
+        let (outcome, opened) = directory.run(&accounts).await;
+        outcome.unwrap();
+        assert_eq!(opened.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn accounts_saved_against_common_are_compared_by_their_directory_ids() {
+        let directory = Directory::new(&[]).await;
+        directory.refuses("a@example.test").await;
+        directory.is_in("a@example.test", DIRECTORY_A).await;
+        // In another directory, in one that cannot be read, and in the same.
+        directory.is_in("b@example.test", DIRECTORY_B).await;
+        directory.finds("b@example.test").await;
+        directory.finds("c@example.test").await;
+        directory
+            .is_in("d@example.test", &DIRECTORY_A.to_uppercase())
+            .await;
+        directory.refuses("d@example.test").await;
+        let accounts =
+            ["a", "b", "c", "d"].map(|name| account_in(&format!("{name}@example.test"), "common"));
+        let (outcome, _) = directory.run(&accounts).await;
+        let error = outcome.unwrap_err();
+        assert!(error.is_authorization_failure());
+        let message = error.to_string();
+        assert!(
+            message.contains("tried a@example.test, d@example.test"),
+            "{message}"
+        );
+        assert!(
+            message.contains("b@example.test (it is signed in to another directory)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("c@example.test (its directory could not be confirmed"),
+            "{message}"
+        );
+        // Neither skipped account was asked about the person.
+        let asked: Vec<_> = directory
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().contains("/users/"))
+            .map(|request| {
+                request.headers["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(asked, ["Bearer a@example.test", "Bearer d@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn without_the_default_accounts_directory_no_other_account_is_opened() {
+        let directory = Directory::new(&[]).await;
+        directory.refuses("a@example.test").await;
+        directory.finds("b@example.test").await;
+        let accounts = ["a", "b"].map(|name| account_in(&format!("{name}@example.test"), "common"));
+        let (outcome, opened) = directory.run(&accounts).await;
+        assert!(outcome.unwrap_err().is_authorization_failure());
+        assert_eq!(opened, ["a@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn an_error_that_is_not_a_refusal_never_changes_account() {
+        let directory = Directory::new(&[]).await;
+        let broken = json!({"error": {"code": "ServiceUnavailable", "message": "later"}});
+        directory
+            .answers("a@example.test", "users/someone@example.test", 400, broken)
+            .await;
+        directory.finds("b@example.test").await;
+        let accounts =
+            ["a", "b"].map(|name| account_in(&format!("{name}@example.test"), DIRECTORY_A));
+        let (outcome, opened) = directory.run(&accounts).await;
+        assert!(outcome.is_err());
+        assert_eq!(opened, ["a@example.test"]);
+    }
+
+    fn graph_as(server: &wiremock::MockServer, token: &str) -> Result<GraphClient> {
+        Ok(GraphClient::new(token, Duration::from_secs(2), false)?
+            .with_base_url(reqwest::Url::parse(&format!("{}/v1.0/", server.uri())).unwrap()))
+    }
+
+    /// Resolves `--account requested` over stored accounts whose `/me`
+    /// profiles the mock serves, each account's token being its address.
+    async fn resolve_alias(
+        server: &wiremock::MockServer,
+        accounts: &[AccountInfo],
+        requested: &str,
+        failing: Option<fn() -> EntraError>,
+    ) -> Result<AccountInfo> {
+        resolve_account_among(accounts, requested, false, &|account| {
+            Box::pin(async move {
+                match failing {
+                    Some(failure) if account.email.starts_with("locked") => Err(failure()),
+                    _ => graph_as(server, &account.email),
+                }
+            })
+        })
+        .await
+    }
+
+    async fn mount_profile(server: &wiremock::MockServer, account: &str, status: u16, body: Value) {
+        use wiremock::matchers::{header, method, path};
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1.0/me"))
+            .and(header("authorization", format!("Bearer {account}")))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_alias_selects_the_one_account_whose_own_profile_carries_it() {
+        let server = wiremock::MockServer::start().await;
+        mount_profile(
+            &server,
+            "jane@example.test",
+            200,
+            json!({
+                "mail": "jane@example.test",
+                "displayName": "Admin",
+                "userPrincipalName": "jane@login.example.test",
+                "proxyAddresses": ["smtp:j.doe@example.test"]
+            }),
+        )
+        .await;
+        mount_profile(
+            &server,
+            "admin@example.test",
+            200,
+            json!({
+                "mail": "admin@example.test",
+                "displayName": "jane@login.example.test",
+                "userPrincipalName": "admin@login.example.test"
+            }),
+        )
+        .await;
+        let accounts = [account("jane@example.test"), account("admin@example.test")];
+        let resolve = |requested: &'static str| resolve_alias(&server, &accounts, requested, None);
+
+        // The stored name needs no request at all.
+        assert_eq!(
+            resolve(" JANE@example.test ").await.unwrap().email,
+            "jane@example.test"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        for alias in ["jane@LOGIN.example.test", "j.doe@example.test"] {
+            assert_eq!(resolve(alias).await.unwrap().email, "jane@example.test");
+        }
+        // A display name never selects an account, and an unknown address
+        // lists what is stored.
+        let error = resolve("Admin").await.unwrap_err().to_string();
+        assert!(
+            error.contains("Stored accounts: jane@example.test, admin@example.test"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_alias_two_accounts_carry_is_refused_and_an_unreadable_one_is_named() {
+        let server = wiremock::MockServer::start().await;
+        let shared = json!({"mail": "shared@example.test", "userPrincipalName": "x@example.test"});
+        mount_profile(&server, "a@example.test", 200, shared.clone()).await;
+        mount_profile(&server, "b@example.test", 200, shared).await;
+        mount_profile(&server, "c@example.test", 503, json!({})).await;
+        let accounts = ["a", "b", "c"].map(|name| account(&format!("{name}@example.test")));
+
+        let error = resolve_alias(&server, &accounts, "shared@example.test", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("a@example.test, b@example.test"), "{error}");
+
+        let error = resolve_alias(&server, &accounts[2..], "other@example.test", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Could not inspect: c@example.test"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_credential_store_is_reported_as_itself_not_as_no_match() {
+        let server = wiremock::MockServer::start().await;
+        let accounts = [account("locked@example.test")];
+        let busy = || EntraError::CredentialLockBusy {
+            path: "credentials.lock".into(),
+            seconds: 5,
+        };
+        let error = resolve_alias(&server, &accounts, "other@example.test", Some(busy))
+            .await
+            .unwrap_err();
+        assert!(error.is_credential_lock_error(), "{error}");
+    }
+
     /// A mock tenant that completes a device-code sign-in as one person.
     async fn sign_in(
         store: Arc<crate::secrets::test_support::MemoryStore>,
@@ -7062,6 +7657,7 @@ mod tests {
         );
         let stored = crate::auth::list_accounts().unwrap();
         assert_eq!(stored.len(), 2);
+        assert!(saved_tenants_match(&Config::default(), &stored[0], &stored[1]) == Some(false));
 
         // Signing in again as the home account replaces its own token only.
         sign_in(store.clone(), DIRECTORY_A, "home-again", home_profile())

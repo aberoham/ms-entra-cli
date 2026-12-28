@@ -128,6 +128,13 @@ All Graph calls go through `GraphClient`. Preserve these transport guarantees:
   pages, `get_bytes_shown`, the same loop with a shorter log line. Network
   failures, 429 and 5xx responses use bounded retries; 429 honours numeric
   `Retry-After`. Only GETs are retried.
+- A 401 on a GET makes the client replace its access token once, through the
+  `TokenRefresher` the everyday clients carry, and send the read again. One
+  replacement per client, shared by concurrent reads, so a session Graph
+  keeps refusing cannot loop. A 401 whose code names a missing permission is
+  a permission refusal and is not replaced. The audit clients carry no
+  refresher, and `create_audit_query` reads the token as it is and never
+  repeats its POST.
 - Pagination accepts next links only from the configured Graph scheme/host,
   detects repeated links, and has a page ceiling.
 - The Copilot usage report routes are read from Graph's beta endpoint, on the
@@ -216,9 +223,17 @@ kernel key-retention service (keyutils), not Secret Service. Those entries are
 in memory only and do not survive a reboot; the documentation says so, and a
 change of backend must update it.
 
-For user commands without `--account`, try the default authenticated account
-first and fall back to other stored identities only on typed authorization or
-role failures; `user get --jsonl` is the exception and never falls back.
+For `user` and `group` commands without `--account`, try the default
+authenticated account first and fall back to other stored identities only on
+typed authorization or role failures, and only to identities signed in to the
+same directory: equal saved tenant IDs, or, when either was saved against a
+generic tenant or its two saved tenants disagree, equal directory ids from
+`GraphClient::directory_id`. An account elsewhere, one whose directory cannot
+be confirmed and one whose sign-in cannot be opened are skipped with a
+`notice:`; a credential-lock error stops the command instead.
+`run_directory_with_fallback` in `cli.rs` is the one place this is decided.
+The JSON envelope names an account other than the default that answered as
+`account`. `user get --jsonl` is the exception and never falls back.
 `licences`, `reports`, `mfa`, `domains` and `policy` commands run under one
 identity, the default or the explicit `--account`, and never fall back; a refusal under the
 default account names `--account`.
