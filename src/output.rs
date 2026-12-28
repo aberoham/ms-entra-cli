@@ -34,17 +34,19 @@ pub struct OutputOptions {
 }
 
 impl OutputOptions {
-    /// `text` from outside entra, sanitised for a notice or warning on
-    /// standard error and, with `--json --wrap-untrusted`, marked, after a
-    /// line that explains the markers.
-    pub(crate) fn diagnostic_text(&self, text: &str) -> Result<String> {
-        let text = sanitize(text);
+    /// An error's text, sanitised for a notice or warning on standard
+    /// error. With `--json --wrap-untrusted` the outside text in it is
+    /// marked, after a line that explains the markers when there are any.
+    pub(crate) fn diagnostic_text(&self, error: EntraError) -> Result<String> {
         if !self.wrap_untrusted || self.format != OutputFormat::Json {
-            return Ok(text);
+            return Ok(sanitize(&error.to_string()));
         }
         let id = untrusted_id()?;
-        eprintln!("notice: {}", untrusted_notice(&id));
-        Ok(mark_untrusted(&text, &id))
+        let text = sanitize(&error.with_untrusted_marked(&id).to_string());
+        if text.contains(&format!("[UNTRUSTED:{id}]")) {
+            eprintln!("notice: {}", untrusted_notice(&id));
+        }
+        Ok(text)
     }
 
     pub fn json_value<T: Serialize>(&self, results: &T, count: usize) -> Result<Value> {

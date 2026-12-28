@@ -601,6 +601,23 @@ mod tests {
         assert_eq!(line["result"]["id"], ID);
         assert_eq!(line["lookup"]["setAside"], 2);
         let stderr = String::from_utf8(stderr).unwrap();
+        // Marked, the people set aside are inside a marker too.
+        let (mut lines, mut marked) = (Vec::new(), Vec::new());
+        let inputs = ["Alex Smith".to_owned()];
+        run_batch(
+            Some(&graph(&server)),
+            &inputs,
+            true,
+            &mut lines,
+            &mut marked,
+        )
+        .await
+        .unwrap();
+        let marked = String::from_utf8(marked).unwrap();
+        assert!(
+            marked.contains("by exact name[UNTRUSTED:") && marked.contains("b.admin@example.test"),
+            "{marked}"
+        );
         assert!(stderr.contains("setting aside"), "{stderr}");
         assert!(stderr.contains("b.admin@example.test"), "{stderr}");
         assert!(
