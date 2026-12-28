@@ -754,8 +754,8 @@ entra group search <text> [-n 25]
 These commands read groups of every kind: distribution lists, mail-enabled
 security groups, Microsoft 365 groups and security groups. They use the
 `--groups` sign-in (`GroupMember.Read.All`) and, like the user commands, retry
-a refused command with each other signed-in account unless `--account` is
-given.
+a refused command with each other account signed in to the same directory
+unless `--account` is given.
 
 `get`, `members` and `owners` take the group's primary email address, any of
 its aliases, or its object id. An address is matched against `mail` and every
@@ -951,10 +951,15 @@ request lines it prints would break the progress line.
 
 For `user` and `group` commands without `--account`, the default stored account is tried
 first. Only a typed Graph authorization failure causes `entra` to try another
-authenticated account. This is useful when a normal account handles ordinary
-lookups but a separately stored admin identity is required for sign-in
-activity. Diagnostics naming the rejected identity go to standard error,
-keeping JSON stdout valid. Explicit `--account` disables this fallback, and
+authenticated account, and only one signed in to the same directory. This is
+useful when a normal account handles ordinary lookups but a separately stored
+admin identity is required for sign-in activity. An account in another
+directory, or one whose directory cannot be confirmed, is skipped with a
+`notice:`, because it could answer about different people; `--account`
+selects it deliberately. Diagnostics naming the rejected identity go to
+standard error, keeping JSON stdout valid, and when another account answered,
+the `{results, count}` envelope names it as `"account"`. Explicit `--account`
+disables this fallback, and
 `user get --jsonl` never uses it.
 
 `--wrap-untrusted` is worth setting whenever output feeds a language model.

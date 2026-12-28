@@ -168,8 +168,10 @@ admin account unless it is genuinely recorded as an alias of that admin
 identity.
 
 When `--account` is omitted, `user` and `group` commands try the default credential and then
-other stored credentials only for typed authorization failures. Supplying
-`--account` intentionally disables that fallback, and `user get --jsonl`
+other stored credentials only for typed authorization failures, and only
+credentials signed in to the same directory. An account in another directory
+is skipped with a `notice:` on standard error; name it with `--account` to use
+it. Supplying `--account` intentionally disables that fallback, and `user get --jsonl`
 never uses it.
 
 ## Login succeeded as the wrong person
@@ -209,6 +211,17 @@ Normal commands refresh an access token shortly before expiry. A transient
 failure during that early window does not discard a token that is still valid;
 the command uses it until hard expiry. Once the access token has expired, a
 failed or revoked refresh token requires a new login.
+
+If Graph answers 401 for a token that still looks valid, the command redeems
+the refresh token once and repeats the read. An error that says Graph
+refused the access token "again after a refresh" means the session itself is
+no longer accepted: run `entra auth login`. One that says it "could not be
+refreshed" carries the reason after it. A network failure or a busy
+credential store passes, so retry; a refusal from Microsoft Entra, such as a
+revoked or expired refresh token, needs `entra auth login`. `auth status`
+does not refresh after a 401 in its own check, so it shows the stored token as
+it is, and the
+audit commands never do either.
 
 To pick up a newly consented permission deliberately, use `auth refresh`:
 

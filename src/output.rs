@@ -28,6 +28,9 @@ pub struct OutputOptions {
     /// How a name key was resolved, added to the JSON envelope as `lookup`
     /// so a caller can see that the person was found by name.
     pub lookup: Option<Value>,
+    /// The account that answered, when it is not the default one because the
+    /// default was refused. Added to the JSON envelope as `account`.
+    pub account: Option<String>,
 }
 
 impl OutputOptions {
@@ -44,6 +47,9 @@ impl OutputOptions {
     }
 
     fn insert_lookup(&self, envelope: &mut serde_json::Map<String, Value>) {
+        if let Some(account) = &self.account {
+            envelope.insert("account".into(), Value::from(account.as_str()));
+        }
         if let Some(lookup) = &self.lookup {
             envelope.insert("lookup".into(), lookup.clone());
         }
@@ -835,6 +841,7 @@ mod tests {
             results_only: false,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         };
         let mut written = Vec::new();
         write_copilot_summary(&mut written, &options, &summary).unwrap();
@@ -930,6 +937,7 @@ mod tests {
             results_only: false,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         };
         let mut output = Vec::new();
         write_rows(

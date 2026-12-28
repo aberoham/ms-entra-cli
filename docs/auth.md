@@ -109,7 +109,7 @@ When Microsoft Graph rejects a request that includes `signInActivity` with a
 typed permission or unsupported-role error, `entra` handles it as follows:
 
 - Without `--account`, `user` commands first retry the full request across any
-  other stored accounts.
+  other stored accounts in the same directory.
 - If `user get` ran with `--sign-in-activity` together with `--all` or
   `--group`, and no tried account is permitted, `entra` warns on standard
   error and retries the read without `--sign-in-activity`.
@@ -484,7 +484,8 @@ If `auth status` succeeds, the selected identity's token can read `/me`. A
 failure on `user manager` does not automatically prove missing admin consent:
 inspect the actual error code, the scopes requested at sign-in, the target
 user and the account used. Without `--account`, `user` and `group` commands can
-also switch to another stored identity on authorization refusals.
+also switch to another stored identity in the same directory on authorization
+refusals.
 
 ## Sign in
 
@@ -601,7 +602,18 @@ fallback follow these rules:
   first. If Microsoft Graph
   returns a typed permission or sign-in-activity role refusal, `entra` writes
   a `notice:` line to standard error and tries the remaining stored accounts
-  in case-insensitive email order. Network, timeout and data errors never
+  in case-insensitive email order. Only an account signed in to the same
+  directory as the default one is tried; any other is skipped with a
+  `notice:`, because it would answer about a different directory's people.
+  Two accounts saved against the same tenant ID are in the same directory, and
+  two saved against different tenant IDs are not. When either was saved
+  against a name that fits any tenant (`common`, `organizations` or
+  `consumers`), or `config.json` and its account file disagree about its
+  tenant, `entra` reads each account's directory ID from Graph's
+  `/organization` and compares those; an account whose directory cannot be
+  read is skipped, and so is one whose stored sign-in cannot be opened. When
+  another account answers, `--json` names it as `"account"` in the
+  `{results, count}` envelope. Network, timeout and data errors never
   switch accounts. `user get --jsonl` is the exception: a batch uses one
   account and stops on a refusal.
 - **Single-account commands:** `licences`, `reports`, `mfa`, `domains`,
@@ -798,6 +810,18 @@ expiry (`expires_at`). When background refresh runs:
   failure only in `--verbose` output.
 - Explicit `entra auth refresh` requires both the network refresh and
   credential-store persistence to succeed.
+- If Microsoft Graph refuses the access token with HTTP 401 although its
+  recorded expiry has not passed, as after a revocation, with a wrong local
+  clock, or for a stored token with no expiry, `entra` redeems the refresh
+  token once and repeats the read. If that refresh fails, or Graph refuses
+  the new token too, the command fails and names `entra auth login`. A 401
+  that names a missing permission (`Authentication_MSGraphPermissionMissing`)
+  is a permission refusal and is not retried this way. The check `auth status`
+  makes does not do this: it reports on the stored token as it is. (Resolving
+  an `--account` alias reads each stored account's profile first, as for any
+  command, and that read can refresh.) Neither do the audit
+  commands, which never renew their token during a command, and the request
+  that creates an audit query is never sent twice.
 
 ## The audit sign-in
 
