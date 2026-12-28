@@ -142,7 +142,10 @@ named as in --json. \
 A value that is a list or an object is printed as compact JSON; an empty \
 value is left empty. Tabs and line breaks inside a value become spaces. \
 Where the table would print a sentence, such as 'no manager recorded', \
---plain prints nothing."
+--plain prints nothing.
+
+--json, or ENTRA_JSON=true, wins over --plain: the output is JSON, with a \
+warning on standard error."
     )]
     plain: bool,
     #[arg(
@@ -1290,6 +1293,12 @@ async fn run(mut cli: Cli) -> Result<()> {
             cli.timeout
         );
         cli.timeout = 600;
+    }
+    if cli.json && cli.plain {
+        // On standard error, so the JSON on standard output stays valid.
+        eprintln!(
+            "warning: JSON and plain output were both requested; writing JSON. Drop --json, or unset ENTRA_JSON, to get --plain output"
+        );
     }
     let output = OutputOptions {
         format: if cli.json {

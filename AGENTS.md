@@ -103,7 +103,8 @@ cargo build --release
   too many columns for a table and needs `--json` or `--plain`; its columns
   lead with `id` and never depend on the order or repetition of `--group`.
   `audit query create` and `get`, `policy security-defaults` and `reports
-  settings` keep their two-column label and value rows.
+  settings` keep their two-column label and value rows. JSON wins over
+  `--plain` when both are requested, with a `warning:` on standard error.
 - JSON errors are `{ "error": { "code": ..., "status": ..., "message": ... } }`.
   Human errors go to stderr. Do not place diagnostics on JSON stdout.
 - Commands return exit code `0` on success and `1` on failure, including

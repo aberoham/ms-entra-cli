@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Warn on standard error when both JSON and plain output are requested, as when `ENTRA_JSON=true` is set and `--plain` is typed. JSON still wins, as before.
 - **Breaking:** make `--plain` mean one thing. It is always tab-separated with no header row: one row per item for a list, and one `field<TAB>value` line per field, named as in `--json`, for a single record. This changes `user get` (was `Label: value` lines), `user get --all` and `--group` (were JSON), `group get` (was labelled lines and an `Addresses:` section), and `auth login`, `auth refresh`, `auth logout`, `auth status` and `version` (were sentences). Where the table prints a sentence, such as for a person with no manager or no sign-in activity, `--plain` now prints nothing. Lists are unchanged.
 - Let `user list --all`, `--group`, `--sign-in-activity` and `--manager` write `--plain` as well as `--json`: one row per person and one column per attribute, with the object `id` first, selectable by attribute name with `--select`.
 - **Breaking:** remove `--color` and `ENTRA_COLOR`, which were accepted and did nothing. A command line that passes `--color` now fails to parse. `--no-write` stays: it refuses `audit query create`.

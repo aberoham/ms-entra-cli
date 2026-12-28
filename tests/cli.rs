@@ -318,6 +318,28 @@ fn version_in_plain_is_tab_separated_fields() {
         )));
 }
 
+#[test]
+fn json_wins_over_plain_and_says_so_on_standard_error() {
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_JSON", "true")
+        .args(["--plain", "version"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("{"))
+        .stderr(predicate::str::contains(
+            "JSON and plain output were both requested",
+        ));
+    // Plain alone says nothing.
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env_remove("ENTRA_JSON")
+        .args(["--plain", "version"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_config_directory_others_can_write_to_is_refused_and_left_alone() {

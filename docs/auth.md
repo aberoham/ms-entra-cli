@@ -1076,7 +1076,7 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_TENANT_ID` | `auth login --tenant-id` | Read by `auth login` and `create-entra-app.sh`; ignored by post-login commands |
 | `ENTRA_AUDIT_CLIENT_ID` | `auth login --audit-client-id` | Read by `auth login --audit` only; ignored by everyday sign-ins |
 | `ENTRA_ACCOUNT` | `--account` | Selects stored identity (or saved registration at `auth login`); also read by `create-entra-app.sh` |
-| `ENTRA_JSON` | `--json` | Boolean (`true` or `false`) |
+| `ENTRA_JSON` | `--json` | Boolean (`true` or `false`). It wins over `--plain` and `ENTRA_PLAIN`: the output is JSON, with a `warning:` on standard error |
 | `ENTRA_PLAIN` | `--plain` | Tab-separated output with no header row: rows for a list, `field<TAB>value` lines for a single record |
 | `ENTRA_SELECT` | `--select` | Comma-separated table or `--plain` column names |
 | `ENTRA_RESULTS_ONLY` | `--results-only` | Omit the `{results, count}` JSON envelope |
