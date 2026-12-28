@@ -322,6 +322,105 @@ impl EntraError {
         }
     }
 
+    /// This error with the text that came from outside, such as the names of
+    /// the people a key matched and what Graph wrote, between untrusted
+    /// markers. entra's own words, and the caller's key, stay outside them.
+    /// It is for printing: read `metadata` from the original.
+    pub fn with_untrusted_marked(self, id: &str) -> Self {
+        let mark = |text: String| crate::output::mark_untrusted(&text, id);
+        let inner = |source: Box<Self>| Box::new(source.with_untrusted_marked(id));
+        match self {
+            Self::AmbiguousUser { key, candidates } => Self::AmbiguousUser {
+                key,
+                candidates: candidates.into_iter().map(mark).collect(),
+            },
+            Self::AmbiguousGroup { key, candidates } => Self::AmbiguousGroup {
+                key,
+                candidates: candidates.into_iter().map(mark).collect(),
+            },
+            Self::InexactName { key, candidate } => Self::InexactName {
+                key,
+                candidate: mark(candidate),
+            },
+            Self::Graph {
+                status,
+                code,
+                message,
+            } => Self::Graph {
+                status,
+                code,
+                message: mark(message),
+            },
+            Self::OAuth {
+                status,
+                operation,
+                code,
+                description,
+            } => Self::OAuth {
+                status,
+                operation,
+                code,
+                description: mark(description),
+            },
+            // The reason can quote what Graph answered.
+            Self::AuditQueryOutcomeUnknown {
+                name,
+                reason,
+                found,
+                entra,
+            } => Self::AuditQueryOutcomeUnknown {
+                name,
+                reason: mark(reason),
+                found,
+                entra,
+            },
+            Self::Permission {
+                action,
+                required_scope,
+                remedy,
+                source,
+            } => Self::Permission {
+                action,
+                required_scope,
+                remedy,
+                source: inner(source),
+            },
+            Self::SignInActivityRole { source } => Self::SignInActivityRole {
+                source: inner(source),
+            },
+            Self::LicenceAccess { source } => Self::LicenceAccess {
+                source: inner(source),
+            },
+            Self::ReportsAccess { source } => Self::ReportsAccess {
+                source: inner(source),
+            },
+            Self::ScopedAccess {
+                action,
+                scope,
+                flag,
+                roles,
+                source,
+            } => Self::ScopedAccess {
+                action,
+                scope,
+                flag,
+                roles,
+                source: inner(source),
+            },
+            Self::Context { context, source } => Self::Context {
+                context,
+                source: inner(source),
+            },
+            // Still held elsewhere, it cannot be taken apart, so all of it
+            // is marked.
+            Self::Shared(source) => match std::sync::Arc::try_unwrap(source) {
+                Ok(source) => source.with_untrusted_marked(id),
+                Err(source) => Self::Message(mark(source.to_string())),
+            },
+            other => other,
+        }
+    }
+
     pub fn protected(status: i32) -> Self {
         Self::Protected {
             kind: ProtectedFailure::from_status(status),

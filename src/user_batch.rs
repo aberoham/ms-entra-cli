@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::error::{EntraError, Result};
 use crate::graph::{is_name_key, odata_literal, person_label, GraphClient, NameMatch};
 use crate::model::User;
-use crate::output::{sanitize, untrusted_id, untrusted_notice};
+use crate::output::{mark_untrusted, sanitize, untrusted_id, untrusted_notice};
 
 /// The most inputs one batch accepts, so a runaway pipe cannot send an
 /// unbounded number of Graph requests.
@@ -130,6 +130,7 @@ struct Found {
 async fn look_up(
     graph: Option<&GraphClient>,
     key: &str,
+    marker: Option<&str>,
     notices: &mut impl Write,
 ) -> Result<Found> {
     if let Some(error) = local_error(key) {
@@ -155,12 +156,16 @@ async fn look_up(
             ),
         });
     }
+    let mut person = person_label(&named.user);
+    let mut set_aside = crate::graph::set_aside_clause(&named.set_aside);
+    if let Some(id) = marker {
+        person = mark_untrusted(&person, id);
+        set_aside = mark_untrusted(&set_aside, id);
+    }
     writeln!(
         notices,
-        "notice: {:?} matched {} by exact name{}",
-        sanitize(key),
-        person_label(&named.user),
-        crate::graph::set_aside_clause(&named.set_aside)
+        "notice: {:?} matched {person} by exact name{set_aside}",
+        sanitize(key)
     )?;
     let mut lookup = json!({
         "key": key,
@@ -204,7 +209,7 @@ fn invalid_key(reason: &str) -> EntraError {
 fn error_line(input: &str, error: &EntraError, marker: Option<&str>) -> Value {
     let (code, status) = error.metadata();
     let message = match marker {
-        Some(id) => format!("[UNTRUSTED:{id}]{error}[/UNTRUSTED:{id}]"),
+        Some(id) => mark_untrusted(&error.to_string(), id),
         None => error.to_string(),
     };
     json!({
@@ -233,7 +238,7 @@ pub async fn run_batch(
     };
     let mut failed = 0;
     for (index, input) in inputs.iter().enumerate() {
-        let line = match look_up(graph, input, stderr).await {
+        let line = match look_up(graph, input, marker.as_deref(), stderr).await {
             Ok(found) => {
                 let user = match &marker {
                     Some(id) => found.user.wrap_untrusted(id),

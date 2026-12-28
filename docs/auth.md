@@ -1084,7 +1084,7 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_VERBOSE` | `--verbose` | Print request and authentication steps on standard error |
 | `ENTRA_NO_WRITE` | `--no-write` | Refuses `audit query create`, the one command that creates anything in the tenant; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
 | `ENTRA_NO_INPUT` | `--no-input` | Rejects `auth login` and the `audit` commands, which ask for Touch ID, before they start; `auth refresh` stays available; does not suppress OS credential-store dialogs |
-| `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output, `audit records --jsonl` and `user get --jsonl`; deep records, several `user list` exports and `auth list` are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
+| `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output, `audit records --jsonl` and `user get --jsonl`; error messages mark the people they name and Graph's text; deep records, several `user list` exports, `auth list` and address fields are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
 | `ENTRA_CONFIG_DIR` | none | Override directory for `config.json` and `accounts/`; does not move OS keyring items or lock files (Windows `credentials.lock` and macOS audit lock files) |
 
 ## Microsoft references

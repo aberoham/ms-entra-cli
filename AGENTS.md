@@ -117,7 +117,11 @@ cargo build --release
   and tabs. Both keep other non-ASCII code points, because real names use
   them; removing joiners or variation selectors can still change how some
   text renders. JSON output keeps the directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
-  result types.
+  result types. It also covers JSON errors: `EntraError::with_untrusted_marked`
+  marks the people, groups and Graph text inside a message, so give a new
+  variant that carries such text an arm there. Addresses, sign-in names,
+  aliases and object ids stay unmarked outside audit output, because the next
+  command takes them as input.
 - `--no-write` refuses `audit query create` before account lookup, any
   prompt or any network call; every other command only reads and still runs.
   Any further mutation needs a new, explicitly reviewed safety design and
