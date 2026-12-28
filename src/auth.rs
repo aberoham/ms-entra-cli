@@ -4,19 +4,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
+use jiff::{SignedDuration, Timestamp};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use url::Url;
 use uuid::Uuid;
 
 use crate::config::{self, atomic_write};
 use crate::error::{EntraError, Result};
+use crate::model::null_to_default;
 use crate::output::sanitize_multiline;
-use crate::secrets::{delete_value, get_value, store_value, token_key, CredentialStore};
+use crate::secrets::{delete_value, get_value, has_value, store_value, token_key, CredentialStore};
 
 pub const SCOPE_USER: &str = "User.Read";
 pub const SCOPE_USER_READ_BASIC_ALL: &str = "User.ReadBasic.All";
@@ -41,6 +44,11 @@ const GRAPH_ME_URL: &str = "https://graph.microsoft.com/v1.0/me";
 const GRAPH_RESOURCE_PREFIX: &str = "https://graph.microsoft.com/";
 const MAX_OAUTH_RESPONSE: usize = 100 * 1024;
 const EXPIRY_SKEW_SECS: i64 = 60;
+// How long one loopback connection may take to send its request line before
+// it is dropped, so a connection that sends nothing cannot hold up sign-in.
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const CALLBACK_REQUEST_LIMIT: usize = 16 * 1024;
+const LOOPBACK_BIND_ATTEMPTS: usize = 5;
 
 pub fn default_scopes() -> Vec<String> {
     [SCOPE_OFFLINE_ACCESS, SCOPE_USER, SCOPE_USER_READ_BASIC_ALL]
@@ -229,6 +237,10 @@ pub struct AccountInfo {
     pub tenant_id: String,
     pub client_id: String,
     pub login_time: String,
+    /// The directory object the account signed in as. Files written before
+    /// this was recorded have none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub object_id: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -258,8 +270,10 @@ impl std::fmt::Debug for TokenData {
 }
 
 impl TokenData {
-    fn parsed_expiry(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-        chrono::DateTime::parse_from_rfc3339(&self.expires_at).ok()
+    /// The recorded expiry. Any RFC 3339 offset is read, since releases
+    /// built on another time library wrote `+00:00` where this writes `Z`.
+    fn parsed_expiry(&self) -> Option<Timestamp> {
+        self.expires_at.parse().ok()
     }
 
     fn needs_refresh(&self) -> bool {
@@ -270,7 +284,7 @@ impl TokenData {
             return false;
         }
         self.parsed_expiry().is_none_or(|expiry| {
-            expiry <= chrono::Utc::now() + chrono::Duration::seconds(EXPIRY_SKEW_SECS)
+            expiry <= Timestamp::now() + SignedDuration::from_secs(EXPIRY_SKEW_SECS)
         })
     }
 
@@ -282,7 +296,7 @@ impl TokenData {
             return false;
         }
         self.parsed_expiry()
-            .is_none_or(|expiry| expiry <= chrono::Utc::now())
+            .is_none_or(|expiry| expiry <= Timestamp::now())
     }
 }
 
@@ -325,9 +339,7 @@ fn refreshed_token_data(
         } else {
             response.refresh_token
         },
-        expires_at: (chrono::Utc::now()
-            + chrono::Duration::seconds(safe_expires_in(response.expires_in)))
-        .to_rfc3339(),
+        expires_at: expiry_after(safe_expires_in(response.expires_in)),
         email: email.to_owned(),
         scope: if response.scope.is_empty() {
             requested_scope.unwrap_or(&previous.scope).to_owned()
@@ -366,11 +378,13 @@ fn default_poll_interval() -> u64 {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MeResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
+    id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
     mail: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     user_principal_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     display_name: String,
 }
 
@@ -386,11 +400,30 @@ pub enum SignInFlow {
 #[derive(Clone)]
 pub struct AuditSignIn {
     pub email: String,
+    /// The sign-in name, in lower case; an everyday account is stored under
+    /// it when its mail address was already another account's name.
+    pub sign_in_name: String,
+    /// The directory object that signed in, or empty when Graph sent none.
+    pub object_id: String,
     pub display_name: String,
     /// The scope the identity platform reported, or empty when it reported
     /// none.
     pub granted_scope: String,
     pub refresh_token: String,
+}
+
+impl AuditSignIn {
+    /// Whether this sign-in is the stored everyday account: the same
+    /// directory object when both record one, else the same address or
+    /// sign-in name.
+    pub fn is_account(&self, account: &AccountInfo) -> bool {
+        if !self.object_id.is_empty() && !account.object_id.is_empty() {
+            return self.object_id.eq_ignore_ascii_case(&account.object_id);
+        }
+        account.email.eq_ignore_ascii_case(&self.email)
+            || (!self.sign_in_name.is_empty()
+                && account.email.eq_ignore_ascii_case(&self.sign_in_name))
+    }
 }
 
 impl std::fmt::Debug for AuditSignIn {
@@ -420,6 +453,87 @@ impl std::fmt::Debug for AuditRedemption {
             .field("granted_scope", &self.granted_scope)
             .finish_non_exhaustive()
     }
+}
+
+impl MeResponse {
+    /// The address an account is known by: primary mail, else sign-in name,
+    /// in lower case.
+    fn address(&self) -> Result<String> {
+        let mail = self.mail.trim();
+        let address = if mail.is_empty() {
+            self.user_principal_name.trim()
+        } else {
+            mail
+        };
+        if address.is_empty() {
+            return Err(EntraError::message(
+                "profile response contained no mail or userPrincipalName",
+            ));
+        }
+        Ok(address.to_ascii_lowercase())
+    }
+}
+
+/// Whether a stored account is a different directory object from the one
+/// signing in. One without a recorded object id is different only when both
+/// sign-ins name a specific tenant and the two differ; otherwise it is taken
+/// to be the same person signing in again, as it always was.
+fn is_another_object(stored: &AccountInfo, object_id: &str, tenant_id: &str) -> bool {
+    if !stored.object_id.is_empty() && !object_id.is_empty() {
+        return !stored.object_id.eq_ignore_ascii_case(object_id);
+    }
+    match (
+        Uuid::parse_str(&stored.tenant_id),
+        Uuid::parse_str(tenant_id),
+    ) {
+        (Ok(stored), Ok(current)) => stored != current,
+        _ => false,
+    }
+}
+
+/// The name a sign-in is stored under: the primary mail address, else the
+/// sign-in name, unless that name already belongs to a different directory
+/// object, in which case the sign-in name is used when it is free. A guest's
+/// mail in another tenant is normally their home address, so without this a
+/// guest sign-in would replace the home account's token and quietly point
+/// its name at the other directory. `stored` returns the account already
+/// saved under a name. Returns the name and whether the first choice was
+/// passed over; a sign-in with no free name is refused, never stored over
+/// another object's token.
+fn account_name(
+    mail: &str,
+    sign_in_name: &str,
+    object_id: &str,
+    tenant_id: &str,
+    stored: impl Fn(&str) -> Result<Option<AccountInfo>>,
+) -> Result<(String, bool)> {
+    let mail = mail.trim().to_ascii_lowercase();
+    let sign_in_name = sign_in_name.trim().to_ascii_lowercase();
+    let first = if mail.is_empty() {
+        sign_in_name.clone()
+    } else {
+        mail
+    };
+    if first.is_empty() {
+        return Err(EntraError::message(
+            "profile response contained no mail or userPrincipalName",
+        ));
+    }
+    // An account that cannot be read is an error, not a free name.
+    let taken = |name: &str| -> Result<bool> {
+        Ok(stored(name)?.is_some_and(|stored| is_another_object(&stored, object_id, tenant_id)))
+    };
+    if !taken(&first)? {
+        return Ok((first, false));
+    }
+    if !sign_in_name.is_empty() && sign_in_name != first && !taken(&sign_in_name)? {
+        return Ok((sign_in_name, true));
+    }
+    Err(EntraError::message(format!(
+        "{} is already signed in as a different directory object, and this sign-in has no other free name to be stored under; sign that account out first with 'entra auth logout {}'",
+        sanitize_multiline(&first),
+        sanitize_multiline(&first)
+    )))
 }
 
 #[derive(Clone)]
@@ -538,14 +652,12 @@ impl Authenticator {
     async fn browser_token(&self, scopes: &[String], verbose: bool) -> Result<TokenResponse> {
         let (verifier, challenge) = generate_pkce()?;
         let state = random_urlsafe(24)?;
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|error| {
-                EntraError::Io(error).context(
-                    "starting loopback listener for browser login (rerun without --browser to use device code flow)",
-                )
-            })?;
-        let port = listener.local_addr()?.port();
+        let listeners = LoopbackListeners::bind().await.map_err(|error| {
+            EntraError::Io(error).context(
+                "starting loopback listener for browser login (rerun without --browser to use device code flow)",
+            )
+        })?;
+        let port = listeners.port;
         let redirect_uri = format!("http://localhost:{port}/callback");
         let authorize = self.authorization_url(&redirect_uri, scopes, &state, &challenge)?;
         if verbose {
@@ -563,7 +675,7 @@ impl Authenticator {
         if webbrowser::open(authorize.as_str()).is_err() {
             eprintln!("warning: could not open the system browser");
         }
-        let code = timeout(Duration::from_secs(900), receive_callback(listener, &state))
+        let code = timeout(Duration::from_secs(900), receive_callback(listeners, &state))
             .await
             .map_err(|_| {
                 EntraError::message(
@@ -590,10 +702,12 @@ impl Authenticator {
                 "no refresh token returned; ensure the offline_access scope was granted",
             ));
         }
-        let (email, display_name) = self.signed_in_profile(&token.access_token).await?;
+        let me = self.signed_in_profile(&token.access_token).await?;
         Ok(AuditSignIn {
-            email,
-            display_name,
+            email: me.address()?,
+            sign_in_name: me.user_principal_name.trim().to_ascii_lowercase(),
+            object_id: me.id,
+            display_name: me.display_name,
             granted_scope: token.scope,
             refresh_token: token.refresh_token,
         })
@@ -636,6 +750,43 @@ impl Authenticator {
         if !data.needs_refresh() {
             return Ok(data);
         }
+        self.refresh_in_background(email, data, verbose).await
+    }
+
+    /// A fresh access token for a command whose current one Graph refused
+    /// with 401, whatever the stored expiry says: the token may have been
+    /// revoked, the stored expiry may be missing, or the local clock may be
+    /// wrong. `refused` is the token Graph turned down; when the store
+    /// already holds a different, unexpired one, another process has
+    /// refreshed since and that token is used.
+    pub async fn replace_refused_token(
+        &self,
+        email: &str,
+        refused: &str,
+        verbose: bool,
+    ) -> Result<String> {
+        self.validate_ids()?;
+        let mut data = self.load_token(email)?;
+        if data.access_token != refused && !data.needs_refresh() {
+            return Ok(data.access_token);
+        }
+        // The refused token must not be handed back if the refresh fails.
+        data.access_token.clear();
+        Ok(self
+            .refresh_in_background(email, data, verbose)
+            .await?
+            .access_token)
+    }
+
+    /// Redeems the refresh token for a command. A token that could not be
+    /// stored is still returned, and a failed refresh falls back to the
+    /// current token while it has not yet expired.
+    async fn refresh_in_background(
+        &self,
+        email: &str,
+        data: TokenData,
+        verbose: bool,
+    ) -> Result<TokenData> {
         let scope = (!data.scope.is_empty()).then_some(data.scope.as_str());
         match self
             .refresh_access_token(&data.refresh_token, scope, verbose)
@@ -867,18 +1018,44 @@ impl Authenticator {
         // Refused before the profile request, so an audit-scoped token is
         // never sent anywhere. The address is not known yet.
         refuse_everyday_grant("the account signing in", &token.scope)?;
-        let (email, display_name) = self.signed_in_profile(&token.access_token).await?;
+        let me = self.signed_in_profile(&token.access_token).await?;
+        let mail = me.mail.trim().to_ascii_lowercase();
+        // Checked again here: the directory may have changed while the
+        // person was signing in, and the account files decide the name.
+        config::refuse_shared_directories()?;
+        let (email, renamed) = account_name(
+            &mail,
+            &me.user_principal_name,
+            &me.id,
+            &self.tenant_id,
+            stored_account,
+        )?;
+        if renamed {
+            eprintln!(
+                "notice: {} is already signed in as a different directory object, so this sign-in is stored as {}; select it with --account {}",
+                sanitize_multiline(&mail),
+                sanitize_multiline(&email),
+                sanitize_multiline(&email)
+            );
+        }
         // Checked before the token is stored, so a refused address never
         // leaves a credential with no account file to find it by.
-        account_file_path(&email)?;
+        // Only a new account is cleaned up after a failure. A token that was
+        // already stored may be the working one, whether this configuration
+        // directory has its account file or another one does: the store is
+        // shared by every `ENTRA_CONFIG_DIR`. A store that cannot be read is
+        // taken to hold one.
+        let new_account = !account_file_path(&email)?.exists()
+            && matches!(
+                has_value(self.store.as_ref(), &token_key(&email)),
+                Ok(false)
+            );
         self.store_token(
             &email,
             &TokenData {
                 access_token: token.access_token,
                 refresh_token: token.refresh_token,
-                expires_at: (chrono::Utc::now()
-                    + chrono::Duration::seconds(safe_expires_in(token.expires_in)))
-                .to_rfc3339(),
+                expires_at: expiry_after(safe_expires_in(token.expires_in)),
                 email: email.clone(),
                 scope: if token.scope.is_empty() {
                     requested_scopes.join(" ")
@@ -886,21 +1063,31 @@ impl Authenticator {
                     token.scope
                 },
             },
-        )?;
+        )
+        .inspect_err(|_| {
+            if new_account {
+                self.discard_token(&email);
+            }
+        })?;
         let info = AccountInfo {
             email,
-            display_name,
+            display_name: me.display_name,
             tenant_id: self.tenant_id.clone(),
             client_id: self.client_id.clone(),
             login_time: system_time_rfc3339(),
+            object_id: me.id,
         };
-        save_account(&info)?;
+        if let Err(error) = save_account(&info) {
+            if new_account {
+                self.discard_token(&info.email);
+            }
+            return Err(error);
+        }
         Ok(info)
     }
 
-    /// The address (primary mail, else sign-in name, in lower case) and
-    /// display name of the account an access token belongs to.
-    async fn signed_in_profile(&self, access_token: &str) -> Result<(String, String)> {
+    /// The `/me` profile of the account an access token belongs to.
+    async fn signed_in_profile(&self, access_token: &str) -> Result<MeResponse> {
         let response = self
             .http
             .get(self.graph_me_url.clone())
@@ -915,19 +1102,15 @@ impl Authenticator {
                 status.as_u16()
             )));
         }
-        let me: MeResponse = serde_json::from_slice(&body)?;
-        let email = if me.mail.is_empty() {
-            me.user_principal_name
-        } else {
-            me.mail
-        }
-        .to_ascii_lowercase();
-        if email.is_empty() {
-            return Err(EntraError::message(
-                "profile response contained no mail or userPrincipalName",
-            ));
-        }
-        Ok((email, me.display_name))
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Removes what a failed first sign-in stored. An account is found by its
+    /// account file, so a token left without one could never be signed out.
+    /// A store can fail after writing, as when macOS saves the item and then
+    /// cannot label it, so this runs after a failed write too.
+    fn discard_token(&self, email: &str) {
+        let _ = delete_value(self.store.as_ref(), &token_key(email));
     }
 
     fn load_token(&self, email: &str) -> Result<TokenData> {
@@ -1020,36 +1203,144 @@ fn refuse_everyday_grant(email: &str, granted: &str) -> Result<()> {
     }
 }
 
-async fn receive_callback(listener: TcpListener, expected_state: &str) -> Result<String> {
-    let (mut stream, _) = listener.accept().await?;
-    let mut buffer = vec![0_u8; 16 * 1024];
-    let read = stream.read(&mut buffer).await?;
-    let request = String::from_utf8_lossy(&buffer[..read]);
-    let target = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .ok_or_else(|| EntraError::message("browser callback was not a valid HTTP request"))?;
-    let callback = Url::parse(&format!("http://localhost{target}"))?;
-    let query: std::collections::HashMap<_, _> = callback.query_pairs().into_owned().collect();
-    let result = callback_result(&query, expected_state);
-    let (status, body) = if result.is_ok() {
-        (
+/// The loopback sockets a browser sign-in waits on. The redirect names
+/// `localhost`, which a browser may resolve to `127.0.0.1` or `::1`, so both
+/// are bound on one port: the callback arrives whichever the browser picks,
+/// and no other program can take the address this one left free.
+struct LoopbackListeners {
+    port: u16,
+    v4: TcpListener,
+    v6: Option<TcpListener>,
+}
+
+impl LoopbackListeners {
+    async fn bind() -> std::io::Result<Self> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let v4 = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+            let port = v4.local_addr()?.port();
+            match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await {
+                Ok(v6) => {
+                    return Ok(Self {
+                        port,
+                        v4,
+                        v6: Some(v6),
+                    })
+                }
+                // Something else holds this port on `::1`; draw another port
+                // rather than share the redirect address with it.
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    if attempt >= LOOPBACK_BIND_ATTEMPTS {
+                        return Err(error);
+                    }
+                }
+                // No IPv6 loopback on this machine, so nothing can listen there.
+                Err(_) => return Ok(Self { port, v4, v6: None }),
+            }
+        }
+    }
+
+    async fn accept(&self) -> std::io::Result<TcpStream> {
+        let (stream, _) = match &self.v6 {
+            Some(v6) => tokio::select! {
+                accepted = self.v4.accept() => accepted,
+                accepted = v6.accept() => accepted,
+            },
+            None => self.v4.accept().await,
+        }?;
+        Ok(stream)
+    }
+}
+
+/// Waits for the authorization response. Connections are answered side by
+/// side, and one that sends nothing, sends something else, or carries the
+/// wrong `state` is answered and forgotten: a browser's spare connection, a
+/// port scan or another local program must not end the sign-in.
+async fn receive_callback(listeners: LoopbackListeners, expected_state: &str) -> Result<String> {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listeners.accept() => {
+                let stream = accepted?;
+                let state = expected_state.to_owned();
+                connections.spawn(async move { answer_callback(stream, &state).await });
+            }
+            Some(answered) = connections.join_next(), if !connections.is_empty() => {
+                if let Ok(Some(result)) = answered {
+                    return result;
+                }
+            }
+        }
+    }
+}
+
+/// Answers one loopback connection. Returns `None` when it was not the
+/// authorization response for this sign-in.
+async fn answer_callback(mut stream: TcpStream, expected_state: &str) -> Option<Result<String>> {
+    let query = timeout(CALLBACK_READ_TIMEOUT, read_callback_query(&mut stream))
+        .await
+        .ok()
+        .flatten();
+    let result = query
+        .filter(|query| query.get("state").map(String::as_str) == Some(expected_state))
+        .map(|query| callback_result(&query, expected_state));
+    let (status, body) = match &result {
+        Some(Ok(_)) => (
             "200 OK",
             "Authentication complete. You can close this window.",
-        )
-    } else {
-        (
+        ),
+        Some(Err(_)) => (
             "400 Bad Request",
             "Authentication failed. Return to the terminal.",
-        )
+        ),
+        None => (
+            "400 Bad Request",
+            "Not the sign-in this program is waiting for.",
+        ),
     };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(response.as_bytes()).await?;
+    // The outcome is already decided; a browser that has gone away changes
+    // nothing.
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
     result
+}
+
+/// Reads the request line and returns the query of its target, or `None`
+/// when the connection closes first or does not send an HTTP request.
+async fn read_callback_query(
+    stream: &mut TcpStream,
+) -> Option<std::collections::HashMap<String, String>> {
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 2048];
+    // The headers are read as well as the request line, up to the limit.
+    // Closing a socket with unread bytes resets the connection, and the
+    // browser would show an error where the answer should be.
+    let ended = |request: &[u8]| {
+        request.windows(4).any(|window| window == b"\r\n\r\n")
+            || request.windows(2).any(|window| window == b"\n\n")
+    };
+    while !ended(&request) && request.len() < CALLBACK_REQUEST_LIMIT {
+        match stream.read(&mut buffer).await {
+            Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+            _ => break,
+        }
+    }
+    if !request.contains(&b'\n') {
+        return None;
+    }
+    let request = String::from_utf8_lossy(&request);
+    let mut parts = request.lines().next()?.split_whitespace();
+    let (method, target) = (parts.next()?, parts.next()?);
+    let callback = Url::parse(&format!("http://localhost{target}")).ok()?;
+    if method != "GET" || callback.path() != "/callback" {
+        return None;
+    }
+    Some(callback.query_pairs().into_owned().collect())
 }
 
 /// Reads the authorization response from the callback's query. Entra returns
@@ -1065,12 +1356,12 @@ fn callback_result(
         ));
     }
     match (query.get("code"), query.get("error")) {
-        (Some(code), None) => Ok(code.clone()),
+        (Some(code), None) if !code.is_empty() => Ok(code.clone()),
         (_, Some(error)) => Err(EntraError::message(format!(
             "browser authentication failed: {error}: {}",
             query.get("error_description").map_or("", String::as_str)
         ))),
-        (None, None) => Err(EntraError::message(
+        (_, None) => Err(EntraError::message(
             "browser callback did not contain an authorization code",
         )),
     }
@@ -1146,6 +1437,30 @@ fn account_file_path(email: &str) -> Result<PathBuf> {
     Ok(config::accounts_dir()?.join(format!("{lowered}.json")))
 }
 
+/// The account saved under `name`, for deciding whose name it is. A name
+/// that cannot name a file names no stored account. A file that is there
+/// but cannot be read or decoded is an error: taking it for a free name
+/// would let a sign-in replace the token of whoever it belongs to.
+fn stored_account(name: &str) -> Result<Option<AccountInfo>> {
+    let Ok(path) = account_file_path(name) else {
+        return Ok(None);
+    };
+    let unreadable = |reason: String| {
+        EntraError::message(format!(
+            "the account file {} cannot be read ({reason}), so this sign-in cannot tell whether {} is already another account; repair or remove the file, then sign in again",
+            sanitize_multiline(&path.display().to_string()),
+            sanitize_multiline(name)
+        ))
+    };
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| unreadable(error.to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable(error.to_string())),
+    }
+}
+
 fn save_account(info: &AccountInfo) -> Result<()> {
     config::ensure_config_dirs()?;
     atomic_write(
@@ -1155,6 +1470,7 @@ fn save_account(info: &AccountInfo) -> Result<()> {
 }
 
 pub fn list_accounts() -> Result<Vec<AccountInfo>> {
+    config::refuse_shared_directories()?;
     let directory = config::accounts_dir()?;
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
@@ -1186,7 +1502,12 @@ pub fn list_accounts() -> Result<Vec<AccountInfo>> {
 }
 
 fn system_time_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    Timestamp::now().to_string()
+}
+
+/// The RFC 3339 time `seconds` from now, as stored beside an access token.
+fn expiry_after(seconds: i64) -> String {
+    (Timestamp::now() + SignedDuration::from_secs(seconds)).to_string()
 }
 
 #[cfg(test)]
@@ -1257,11 +1578,92 @@ mod tests {
             callback(&[("state", "expected"), ("code", "abc")]).unwrap(),
             "abc"
         );
-        let error = callback(&[("state", "expected")]).unwrap_err().to_string();
-        assert!(
-            error.contains("did not contain an authorization code"),
-            "{error}"
-        );
+        for pairs in [
+            &[("state", "expected")][..],
+            &[("state", "expected"), ("code", "")],
+        ] {
+            let error = callback(pairs).unwrap_err().to_string();
+            assert!(
+                error.contains("did not contain an authorization code"),
+                "{error}"
+            );
+        }
+    }
+
+    async fn send_request(port: u16, target: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn the_callback_wait_outlasts_silent_and_foreign_connections() {
+        let listeners = LoopbackListeners::bind().await.unwrap();
+        let port = listeners.port;
+        let waiting = tokio::spawn(async move { receive_callback(listeners, "expected").await });
+
+        // A connection that never sends anything, as a browser's spare one.
+        let _silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let foreign = send_request(port, "/callback?state=other&code=stolen").await;
+        assert!(foreign.starts_with("HTTP/1.1 400"), "{foreign}");
+        let stray = send_request(port, "/favicon.ico").await;
+        assert!(stray.starts_with("HTTP/1.1 400"), "{stray}");
+        // The right state on another path is not the authorization response.
+        let elsewhere = send_request(port, "/other?state=expected&code=abc").await;
+        assert!(elsewhere.starts_with("HTTP/1.1 400"), "{elsewhere}");
+        assert!(!waiting.is_finished());
+
+        let answer = send_request(port, "/callback?state=expected&code=abc").await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert_eq!(waiting.await.unwrap().unwrap(), "abc");
+    }
+
+    #[tokio::test]
+    async fn a_callback_with_long_headers_is_read_to_their_end_and_answered() {
+        let listeners = LoopbackListeners::bind().await.unwrap();
+        let port = listeners.port;
+        let waiting = tokio::spawn(async move { receive_callback(listeners, "expected").await });
+        let code = "c".repeat(1400);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        // The request line and the headers arrive apart, as they can.
+        stream
+            .write_all(format!("GET /callback?state=expected&code={code} HTTP/1.1\r\n").as_bytes())
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let headers = format!("Host: localhost\r\nCookie: {}\r\n\r\n", "k".repeat(6000));
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        // A reset connection would fail this read.
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(waiting.await.unwrap().unwrap(), code);
+    }
+
+    #[tokio::test]
+    async fn the_callback_is_accepted_on_the_ipv6_loopback_too() {
+        let listeners = LoopbackListeners::bind().await.unwrap();
+        // A machine without an IPv6 loopback has nothing to test here.
+        if listeners.v6.is_none() {
+            return;
+        }
+        let port = listeners.port;
+        let waiting = tokio::spawn(async move { receive_callback(listeners, "expected").await });
+        let mut stream = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET /callback?state=expected&error=access_denied HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let error = waiting.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("access_denied"), "{error}");
     }
 
     struct FailingWriteStore {
@@ -1599,6 +2001,66 @@ mod tests {
     }
 
     #[test]
+    fn an_audit_sign_in_is_matched_to_its_account_by_object_then_by_name() {
+        let signed_in = |object_id: &str| AuditSignIn {
+            email: "jane@example.test".into(),
+            sign_in_name: "jane_example.test#ext#@other.example.test".into(),
+            object_id: object_id.into(),
+            display_name: String::new(),
+            granted_scope: String::new(),
+            refresh_token: String::new(),
+        };
+        let stored = |email: &str, object_id: &str| AccountInfo {
+            email: email.into(),
+            display_name: String::new(),
+            tenant_id: String::new(),
+            client_id: String::new(),
+            login_time: String::new(),
+            object_id: object_id.into(),
+        };
+        // A guest stored under its sign-in name is the same account.
+        let guest = "jane_example.test#ext#@other.example.test";
+        assert!(signed_in("a2").is_account(&stored(guest, "A2")));
+        assert!(signed_in("").is_account(&stored(guest, "")));
+        // The same mail on a different object is not.
+        assert!(!signed_in("a2").is_account(&stored("jane@example.test", "a1")));
+        // Without an object id on one side, the names decide.
+        assert!(signed_in("a2").is_account(&stored("jane@example.test", "")));
+        assert!(!signed_in("").is_account(&stored("other@example.test", "")));
+    }
+
+    #[test]
+    fn an_expiry_written_by_any_release_is_read_the_same() {
+        let token = |expires_at: &str| TokenData {
+            access_token: "opaque-access".into(),
+            refresh_token: "refresh".into(),
+            expires_at: expires_at.into(),
+            ..TokenData::default()
+        };
+        // Earlier releases wrote a numeric offset and nanoseconds.
+        for past in [
+            "2020-01-01T00:00:00.123456789+00:00",
+            "2020-01-01T00:00:00Z",
+            "2020-01-01T01:00:00+01:00",
+        ] {
+            assert!(token(past).is_hard_expired(), "{past}");
+        }
+        for future in [
+            "2999-01-01T00:00:00.123456789+00:00",
+            "2999-01-01T00:00:00Z",
+            "2999-01-01T00:00:00-08:00",
+        ] {
+            assert!(!token(future).needs_refresh(), "{future}");
+        }
+        // What this release writes is RFC 3339 in UTC, and it reads it back.
+        let written = expiry_after(3600);
+        assert!(written.ends_with('Z'), "{written}");
+        assert!(!token(&written).needs_refresh());
+        assert!(token(&expiry_after(EXPIRY_SKEW_SECS - 5)).needs_refresh());
+        assert!(!token(&expiry_after(EXPIRY_SKEW_SECS - 5)).is_hard_expired());
+    }
+
+    #[test]
     fn token_without_expiry_is_assumed_valid_but_malformed_expiry_is_not() {
         let mut token = TokenData {
             access_token: "opaque-access".into(),
@@ -1610,6 +2072,222 @@ mod tests {
         token.expires_at = "not-a-timestamp".into();
         assert!(token.needs_refresh());
         assert!(token.is_hard_expired());
+    }
+
+    fn stored_account(object_id: &str, tenant_id: &str) -> AccountInfo {
+        AccountInfo {
+            email: "jane@example.test".into(),
+            display_name: "Jane".into(),
+            tenant_id: tenant_id.into(),
+            client_id: "00000000-0000-4000-8000-000000000001".into(),
+            login_time: String::new(),
+            object_id: object_id.into(),
+        }
+    }
+
+    const HOME: &str = "00000000-0000-4000-8000-0000000000a1";
+    const GUEST: &str = "00000000-0000-4000-8000-0000000000a2";
+    const TENANT_A: &str = "00000000-0000-4000-8000-0000000000b1";
+    const TENANT_B: &str = "00000000-0000-4000-8000-0000000000b2";
+    const GUEST_NAME: &str = "jane_example.test#ext#@other.example.test";
+
+    /// Names a sign-in against accounts stored under the given names.
+    fn name_among(
+        mail: &str,
+        sign_in_name: &str,
+        object: &str,
+        tenant: &str,
+        stored: &[(&str, AccountInfo)],
+    ) -> Result<(String, bool)> {
+        account_name(mail, sign_in_name, object, tenant, |name| {
+            Ok(stored
+                .iter()
+                .find(|(stored_name, _)| *stored_name == name)
+                .map(|(_, account)| account.clone()))
+        })
+    }
+
+    #[test]
+    fn a_sign_in_is_named_by_mail_unless_another_object_holds_that_name() {
+        let name = |object: &str, tenant: &str, existing: Option<AccountInfo>| {
+            let stored: Vec<_> = existing
+                .map(|account| ("jane@example.test", account))
+                .into_iter()
+                .collect();
+            name_among("Jane@Example.test", GUEST_NAME, object, tenant, &stored).unwrap()
+        };
+        let by_mail = ("jane@example.test".to_owned(), false);
+        let by_sign_in_name = (GUEST_NAME.to_owned(), true);
+
+        assert_eq!(name(GUEST, TENANT_B, None), by_mail);
+        // The same person signing in again keeps the name.
+        let home = stored_account(HOME, TENANT_A);
+        assert_eq!(
+            name(&HOME.to_uppercase(), TENANT_A, Some(home.clone())),
+            by_mail
+        );
+        // A different object behind the same mail address is kept apart.
+        assert_eq!(name(GUEST, TENANT_B, Some(home.clone())), by_sign_in_name);
+        assert_eq!(name(GUEST, "common", Some(home)), by_sign_in_name);
+
+        // A file from before object ids were recorded: only two different,
+        // specific tenants prove a different account.
+        let old = stored_account("", TENANT_A);
+        assert_eq!(name(GUEST, TENANT_B, Some(old.clone())), by_sign_in_name);
+        assert_eq!(name(HOME, TENANT_A, Some(old.clone())), by_mail);
+        assert_eq!(name(HOME, "common", Some(old)), by_mail);
+        let old_common = stored_account("", "common");
+        assert_eq!(name(GUEST, TENANT_B, Some(old_common)), by_mail);
+    }
+
+    #[test]
+    fn a_sign_in_with_no_free_name_is_refused_not_stored_over_another() {
+        // A guest signed in first and took the home address as its name.
+        // The home account's mail and sign-in name are both that address.
+        let guest = [("jane@example.test", stored_account(GUEST, TENANT_B))];
+        for mail in ["jane@example.test", ""] {
+            let error = name_among(mail, "Jane@Example.test", HOME, TENANT_A, &guest).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("entra auth logout jane@example.test"),
+                "{error}"
+            );
+        }
+        // The sign-in name is taken by a third object as well.
+        let both = [
+            ("jane@example.test", stored_account(HOME, TENANT_A)),
+            (
+                GUEST_NAME,
+                stored_account("00000000-0000-4000-8000-0000000000a3", TENANT_B),
+            ),
+        ];
+        assert!(name_among("jane@example.test", GUEST_NAME, GUEST, TENANT_B, &both).is_err());
+        // Signing in again as the object already stored under the sign-in
+        // name keeps that name.
+        let again = [
+            ("jane@example.test", stored_account(HOME, TENANT_A)),
+            (GUEST_NAME, stored_account(GUEST, TENANT_B)),
+        ];
+        assert_eq!(
+            name_among("jane@example.test", GUEST_NAME, GUEST, TENANT_B, &again).unwrap(),
+            (GUEST_NAME.to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn a_sign_in_without_a_mail_address_is_named_by_its_sign_in_name() {
+        assert_eq!(
+            name_among("", "Jane@Example.test", HOME, "common", &[]).unwrap(),
+            ("jane@example.test".to_owned(), false)
+        );
+        assert!(name_among("", " ", HOME, "common", &[]).is_err());
+    }
+
+    #[test]
+    fn a_profile_with_null_fields_still_names_the_account() {
+        let me: MeResponse = serde_json::from_str(
+            r#"{"id":"x","mail":null,"displayName":null,"userPrincipalName":"jane@example.test"}"#,
+        )
+        .unwrap();
+        assert_eq!(me.mail, "");
+        assert_eq!(me.user_principal_name, "jane@example.test");
+    }
+
+    #[test]
+    fn account_files_record_the_object_id_and_old_ones_still_load() {
+        let saved = serde_json::to_value(stored_account("object", "tenant")).unwrap();
+        assert_eq!(saved["object_id"], "object");
+        let old = serde_json::to_value(stored_account("", "tenant")).unwrap();
+        assert!(old.get("object_id").is_none());
+        let loaded: AccountInfo = serde_json::from_str(
+            r#"{"email":"jane@example.test","display_name":"Jane","tenant_id":"common","client_id":"00000000-0000-4000-8000-000000000001","login_time":""}"#,
+        )
+        .unwrap();
+        assert_eq!(loaded.object_id, "");
+        assert_eq!(loaded.email, "jane@example.test");
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_replaced_even_when_its_expiry_looks_fine() {
+        let server = MockServer::start().await;
+        let account = "person@example.test";
+        let store = Arc::new(MemoryStore::default());
+        store
+            .set_password(
+                &token_key(account),
+                r#"{"access_token":"refused","refresh_token":"old-refresh","expires_at":"","email":"person@example.test"}"#,
+            )
+            .unwrap();
+        Mock::given(method("POST"))
+            .and(path("/common/oauth2/v2.0/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "fresh",
+                "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base = Url::parse(&format!("{}/", server.uri())).unwrap();
+        let auth = Authenticator::new(
+            store.clone(),
+            "00000000-0000-4000-8000-000000000001",
+            "common",
+        )
+        .unwrap()
+        .with_endpoints(base.clone(), base);
+
+        assert_eq!(
+            auth.replace_refused_token(account, "refused", false)
+                .await
+                .unwrap(),
+            "fresh"
+        );
+        // Another process has refreshed since: its token is used, and the
+        // token endpoint is not asked again.
+        assert_eq!(
+            auth.replace_refused_token(account, "refused", false)
+                .await
+                .unwrap(),
+            "fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_never_handed_back_when_the_refresh_fails() {
+        let server = MockServer::start().await;
+        let account = "person@example.test";
+        let store = Arc::new(MemoryStore::default());
+        store
+            .set_password(
+                &token_key(account),
+                &serde_json::json!({
+                    "access_token": "refused",
+                    "refresh_token": "old-refresh",
+                    "expires_at": expiry_after(3600),
+                    "email": account
+                })
+                .to_string(),
+            )
+            .unwrap();
+        Mock::given(method("POST"))
+            .and(path("/common/oauth2/v2.0/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "revoked"
+            })))
+            .mount(&server)
+            .await;
+        let base = Url::parse(&format!("{}/", server.uri())).unwrap();
+        let auth = Authenticator::new(store, "00000000-0000-4000-8000-000000000001", "common")
+            .unwrap()
+            .with_endpoints(base.clone(), base);
+
+        let error = auth
+            .replace_refused_token(account, "refused", false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid_grant"), "{error}");
     }
 
     #[test]
@@ -1632,7 +2310,7 @@ mod tests {
                 &serde_json::json!({
                     "access_token": "cached-access",
                     "refresh_token": "refresh",
-                    "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                    "expires_at": expiry_after(3600),
                     "email": account
                 })
                 .to_string(),
@@ -1712,7 +2390,7 @@ mod tests {
             serde_json::from_str(&get_value(store.as_ref(), &token_key(account)).unwrap()).unwrap();
         assert_eq!(stored.refresh_token, "new-refresh");
         assert_eq!(stored.access_token, "new-access");
-        assert!(chrono::DateTime::parse_from_rfc3339(&stored.expires_at).is_ok());
+        assert!(stored.expires_at.parse::<Timestamp>().is_ok());
     }
 
     #[tokio::test]
@@ -1726,7 +2404,7 @@ mod tests {
                 &serde_json::json!({
                     "access_token": "still-usable",
                     "refresh_token": "old-refresh",
-                    "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+                    "expires_at": expiry_after(30),
                     "email": account,
                     "scope": "User.Read offline_access"
                 })
@@ -2208,7 +2886,7 @@ mod tests {
                 &serde_json::json!({
                     "access_token": "usable",
                     "refresh_token": "refresh",
-                    "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                    "expires_at": expiry_after(3600),
                     "email": account,
                     "scope": "User.Read AuditLogsQuery.Read.All"
                 })
@@ -2229,7 +2907,7 @@ mod tests {
         let original = serde_json::json!({
             "access_token": "still-usable",
             "refresh_token": "old-refresh",
-            "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339(),
+            "expires_at": expiry_after(30),
             "email": account,
             "scope": "User.Read offline_access"
         })

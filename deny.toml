@@ -14,12 +14,6 @@ targets = [
 [advisories]
 # A yanked release is one its authors withdrew, usually for a serious bug.
 yanked = "deny"
-ignore = [
-    # chrono is marked unmaintained and has no successor release to move to.
-    # entra uses it to parse and print RFC 3339 timestamps only. Remove this
-    # entry by replacing chrono, or when the advisory is withdrawn.
-    { id = "RUSTSEC-2026-0543", reason = "no fixed release; timestamps only" },
-]
 
 [bans]
 # Two versions of one crate are common in a dependency tree and harmless.

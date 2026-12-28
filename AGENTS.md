@@ -92,8 +92,19 @@ cargo build --release
 
 - Human table/detail output is the default. `--json` emits
   `{ "results": ..., "count": ... }`; `--results-only` removes that envelope.
-- Deep `user get --all/--group` output is Graph's unmapped object in JSON/plain
-  modes, matching the original command contract.
+- Deep `user get --all/--group` output in JSON is Graph's unmapped object,
+  with no envelope.
+- `--plain` is always tab-separated with no header row. A list is one row per
+  item. A single record is one `field<TAB>value` line per field, named as in
+  `--json`, through `write_plain_record`; a deep record has a line for every
+  requested attribute. A list or object value is compact JSON, null is empty,
+  and every value is sanitised so it holds no tab or line break. Where the
+  table prints a sentence, `--plain` prints nothing. A deep `user list` has
+  too many columns for a table and needs `--json` or `--plain`; its columns
+  lead with `id` and never depend on the order or repetition of `--group`.
+  `audit query create` and `get`, `policy security-defaults` and `reports
+  settings` keep their two-column label and value rows. JSON wins over
+  `--plain` when both are requested, with a `warning:` on standard error.
 - JSON errors are `{ "error": { "code": ..., "status": ..., "message": ... } }`.
   Human errors go to stderr. Do not place diagnostics on JSON stdout.
 - Commands return exit code `0` on success and `1` on failure, including
@@ -105,8 +116,7 @@ cargo build --release
   and Unicode spaces into one space; `sanitize_multiline` keeps line breaks
   and tabs. Both keep other non-ASCII code points, because real names use
   them; removing joiners or variation selectors can still change how some
-  text renders. JSON output, including deep `--plain` records, keeps the
-  directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
+  text renders. JSON output keeps the directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
   result types.
 - `--no-write` refuses `audit query create` before account lookup, any
   prompt or any network call; every other command only reads and still runs.
@@ -128,6 +138,13 @@ All Graph calls go through `GraphClient`. Preserve these transport guarantees:
   pages, `get_bytes_shown`, the same loop with a shorter log line. Network
   failures, 429 and 5xx responses use bounded retries; 429 honours numeric
   `Retry-After`. Only GETs are retried.
+- A 401 on a GET makes the client replace its access token once, through the
+  `TokenRefresher` the everyday clients carry, and send the read again. One
+  replacement per client, shared by concurrent reads, so a session Graph
+  keeps refusing cannot loop. A 401 whose code names a missing permission is
+  a permission refusal and is not replaced. The audit clients carry no
+  refresher, and `create_audit_query` reads the token as it is and never
+  repeats its POST.
 - Pagination accepts next links only from the configured Graph scheme/host,
   detects repeated links, and has a page ceiling.
 - The Copilot usage report routes are read from Graph's beta endpoint, on the
@@ -195,16 +212,43 @@ Entra licence and remains opt-in per query.
 Tokens belong only in the OS keyring. Preserve service name `entra`, key
 `entra:token:<lowercase-email>`, and the existing refresh-token JSON shape so
 users do not have to log in again after an upgrade. Preserve the existing
-`config.json` and account-file shapes for the same reason.
+`config.json` and account-file shapes for the same reason; `object_id` in the
+account file is optional, and files without it must keep loading.
+
+An account is named by primary mail, else sign-in name, as `account_name` in
+`auth.rs` decides. When that mail already names a stored account for a
+different directory object, the sign-in is stored under its sign-in name, so
+a guest sign-in in another tenant cannot replace the home account's token.
+When no name is free the sign-in is refused, and so is one whose name is held
+by an account file that cannot be read. Two limits: a stored account with no
+`object_id` is another object only when both tenants are specific and differ,
+and the credential store is shared by every `ENTRA_CONFIG_DIR`, so the check
+sees only the accounts of the directory in use. The audit sign-in keeps the plain address, mail else sign-in
+name, and `AuditSignIn::is_account` matches it to the everyday account by
+directory object when both record one, else by address or sign-in name, so an
+account stored under its sign-in name can still add an audit sign-in.
+
+Never change the permissions of a configuration directory that already
+exists. Create missing ones with mode `0700` given at creation, refuse the
+directory or its `accounts` directory before reading either when its group or
+other users can write to it, and warn when they can list it.
 
 On Linux the `keyring` crate's `linux-native` feature stores tokens in the
 kernel key-retention service (keyutils), not Secret Service. Those entries are
 in memory only and do not survive a reboot; the documentation says so, and a
 change of backend must update it.
 
-For user commands without `--account`, try the default authenticated account
-first and fall back to other stored identities only on typed authorization or
-role failures; `user get --jsonl` is the exception and never falls back.
+For `user` and `group` commands without `--account`, try the default
+authenticated account first and fall back to other stored identities only on
+typed authorization or role failures, and only to identities signed in to the
+same directory: equal saved tenant IDs, or, when either was saved against a
+generic tenant or its two saved tenants disagree, equal directory ids from
+`GraphClient::directory_id`. An account elsewhere, one whose directory cannot
+be confirmed and one whose sign-in cannot be opened are skipped with a
+`notice:`; a credential-lock error stops the command instead.
+`run_directory_with_fallback` in `cli.rs` is the one place this is decided.
+The JSON envelope names an account other than the default that answered as
+`account`. `user get --jsonl` is the exception and never falls back.
 `licences`, `reports`, `mfa`, `domains` and `policy` commands run under one
 identity, the default or the explicit `--account`, and never fall back; a refusal under the
 default account names `--account`.
@@ -397,7 +441,9 @@ Preserve these rules:
 - Keep asynchronous I/O under Tokio and carry request timeouts through the
   shared clients.
 - Use `wiremock` for HTTP behaviour, in-memory credential stores for token
-  tests, and `assert_cmd` for process-level CLI contracts. Never require live
+  tests, and `assert_cmd` for process-level CLI contracts. Use `proptest` for
+  functions that must hold for any directory text, such as `sanitize` and
+  `odata_literal`. Never require live
   tenant credentials in automated tests.
 - Keep `README.md`, `docs/command-reference.md`, `docs/auth.md`,
   `docs/troubleshooting.md`, and `SKILL.md` consistent with user-visible flags,
@@ -421,8 +467,9 @@ For shell changes, also run `bash -n` and ShellCheck. For workflow changes,
 run `actionlint` and `zizmor`. For dependency changes, run
 `cargo deny check advisories bans sources`; `.github/workflows/audit.yml`
 runs it weekly and whenever the dependencies change, against `deny.toml`,
-where an accepted advisory is listed with its reason. CI also reports line
-coverage from `cargo llvm-cov`, publishes it to Codecov, and does not gate on it. Mock tests need loopback access because
+where any accepted advisory must be listed with its reason; none is today. CI also reports line
+coverage from `cargo llvm-cov`, publishes it to Codecov, and does not gate on
+it. Mock tests need loopback access because
 `wiremock` binds a local port. A passing suite is not evidence that the tenant
 granted the advertised scopes; report live Graph validation separately and use
 only a test account you are authorised to use.

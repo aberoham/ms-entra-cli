@@ -203,8 +203,10 @@ Reader.
 
 When `--account` is omitted, `user` and `group` commands try the default
 signed-in account first. If Graph returns a typed permission or role refusal,
-`entra` tries the other stored accounts in a fixed order and reports the switch
-on standard error. Network failures and ordinary lookup errors never cause a
+`entra` tries the other stored accounts that are signed in to the same
+directory, in a fixed order, and reports the switch on standard error. An
+account in another directory is never tried, because it would answer about
+different people. Network failures and ordinary lookup errors never cause a
 change of identity. `licences`, `reports`, `mfa`, `domains`, `policy` and
 `audit` commands, and `user get --jsonl`, use one account and do not switch.
 An explicit `--account` is strict:

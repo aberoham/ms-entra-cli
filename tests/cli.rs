@@ -143,17 +143,43 @@ fn no_input_refuses_interactive_login() {
         ));
 }
 
+/// The one check that help text still names what the documentation tells
+/// people to type. That each flag parses and does its work is tested where
+/// the command is, not here.
 #[test]
-fn auth_refresh_is_part_of_the_public_command_tree() {
-    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
-    command
-        .args(["auth", "refresh", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Silently redeem"))
-        .stdout(predicate::str::contains("--lifecycle"))
-        .stdout(predicate::str::contains("--directory"))
-        .stdout(predicate::str::contains("--scope"));
+fn help_names_the_flags_and_permissions_the_documentation_refers_to() {
+    let sign_in = [
+        "--directory",
+        "--lifecycle",
+        "--scope",
+        "--groups",
+        "GroupMember.Read.All",
+        "--licences",
+        "LicenseAssignment.Read.All",
+        "--reports",
+        "Reports.Read.All",
+    ];
+    let pages: [(&[&str], &[&str]); 4] = [
+        (&["auth", "login", "--help"], &sign_in),
+        (&["auth", "refresh", "--help"], &sign_in),
+        (
+            &["user", "list", "--help"],
+            &["--all", "--group", "--sign-in-activity", "--manager"],
+        ),
+        (
+            &["user", "groups", "--help"],
+            &["--kind", "distribution", "mail-security"],
+        ),
+    ];
+    for (arguments, expected) in pages {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+        let output = command.args(arguments).output().unwrap();
+        assert!(output.status.success(), "{arguments:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        for text in expected {
+            assert!(help.contains(text), "{arguments:?} does not mention {text}");
+        }
+    }
 }
 
 #[test]
@@ -250,20 +276,7 @@ fn login_reads_its_app_registration_from_the_environment() {
 }
 
 #[test]
-fn user_list_offers_its_export_flags() {
-    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
-    command
-        .args(["user", "list", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--all"))
-        .stdout(predicate::str::contains("--group"))
-        .stdout(predicate::str::contains("--sign-in-activity"))
-        .stdout(predicate::str::contains("--manager"));
-}
-
-#[test]
-fn deep_user_list_without_json_fails_before_authentication() {
+fn deep_user_list_as_a_table_fails_before_authentication() {
     let temporary = tempfile::tempdir().unwrap();
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
     command
@@ -271,8 +284,101 @@ fn deep_user_list_without_json_fails_before_authentication() {
         .args(["user", "list", "--manager"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("add --json"))
+        .stderr(predicate::str::contains("add --json or --plain"))
         .stderr(predicate::str::contains("no authenticated accounts").not());
+}
+
+#[test]
+fn deep_user_list_checks_plain_columns_before_authentication() {
+    let temporary = tempfile::tempdir().unwrap();
+    let run = |select: &str| {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+        command
+            .env("ENTRA_CONFIG_DIR", temporary.path())
+            .args(["user", "list", "--manager", "--plain", "--select", select])
+            .assert()
+            .failure()
+    };
+    run("id,nonsense").stderr(predicate::str::contains("names no column \"nonsense\""));
+    // A valid selection gets as far as needing an account.
+    run("id,manager").stderr(predicate::str::contains("no authenticated accounts"));
+}
+
+#[test]
+fn version_in_plain_is_tab_separated_fields() {
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .args(["--plain", "version"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(concat!(
+            "version\t",
+            env!("CARGO_PKG_VERSION"),
+            "\n"
+        )));
+}
+
+#[test]
+fn json_wins_over_plain_and_says_so_on_standard_error() {
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_JSON", "true")
+        .args(["--plain", "version"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("{"))
+        .stderr(predicate::str::contains(
+            "JSON and plain output were both requested",
+        ));
+    // Plain alone says nothing.
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env_remove("ENTRA_JSON")
+        .args(["--plain", "version"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_config_directory_others_can_write_to_is_refused_and_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = tempfile::tempdir().unwrap();
+    let shared = temporary.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+    command
+        .env("ENTRA_CONFIG_DIR", &shared)
+        .args(["auth", "status"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("other users can change the files"));
+    let mode = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o777);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_accounts_directory_others_can_write_to_is_refused_before_it_is_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = tempfile::tempdir().unwrap();
+    let accounts = temporary.path().join("accounts");
+    std::fs::create_dir(&accounts).unwrap();
+    std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o777)).unwrap();
+    for arguments in [
+        &["auth", "list"][..],
+        &["user", "get", "someone@example.test"],
+    ] {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
+        command
+            .env("ENTRA_CONFIG_DIR", temporary.path())
+            .args(arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("other users can change the files"));
+    }
 }
 
 #[test]
@@ -289,18 +395,6 @@ fn user_list_group_validation_reports_json_errors_on_stdout() {
 }
 
 #[test]
-fn user_groups_offers_its_kind_filter() {
-    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
-    command
-        .args(["user", "groups", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--kind"))
-        .stdout(predicate::str::contains("distribution"))
-        .stdout(predicate::str::contains("mail-security"));
-}
-
-#[test]
 fn unknown_group_kind_fails_before_authentication() {
     let temporary = tempfile::tempdir().unwrap();
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
@@ -311,19 +405,6 @@ fn unknown_group_kind_fails_before_authentication() {
         .failure()
         .stderr(predicate::str::contains("mailing"))
         .stderr(predicate::str::contains("no account configured").not());
-}
-
-#[test]
-fn login_and_refresh_offer_the_group_scope() {
-    for subcommand in ["login", "refresh"] {
-        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
-        command
-            .args(["auth", subcommand, "--help"])
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("--groups"))
-            .stdout(predicate::str::contains("GroupMember.Read.All"));
-    }
 }
 
 #[test]
@@ -339,19 +420,6 @@ fn oversized_group_lookup_key_fails_before_authentication() {
         .stderr(predicate::str::contains("query is too long"))
         .stderr(predicate::str::contains("no authenticated accounts").not())
         .stderr(predicate::str::contains("no account configured").not());
-}
-
-#[test]
-fn login_and_refresh_offer_the_licence_scope() {
-    for subcommand in ["login", "refresh"] {
-        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
-        command
-            .args(["auth", subcommand, "--help"])
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("--licences"))
-            .stdout(predicate::str::contains("LicenseAssignment.Read.All"));
-    }
 }
 
 #[test]
@@ -376,19 +444,6 @@ fn licence_holders_requires_a_licence() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains("--sku"));
-}
-
-#[test]
-fn login_and_refresh_offer_the_report_scopes() {
-    for subcommand in ["login", "refresh"] {
-        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("entra"));
-        command
-            .args(["auth", subcommand, "--help"])
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("--reports"))
-            .stdout(predicate::str::contains("Reports.Read.All"));
-    }
 }
 
 #[test]

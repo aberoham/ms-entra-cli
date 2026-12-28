@@ -3,11 +3,11 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use clap::parser::ValueSource;
 use clap::{
     error::ErrorKind, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
 };
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -36,11 +36,11 @@ use crate::model::{
     SubscribedSku, User,
 };
 use crate::output::{
-    columns, sanitize, sanitize_multiline, selected_indices, terminal_progress,
+    columns, plain_value, sanitize, sanitize_multiline, selected_indices, terminal_progress,
     write_company_counts, write_company_usage, write_copilot_summary, write_copilot_trend,
     write_copilot_usage, write_group_memberships, write_licence_holders, write_managed_users,
-    write_pretty_json, write_report_settings, write_rows, write_skus, write_users, OutputFormat,
-    OutputOptions,
+    write_plain_record, write_pretty_json, write_report_settings, write_rows, write_skus,
+    write_users, OutputFormat, OutputOptions,
 };
 use crate::policy::{run_policy, PolicyArgs};
 use crate::secrets::{CredentialLock, CredentialStore, KeyringStore};
@@ -81,7 +81,7 @@ there as \"lookup\", with \"setAside\" counting the matches set aside.";
 /// Long help for `--group`, which lists the valid attribute group names.
 const ATTRIBUTE_GROUP_LONG_HELP: &str = "\
 Attribute group to include. Repeat the option for several groups. Named \
-groups win over --all. On 'user list' it needs --json.
+groups win over --all. On 'user list' it needs --json or --plain.
 
 Groups: identity, addresses, organisation, location, account, credentials, \
 onpremises, signinactivity. signinactivity needs AuditLog.Read.All, a \
@@ -133,13 +133,19 @@ results alone"
         long,
         global = true,
         env = "ENTRA_PLAIN",
-        help = "Print lists as tab-separated values with no header row",
+        help = "Print tab-separated values with no header row, for scripts",
         long_help = "\
-Print lists and tables as tab-separated values with no header row, for \
-scripts. Single records keep their own form: the 'user get' summary prints \
-one 'Label: value' line per field, 'user get --all' and '--group' print JSON, \
-'auth list' prints rows, and the other auth commands and version print \
-sentences."
+Print tab-separated values with no header row, for scripts. A list prints \
+one row per item. A single record, such as 'user get', 'group get', \
+'auth status' or 'version', prints one 'field<TAB>value' line per field, \
+named as in --json. \
+A value that is a list or an object is printed as compact JSON; an empty \
+value is left empty. Tabs and line breaks inside a value become spaces. \
+Where the table would print a sentence, such as 'no manager recorded', \
+--plain prints nothing.
+
+--json, or ENTRA_JSON=true, wins over --plain: the output is JSON, with a \
+warning on standard error."
     )]
     plain: bool,
     #[arg(
@@ -152,9 +158,9 @@ sentences."
 Signed-in account to use, by primary email, sign-in name or alias. \
 'entra auth list' shows the accounts.
 
-Without it, user and group commands start with the default account and retry \
-with each other signed-in account when one is refused; 'user get --jsonl' does \
-not. licences, reports, mfa, domains and policy use the default account only. \
+Without it, user and group commands start with the default account and, when \
+it is refused, retry with each other account signed in to the same directory; \
+'user get --jsonl' does not. licences, reports, mfa, domains and policy use the default account only. \
 audit commands match --account exactly against a \
 stored address, and without it use the default or the only stored account."
     )]
@@ -170,16 +176,6 @@ stored address, and without it use the default or the only stored account."
     #[arg(
         long,
         global = true,
-        env = "ENTRA_COLOR",
-        default_value = "auto",
-        value_parser = ["auto", "never", "always"],
-        hide_short_help = true,
-        help = "Accepted for compatibility; output is not coloured"
-    )]
-    color: String,
-    #[arg(
-        long,
-        global = true,
         env = "ENTRA_SELECT",
         default_value = "",
         hide_default_value = true,
@@ -188,7 +184,9 @@ stored address, and without it use the default or the only stored account."
         long_help = "\
 Show only these columns of a table or --plain list, in this order, by their \
 header names, such as NAME,EMAIL or \"NAME,SIGN-IN NAME\". Case is ignored. \
-A name the output has no column for is an error that lists its columns.
+A name the output has no column for is an error that lists its columns. A \
+'user list' export with --plain takes attribute names, such as \
+userPrincipalName,manager.
 
 It has no effect on --json output, on the 'user chain' tree, on the \
 'user get' record and its --all or --group views, or on the 'group get' record. It does apply to the \
@@ -267,14 +265,15 @@ Look up people in the directory.
   groups            The groups they belong to
   search            People whose name or address starts with some text
   disabled-manager  People whose manager's account is disabled
-  list              Everyone in the directory, or a JSON export
+  list              Everyone in the directory, or a full export
 
 There is no command that walks the whole tree downwards. Use 'entra user list \
 --manager --json' to export everyone with their manager and build the tree \
 from that.
 
 Without --account, a command refused for the default account is retried with \
-each other signed-in account; 'user get --jsonl' is not.",
+each other account signed in to the same directory; 'user get --jsonl' is \
+not.",
         after_help = "\
 Examples:
   entra user get jane.doe@example.com
@@ -299,7 +298,7 @@ names are not unique, so find a group by name with 'search'.
 
 These commands need GroupMember.Read.All: sign in with 'entra auth login \
 --directory --groups'. Without --account, a command refused for the default \
-account is retried with each other signed-in account.",
+account is retried with each other account signed in to the same directory.",
         after_help = "\
 Examples:
   entra group get sales-team@example.com
@@ -729,9 +728,9 @@ company, office and account state. Every email alias is listed, with the \
 primary address marked.
 
 --all and --group show the unmapped Graph attributes of the chosen attribute \
-groups instead; --all means every group except signinactivity. With --json or \
---plain that record is printed as JSON without the {results, count} \
-envelope.
+groups instead; --all means every group except signinactivity. With --json \
+that record is printed without the {results, count} envelope. With --plain \
+it is one 'attribute<TAB>value' line per requested attribute.
 
 The summary record's --json output is wrapped in {\"results\": ..., \"count\": \
 ...}, so read a field as .results.mail, or add --results-only to drop the \
@@ -765,8 +764,8 @@ Examples:
 Show a person's direct manager, one level up. For the whole line up to the \
 top, use 'entra user chain'.
 
-When no manager is recorded, table and --plain output say so in a sentence, \
-and --json returns an empty list.",
+When no manager is recorded, table output says so in a sentence, --plain \
+prints nothing and --json returns an empty list.",
         after_help = "\
 Examples:
   entra user manager jane.doe@example.com
@@ -896,14 +895,20 @@ Examples:
     )]
     DisabledManager(DisabledManagerArgs),
     #[command(
-        about = "List everyone in the directory, or export them as JSON",
+        about = "List everyone in the directory, or export their full records",
         long_about = "\
 List everyone in the directory as a table of name, email, sign-in name, job \
 title and department.
 
---all, --group, --sign-in-activity and --manager produce a JSON export \
-instead and need --json. --manager adds each person's manager, which is the \
-way to build a full reporting tree.
+--all, --group, --sign-in-activity and --manager produce an export instead, \
+which has too many columns for a table and needs --json or --plain. --manager \
+adds each person's manager, which is the way to build a full reporting tree.
+
+With --plain the export is one row per person and one column per attribute: \
+the object id first, then the attributes of each group in the order the \
+groups are listed in 'entra user get --help', and the manager last, as \
+compact JSON. --select picks columns by attribute name, such as \
+id,userPrincipalName,manager.
 
 --disabled-manager lists only people whose manager's account is disabled, \
 the same as 'entra user disabled-manager'.",
@@ -1090,27 +1095,28 @@ impl ReportPeriod {
 struct UserList {
     #[arg(
         long,
-        help = "Include every attribute group except signinactivity (JSON only)"
+        help = "Include every attribute group except signinactivity (needs --json or --plain)"
     )]
     all: bool,
     #[arg(
         long = "group",
         value_name = "GROUP",
         action = clap::ArgAction::Append,
-        help = "Include only this attribute group (repeatable; JSON only; --help lists them)",
+        help = "Include only this attribute group (repeatable; needs --json or --plain; --help \
+lists them)",
         long_help = ATTRIBUTE_GROUP_LONG_HELP
     )]
     groups: Vec<String>,
     #[arg(
         long,
-        help = "Include sign-in activity (JSON only; needs AuditLog.Read.All, a supported \
-Entra role, and P1/P2)"
+        help = "Include sign-in activity (needs --json or --plain, AuditLog.Read.All, a \
+supported Entra role, and P1/P2)"
     )]
     sign_in_activity: bool,
     #[arg(
         long,
         help = "Include each person's manager: id, name, sign-in name and enabled state \
-(JSON only)"
+(needs --json or --plain)"
     )]
     manager: bool,
     #[arg(
@@ -1253,7 +1259,7 @@ pub async fn execute() -> i32 {
 }
 
 async fn run(mut cli: Cli) -> Result<()> {
-    validate_command(&cli.command, cli.json)?;
+    validate_command(&cli.command, cli.json, cli.plain)?;
     if let Command::User(UserArgs {
         command: UserCommand::Get(get),
     }) = &cli.command
@@ -1270,6 +1276,14 @@ async fn run(mut cli: Cli) -> Result<()> {
         if let Some(headers) = table_columns(&cli.command, cli.plain) {
             selected_indices(&cli.select, headers)?;
         }
+        if let Command::User(UserArgs {
+            command: UserCommand::List(list),
+        }) = &cli.command
+        {
+            if list.is_deep() {
+                selected_indices(&cli.select, &list_columns(list)?)?;
+            }
+        }
     }
     if cli.timeout == 0 {
         cli.timeout = 60;
@@ -1280,7 +1294,12 @@ async fn run(mut cli: Cli) -> Result<()> {
         );
         cli.timeout = 600;
     }
-    let _color_contract = &cli.color;
+    if cli.json && cli.plain {
+        // On standard error, so the JSON on standard output stays valid.
+        eprintln!(
+            "warning: JSON and plain output were both requested; writing JSON. Drop --json, or unset ENTRA_JSON, to get --plain output"
+        );
+    }
     let output = OutputOptions {
         format: if cli.json {
             OutputFormat::Json
@@ -1293,6 +1312,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         results_only: cli.results_only,
         wrap_untrusted: cli.wrap_untrusted,
         lookup: None,
+        account: None,
     };
     let store: Arc<dyn CredentialStore> = Arc::new(KeyringStore);
     match cli.command.clone() {
@@ -1384,7 +1404,7 @@ async fn run_audit(
         AuditCommand::Query(query) => match &query.command {
             QueryCommand::Create(args) => Some(QueryRequest::build(
                 args,
-                Utc::now(),
+                Timestamp::now(),
                 &crate::audit::name_suffix()?,
             )?),
             QueryCommand::Get(args) => {
@@ -1559,7 +1579,7 @@ async fn audit_graph_client(
     })
 }
 
-fn validate_command(command: &Command, json: bool) -> Result<()> {
+fn validate_command(command: &Command, json: bool, plain: bool) -> Result<()> {
     if let Command::Licences(LicencesArgs {
         command: LicencesCommand::Holders(holders),
     }) = command
@@ -1596,9 +1616,9 @@ fn validate_command(command: &Command, json: bool) -> Result<()> {
         }
         UserCommand::List(list) => {
             list_properties(list)?;
-            if list.is_deep() && !json {
+            if list.is_deep() && !json && !plain {
                 return Err(EntraError::message(
-                    "user list with --all, --group, --sign-in-activity or --manager writes JSON only; add --json",
+                    "user list with --all, --group, --sign-in-activity or --manager has too many columns for a table; add --json or --plain",
                 ));
             }
         }
@@ -1739,13 +1759,23 @@ async fn run_auth(
                 .refresh(&email, requested.as_deref(), cli.verbose)
                 .await
                 .map_err(|error| annotate_refresh_error(error, &email))?;
-            if output.format == OutputFormat::Json {
-                let result = json!({
-                    "account": email,
-                    "expiresAt": token.expires_at,
-                    "scope": token.scope,
-                });
-                return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?);
+            let result = json!({
+                "account": email,
+                "expiresAt": token.expires_at,
+                "scope": token.scope,
+            });
+            match output.format {
+                OutputFormat::Json => {
+                    return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?)
+                }
+                OutputFormat::Plain => {
+                    let fields = ["account", "expiresAt", "scope"];
+                    return write_plain_record(
+                        io::stdout(),
+                        fields.map(|field| (field, &result[field])),
+                    );
+                }
+                OutputFormat::Table => {}
             }
             println!("Refreshed token for {}", sanitize(&email));
             if !token.scope.is_empty() {
@@ -1858,13 +1888,20 @@ async fn run_logout(
             .save()
             .map_err(|error| error.context("saving config"))?;
     }
-    if output.format == OutputFormat::Json {
-        let result = json!({
-            "account": email,
-            "signedOut": !audit_only,
-            "auditSignedOut": audit_removed,
-        });
-        return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?);
+    let result = json!({
+        "account": email,
+        "signedOut": !audit_only,
+        "auditSignedOut": audit_removed,
+    });
+    match output.format {
+        OutputFormat::Json => {
+            return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?)
+        }
+        OutputFormat::Plain => {
+            let fields = ["account", "signedOut", "auditSignedOut"];
+            return write_plain_record(io::stdout(), fields.map(|field| (field, &result[field])));
+        }
+        OutputFormat::Table => {}
     }
     if !audit_only {
         println!("Signed out {}", sanitize(&email));
@@ -1965,6 +2002,16 @@ async fn run_auth_status(
     // From config alone: the audit credential is never read here, so
     // status never raises a Touch ID prompt.
     let audit = config.audit_client_for(&email).is_some();
+    if output.format == OutputFormat::Plain {
+        let result = json!({
+            "account": email,
+            "displayName": me.display_name,
+            "expiresAt": token.expires_at,
+            "audit": audit,
+        });
+        let fields = ["account", "displayName", "expiresAt", "audit"];
+        return write_plain_record(io::stdout(), fields.map(|field| (field, &result[field])));
+    }
     if output.format != OutputFormat::Json {
         println!(
             "Account: {}\nStatus: Authenticated as {}\nAudit sign-in: {}",
@@ -2009,13 +2056,18 @@ fn status_json(
 fn write_version(writer: impl Write, output: &OutputOptions) -> Result<()> {
     let commit = option_env!("ENTRA_BUILD_COMMIT");
     let built = option_env!("ENTRA_BUILD_DATE");
-    if output.format == OutputFormat::Json {
-        let result = json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "commit": commit,
-            "built": built,
-        });
-        return write_pretty_json(writer, &output.json_value(&result, 1)?);
+    let result = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": commit,
+        "built": built,
+    });
+    match output.format {
+        OutputFormat::Json => return write_pretty_json(writer, &output.json_value(&result, 1)?),
+        OutputFormat::Plain => {
+            let fields = ["version", "commit", "built"];
+            return write_plain_record(writer, fields.map(|field| (field, &result[field])));
+        }
+        OutputFormat::Table => {}
     }
     let mut writer = writer;
     writeln!(
@@ -2105,11 +2157,20 @@ async fn run_login(
         },
     )?;
     let note = "Note: full directory and sign-in-activity lookups need 'entra auth login --directory',\nwhich requests User.Read.All and AuditLog.Read.All and requires administrator consent.";
-    if output.format == OutputFormat::Json {
-        if !login.directory {
-            eprintln!("{note}");
+    match output.format {
+        OutputFormat::Json => {
+            if !login.directory {
+                eprintln!("{note}");
+            }
+            return write_pretty_json(io::stdout(), &login_json(output, &info)?);
         }
-        return write_pretty_json(io::stdout(), &login_json(output, &info)?);
+        OutputFormat::Plain => {
+            if !login.directory {
+                eprintln!("{note}");
+            }
+            return write_plain_object(io::stdout(), &LoginResult::from(&info));
+        }
+        OutputFormat::Table => {}
     }
     println!(
         "Logged in as {} ({})",
@@ -2189,7 +2250,7 @@ async fn run_audit_login(
         .sign_in_audit(flow, cli.verbose)
         .await
         .map_err(|error| error.context("audit login failed"))?;
-    if !signed_in.email.eq_ignore_ascii_case(&email) {
+    if !signed_in.is_account(&account) {
         return Err(EntraError::AuditAccountMismatch {
             expected: email,
             signed_in: signed_in.email,
@@ -2226,9 +2287,16 @@ async fn run_audit_login(
     config
         .save()
         .map_err(|error| error.context("saving config"))?;
-    if output.format == OutputFormat::Json {
-        let result = json!({"account": email, "audit": true, "scope": signed_in.granted_scope});
-        return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?);
+    let result = json!({"account": email, "audit": true, "scope": signed_in.granted_scope});
+    match output.format {
+        OutputFormat::Json => {
+            return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?)
+        }
+        OutputFormat::Plain => {
+            let fields = ["account", "audit", "scope"];
+            return write_plain_record(io::stdout(), fields.map(|field| (field, &result[field])));
+        }
+        OutputFormat::Table => {}
     }
     println!(
         "Audit sign-in stored for {} ({}), behind Touch ID",
@@ -2371,13 +2439,18 @@ struct LoginResult {
 
 /// The `auth login --json` document for a completed sign-in.
 fn login_json(output: &OutputOptions, info: &AccountInfo) -> Result<Value> {
-    let result = LoginResult {
-        account: info.email.clone(),
-        display_name: info.display_name.clone(),
-        tenant_id: info.tenant_id.clone(),
-        client_id: info.client_id.clone(),
-    };
-    output.wrapped_json_value(&result, LoginResult::wrap_untrusted)
+    output.wrapped_json_value(&LoginResult::from(info), LoginResult::wrap_untrusted)
+}
+
+impl From<&AccountInfo> for LoginResult {
+    fn from(info: &AccountInfo) -> Self {
+        Self {
+            account: info.email.clone(),
+            display_name: info.display_name.clone(),
+            tenant_id: info.tenant_id.clone(),
+            client_id: info.client_id.clone(),
+        }
+    }
 }
 
 impl LoginResult {
@@ -2522,7 +2595,8 @@ fn tenant_or_default(tenant: Option<&str>) -> String {
 }
 
 /// A command that reads the directory with the everyday sign-in and may be
-/// retried with another signed-in account when one is refused.
+/// retried with another account signed in to the same directory when one is
+/// refused.
 #[derive(Debug, Clone)]
 enum DirectoryCommand {
     User(UserCommand),
@@ -2564,42 +2638,135 @@ async fn run_directory_with_accounts(
         return run_directory(output, &graph, command, true).await;
     }
 
-    let mut refused_accounts = Vec::new();
-    let mut last_refusal = None;
-    for (index, account) in accounts.iter().enumerate() {
-        let graph = graph_client_for_account(cli, store.clone(), &config, account).await?;
-        match run_directory(output, &graph, command.clone(), false).await {
-            Ok(()) => return Ok(()),
+    run_directory_with_fallback(output, &config, &accounts, command, &|account| {
+        Box::pin(graph_client_for_account(
+            cli,
+            store.clone(),
+            &config,
+            account,
+        ))
+    })
+    .await
+}
+
+type ClientFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<GraphClient>> + 'a>>;
+
+/// Runs a directory command as the first account, then, after a typed refusal, as
+/// each other account that is signed in to the same directory. An account
+/// elsewhere would answer about different people, so it is never tried, and
+/// neither is one whose directory cannot be confirmed.
+async fn run_directory_with_fallback<'a>(
+    output: &OutputOptions,
+    config: &Config,
+    accounts: &'a [AccountInfo],
+    command: DirectoryCommand,
+    client_for: &(dyn Fn(&'a AccountInfo) -> ClientFuture<'a> + 'a),
+) -> Result<()> {
+    let first = &accounts[0];
+    let first_graph = client_for(first).await?;
+    let mut refusal = match run_directory(output, &first_graph, command.clone(), false).await {
+        Err(error) if error.is_authorization_failure() => error,
+        outcome => return outcome,
+    };
+    let mut refused_accounts = vec![first.email.clone()];
+    let mut skipped_accounts = Vec::new();
+    let mut first_directory: Option<Option<String>> = None;
+    for account in &accounts[1..] {
+        let mut graph = None;
+        let mut skip = match saved_tenants_match(config, first, account) {
+            Some(true) => None,
+            Some(false) => Some("it is signed in to another directory".to_owned()),
+            None => {
+                if first_directory.is_none() {
+                    first_directory = Some(match first_graph.directory_id().await {
+                        Ok(directory) => Some(directory),
+                        // A 401 here reloads the stored token, which can
+                        // meet a busy credential store.
+                        Err(error) if error.is_credential_lock_error() => return Err(error),
+                        Err(_) => None,
+                    });
+                }
+                let unconfirmed =
+                    || Some("its directory could not be confirmed to be the same".to_owned());
+                match first_directory.as_ref().and_then(Option::as_ref) {
+                    // Without the default account's directory nothing can
+                    // be compared, so the other account is not even opened.
+                    None => unconfirmed(),
+                    Some(first_directory) => match client_for(account).await {
+                        Err(error) if error.is_credential_lock_error() => return Err(error),
+                        Err(error) => Some(unusable_sign_in(&error)),
+                        Ok(client) => match client.directory_id().await {
+                            Ok(directory) if directory.eq_ignore_ascii_case(first_directory) => {
+                                graph = Some(client);
+                                None
+                            }
+                            Ok(_) => Some("it is signed in to another directory".to_owned()),
+                            Err(error) if error.is_credential_lock_error() => return Err(error),
+                            Err(_) => unconfirmed(),
+                        },
+                    },
+                }
+            }
+        };
+        if skip.is_none() && graph.is_none() {
+            match client_for(account).await {
+                Ok(client) => graph = Some(client),
+                Err(error) if error.is_credential_lock_error() => return Err(error),
+                // One account that cannot be opened, as after a Linux reboot
+                // clears its token, must not stop a later one from answering.
+                Err(error) => skip = Some(unusable_sign_in(&error)),
+            }
+        }
+        let Some(graph) = graph else {
+            let reason = skip.unwrap_or_default();
+            eprintln!(
+                "notice: not retrying with {}: {reason}; pass --account {} to use it",
+                sanitize(&account.email),
+                sanitize(&account.email)
+            );
+            skipped_accounts.push(format!("{} ({reason})", account.email));
+            continue;
+        };
+        eprintln!(
+            "notice: account {} is not permitted to run this command; retrying with {}",
+            sanitize(refused_accounts.last().unwrap_or(&first.email)),
+            sanitize(&account.email)
+        );
+        // A caller reading only standard output still learns that another
+        // account answered.
+        let mut answered = output.clone();
+        answered.account = Some(account.email.clone());
+        match run_directory(&answered, &graph, command.clone(), false).await {
             Err(error) if error.is_authorization_failure() => {
                 refused_accounts.push(account.email.clone());
-                if index + 1 < accounts.len() {
-                    let next = &accounts[index + 1];
-                    eprintln!(
-                        "notice: account {} is not permitted to run this command; retrying with {}",
-                        sanitize(&account.email),
-                        sanitize(&next.email)
-                    );
-                }
-                last_refusal = Some(error);
+                refusal = error;
             }
-            Err(error) => return Err(error),
+            outcome => return outcome,
         }
     }
 
     if matches!(&command, DirectoryCommand::User(user) if user_command_can_omit_sign_in_activity(user))
     {
-        let first = &accounts[0];
-        let graph = graph_client_for_account(cli, store, &config, first).await?;
-        return run_directory(output, &graph, command, true).await;
+        return run_directory(output, &first_graph, command, true).await;
     }
 
-    let error = last_refusal.unwrap_or_else(|| {
-        EntraError::message("no authenticated account could run the requested command")
-    });
-    Err(error.context(format!(
-        "none of the authenticated accounts is permitted to run this command; tried {}",
+    let skipped = if skipped_accounts.is_empty() {
+        String::new()
+    } else {
+        format!("; not tried: {}", skipped_accounts.join(", "))
+    };
+    Err(refusal.context(format!(
+        "none of the authenticated accounts in this directory is permitted to run this command; tried {}{skipped}",
         refused_accounts.join(", ")
     )))
+}
+
+fn unusable_sign_in(error: &EntraError) -> String {
+    format!(
+        "its stored sign-in could not be used ({})",
+        sanitize(&error.to_string())
+    )
 }
 
 async fn run_user(
@@ -2617,7 +2784,7 @@ async fn run_user(
             let output = &person.output;
             match graph.get_manager(&person.graph_key).await? {
                 Some(user) => write_users(io::stdout(), output, &[user]),
-                None if output.format == OutputFormat::Json => {
+                None if output.format != OutputFormat::Table => {
                     write_users(io::stdout(), output, &[])
                 }
                 None => {
@@ -2690,13 +2857,17 @@ async fn run_user_get(
             Some(user) => user,
             None => graph.get_user(&key).await?,
         };
-        if output.format == OutputFormat::Json {
-            return write_pretty_json(io::stdout(), &output.user_json_value(&user)?);
-        }
-        return write_user_detail(io::stdout(), &user);
+        return match output.format {
+            OutputFormat::Json => write_pretty_json(io::stdout(), &output.user_json_value(&user)?),
+            OutputFormat::Plain => write_plain_object(io::stdout(), &user),
+            OutputFormat::Table => write_user_detail(io::stdout(), &user),
+        };
     }
     let lookup = person.graph_key;
     let mut properties = selected_properties(&get)?;
+    // What was asked for decides the plain lines, so a record read without
+    // sign-in activity still has that line, empty.
+    let requested = properties.clone();
     let record = match graph.get_user_attributes(&lookup, &properties).await {
         Ok(record) => record,
         Err(error)
@@ -2716,9 +2887,22 @@ async fn run_user_get(
         Err(error) => return Err(error),
     };
     if sign_in_activity_only {
-        return write_sign_in_activity(io::stdout(), output, &key, &record, Utc::now());
+        return write_sign_in_activity(io::stdout(), output, &key, &record, Timestamp::now());
     }
-    write_deep_record(output, &key, &record)
+    write_deep_record(io::stdout(), output, &key, &requested, &record)
+}
+
+/// Writes a typed record for `--plain` under the field names `--json` uses.
+/// OData annotations, such as `@odata.context`, are left out.
+fn write_plain_object(writer: impl Write, record: &impl serde::Serialize) -> Result<()> {
+    let value = serde_json::to_value(record)?;
+    let fields = value.as_object().into_iter().flatten();
+    write_plain_record(
+        writer,
+        fields
+            .filter(|(field, _)| !field.starts_with('@'))
+            .map(|(field, value)| (field.as_str(), value)),
+    )
 }
 
 /// The person a user command acts on.
@@ -2842,7 +3026,20 @@ async fn run_user_list(
     }
     let properties = list_properties(list)?;
     let records = graph.list_user_records(&properties, list.manager).await?;
-    write_pretty_json(writer, &output.json_value(&records, records.len())?)
+    if output.format == OutputFormat::Json {
+        return write_pretty_json(writer, &output.json_value(&records, records.len())?);
+    }
+    let columns = list_columns(list)?;
+    let rows: Vec<Vec<String>> = records
+        .iter()
+        .map(|record| {
+            columns
+                .iter()
+                .map(|column| record.get(*column).map(plain_value).unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    write_rows(writer, output, &columns, &rows)
 }
 
 /// Lists the people whose manager's account is disabled, after reading the
@@ -3106,7 +3303,8 @@ async fn graph_client_and_scope(
         token.access_token.clone(),
         Duration::from_secs(cli.timeout),
         cli.verbose,
-    )?;
+    )?
+    .with_token_refresher(token_refresher(auth, &account.email, cli.verbose));
     let graph = match terminal_progress() {
         Some(sink) => graph.with_progress(sink),
         None => graph,
@@ -3125,10 +3323,32 @@ async fn graph_client_for_account(
         .access_token(&account.email, cli.verbose)
         .await
         .map_err(|error| error.context(format!("getting credentials for {}", account.email)))?;
-    let graph = GraphClient::new(token, Duration::from_secs(cli.timeout), cli.verbose)?;
+    let graph = GraphClient::new(token, Duration::from_secs(cli.timeout), cli.verbose)?
+        .with_token_refresher(token_refresher(auth, &account.email, cli.verbose));
     Ok(match terminal_progress() {
         Some(sink) => graph.with_progress(sink),
         None => graph,
+    })
+}
+
+/// What a Graph client calls when Graph refuses its access token with 401:
+/// the stored token is read again, and redeemed if it is still the refused
+/// one. Only everyday clients get one. The audit commands never renew a
+/// token mid-command, because that would ask for Touch ID.
+fn token_refresher(
+    auth: Authenticator,
+    email: &str,
+    verbose: bool,
+) -> crate::graph::TokenRefresher {
+    let email = email.to_owned();
+    Arc::new(move |refused: String| {
+        let auth = auth.clone();
+        let email = email.clone();
+        Box::pin(async move {
+            auth.replace_refused_token(&email, &refused, verbose)
+                .await
+                .map_err(|error| error.context(format!("refreshing the token for {email}")))
+        })
     })
 }
 
@@ -3151,6 +3371,35 @@ fn everyday_registration<'a>(config: &'a Config, account: &'a AccountInfo) -> (&
         .or_else(|| (!account.tenant_id.is_empty()).then_some(account.tenant_id.as_str()))
         .unwrap_or(DEFAULT_TENANT_ID);
     (client_id, tenant_id)
+}
+
+fn configured_tenant<'a>(config: &'a Config, account: &AccountInfo) -> Option<&'a str> {
+    config
+        .clients
+        .iter()
+        .find(|(email, _)| email.eq_ignore_ascii_case(&account.email))
+        .map(|(_, client)| client.tenant_id.as_str())
+        .filter(|value| !value.is_empty())
+}
+
+/// The specific tenant an account is known to be signed in to, from what is
+/// saved alone. `None` when it was saved against `common` or another name
+/// that fits any tenant, and when the configuration and the account file
+/// name different tenants: one of them is then out of date, and neither says
+/// where the stored token came from.
+fn known_tenant(config: &Config, account: &AccountInfo) -> Option<Uuid> {
+    let configured = configured_tenant(config, account);
+    let recorded = (!account.tenant_id.is_empty()).then_some(account.tenant_id.as_str());
+    match (configured, recorded) {
+        (Some(configured), Some(recorded)) if !configured.eq_ignore_ascii_case(recorded) => None,
+        (configured, recorded) => Uuid::parse_str(configured.or(recorded)?).ok(),
+    }
+}
+
+/// Whether two accounts are known, from what is saved alone, to sign in to
+/// the same directory or to different ones. `None` when only Graph can say.
+fn saved_tenants_match(config: &Config, left: &AccountInfo, right: &AccountInfo) -> Option<bool> {
+    Some(known_tenant(config, left)? == known_tenant(config, right)?)
 }
 
 fn authenticator_for_account(
@@ -3191,6 +3440,26 @@ async fn resolve_account_identifier(
     accounts: &[AccountInfo],
     requested: &str,
 ) -> Result<AccountInfo> {
+    resolve_account_among(accounts, requested, cli.verbose, &|account| {
+        Box::pin(graph_client_for_account(
+            cli,
+            store.clone(),
+            config,
+            account,
+        ))
+    })
+    .await
+}
+
+/// Finds the stored account `requested` names: by its stored name, without
+/// a request, else by the primary mail, sign-in name or proxy address in
+/// each account's own `/me` profile. Never by display name.
+async fn resolve_account_among<'a>(
+    accounts: &'a [AccountInfo],
+    requested: &str,
+    verbose: bool,
+    client_for: &(dyn Fn(&'a AccountInfo) -> ClientFuture<'a> + 'a),
+) -> Result<AccountInfo> {
     let requested = requested.trim();
     if let Some(account) = accounts
         .iter()
@@ -3202,13 +3471,13 @@ async fn resolve_account_identifier(
     let mut matches = Vec::new();
     let mut unavailable = Vec::new();
     for account in accounts {
-        let graph = match graph_client_for_account(cli, store.clone(), config, account).await {
+        let graph = match client_for(account).await {
             Ok(graph) => graph,
             // Contention says nothing about which identity was meant, and a
             // caller can retry it, so it must not become "no account matches".
             Err(error) if error.is_credential_lock_error() => return Err(error),
             Err(error) => {
-                if cli.verbose {
+                if verbose {
                     eprintln!(
                         "[verbose] could not inspect authenticated account {}: {}",
                         sanitize(&account.email),
@@ -3224,8 +3493,11 @@ async fn resolve_account_identifier(
                 matches.push(account.clone());
             }
             Ok(_) => {}
+            // A 401 makes the client reload the stored token, which can meet
+            // the same contention as opening it.
+            Err(error) if error.is_credential_lock_error() => return Err(error),
             Err(error) => {
-                if cli.verbose {
+                if verbose {
                     eprintln!(
                         "[verbose] could not read identity for authenticated account {}: {}",
                         sanitize(&account.email),
@@ -3361,13 +3633,23 @@ fn list_properties(list: &UserList) -> Result<Vec<&'static str>> {
     } else {
         PROFILE_FIELDS.to_vec()
     };
-    if !properties.contains(&"id") {
-        properties.insert(0, "id");
-    }
+    // Always first, wherever its group puts it, so a script can count on it.
+    properties.retain(|property| *property != "id");
+    properties.insert(0, "id");
     if list.sign_in_activity && !properties.contains(&"signInActivity") {
         properties.extend_from_slice(SIGN_IN_ACTIVITY_GROUP.properties);
     }
     Ok(properties)
+}
+
+/// The columns of a deep `user list --plain` export: the requested
+/// attributes in order, then the manager when it was asked for.
+fn list_columns(list: &UserList) -> Result<Vec<&'static str>> {
+    let mut columns = list_properties(list)?;
+    if list.manager {
+        columns.push("manager");
+    }
+    Ok(columns)
 }
 
 /// A refusal the sign-in-activity read can recover from by dropping that
@@ -3400,8 +3682,12 @@ fn write_sign_in_activity(
     output: &OutputOptions,
     key: &str,
     record: &BTreeMap<String, Value>,
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
 ) -> Result<()> {
+    // Whole seconds in UTC, such as 2026-08-31T01:01:01Z.
+    let observed = Timestamp::from_second(observed_at.as_second())
+        .map_err(|error| EntraError::message(format!("reading the clock: {error}")))?
+        .to_string();
     let activity = record.get("signInActivity").cloned().unwrap_or(Value::Null);
     let activity_object = activity.as_object();
     let mut ages = serde_json::Map::new();
@@ -3446,10 +3732,7 @@ fn write_sign_in_activity(
                 result.insert(field.into(), value.clone());
             }
         }
-        result.insert(
-            "observedAt".into(),
-            Value::String(observed_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
-        );
+        result.insert("observedAt".into(), Value::String(observed));
         result.insert("signInActivity".into(), activity);
         result.insert("signInActivityAge".into(), Value::Object(ages));
         return write_pretty_json(&mut writer, &output.json_value(&Value::Object(result), 1)?);
@@ -3462,18 +3745,16 @@ fn write_sign_in_activity(
             .filter(|value| !value.is_empty())
             .unwrap_or(key);
         writeln!(writer, "Sign-in activity for {}", sanitize(identity))?;
-        writeln!(
-            writer,
-            "Observed at: {}\n",
-            observed_at.to_rfc3339_opts(SecondsFormat::Secs, true)
-        )?;
+        writeln!(writer, "Observed at: {observed}\n")?;
     }
     if rows.is_empty() {
-        writeln!(
-            writer,
-            "No sign-in activity is recorded for {}.",
-            sanitize(key)
-        )?;
+        if output.format == OutputFormat::Table {
+            writeln!(
+                writer,
+                "No sign-in activity is recorded for {}.",
+                sanitize(key)
+            )?;
+        }
         return Ok(());
     }
     write_rows(&mut writer, output, columns::SIGN_IN_ACTIVITY, &rows)
@@ -3485,9 +3766,9 @@ struct SignInAge {
     human: String,
 }
 
-fn sign_in_age(raw: &str, observed_at: DateTime<Utc>) -> Option<SignInAge> {
-    let timestamp = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
-    let seconds = observed_at.signed_duration_since(timestamp).num_seconds();
+fn sign_in_age(raw: &str, observed_at: Timestamp) -> Option<SignInAge> {
+    let timestamp: Timestamp = raw.parse().ok()?;
+    let seconds = observed_at.duration_since(timestamp).as_secs();
     Some(SignInAge {
         seconds,
         human: human_age(seconds),
@@ -3549,7 +3830,7 @@ fn json_requested(
 /// Whether the command is `audit query create`: its first three positional
 /// arguments, skipping flags and the values of global flags that take one.
 fn names_audit_query_create(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    const VALUED: &[&str] = &["--account", "--color", "--select", "--timeout"];
+    const VALUED: &[&str] = &["--account", "--select", "--timeout"];
     let mut positionals = Vec::new();
     let mut args = args.into_iter().skip(1);
     while let Some(arg) = args.next() {
@@ -3598,22 +3879,38 @@ fn write_command_error(json_mode: bool, error: &EntraError) {
 }
 
 fn write_deep_record(
+    mut writer: impl Write,
     output: &OutputOptions,
     key: &str,
+    properties: &[&str],
     record: &BTreeMap<String, Value>,
 ) -> Result<()> {
-    if matches!(output.format, OutputFormat::Json | OutputFormat::Plain) {
-        return write_pretty_json(io::stdout(), &serde_json::to_value(record)?);
+    match output.format {
+        OutputFormat::Json => write_pretty_json(writer, &serde_json::to_value(record)?),
+        // Every requested attribute has a line, empty when Graph sent
+        // nothing, so the lines do not depend on the person.
+        OutputFormat::Plain => write_plain_record(
+            writer,
+            properties
+                .iter()
+                .map(|property| (*property, record.get(*property).unwrap_or(&Value::Null))),
+        ),
+        OutputFormat::Table => {
+            writeln!(writer, "# {}", sanitize(key))?;
+            print_group(&mut writer, record, &SIGN_IN_ACTIVITY_GROUP)?;
+            for group in ATTRIBUTE_GROUPS {
+                print_group(&mut writer, record, group)?;
+            }
+            Ok(())
+        }
     }
-    println!("# {}", sanitize(key));
-    print_group(record, &SIGN_IN_ACTIVITY_GROUP);
-    for group in ATTRIBUTE_GROUPS {
-        print_group(record, group);
-    }
-    Ok(())
 }
 
-fn print_group(record: &BTreeMap<String, Value>, group: &AttributeGroup) {
+fn print_group(
+    writer: &mut impl Write,
+    record: &BTreeMap<String, Value>,
+    group: &AttributeGroup,
+) -> Result<()> {
     let lines: Vec<_> = group
         .properties
         .iter()
@@ -3625,12 +3922,13 @@ fn print_group(record: &BTreeMap<String, Value>, group: &AttributeGroup) {
         })
         .collect();
     if lines.is_empty() {
-        return;
+        return Ok(());
     }
-    println!("\n## {} — {}", group.name, group.description);
+    writeln!(writer, "\n## {} — {}", group.name, group.description)?;
     for line in lines {
-        println!("{line}");
+        writeln!(writer, "{line}")?;
     }
+    Ok(())
 }
 
 fn is_empty_value(value: &Value) -> bool {
@@ -3741,6 +4039,7 @@ mod tests {
             tenant_id: "00000000-0000-4000-8000-000000000001".into(),
             client_id: "00000000-0000-4000-8000-000000000002".into(),
             login_time: "2026-08-31T00:00:00Z".into(),
+            object_id: String::new(),
         }
     }
 
@@ -4279,7 +4578,7 @@ mod tests {
             "identitty",
         ])
         .unwrap();
-        let error = validate_command(&cli.command, false).unwrap_err();
+        let error = validate_command(&cli.command, false, false).unwrap_err();
         assert!(error.to_string().contains("available"));
     }
 
@@ -4517,6 +4816,7 @@ mod tests {
             results_only,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         }
     }
 
@@ -4555,15 +4855,18 @@ mod tests {
             &["--manager"],
         ] {
             let cli = Cli::try_parse_from(["entra", "user", "list"].iter().chain(flags)).unwrap();
-            let error = validate_command(&cli.command, false).unwrap_err();
+            let error = validate_command(&cli.command, false, false).unwrap_err();
             assert!(error.to_string().contains("add --json"), "{flags:?}");
-            assert!(validate_command(&cli.command, true).is_ok(), "{flags:?}");
+            assert!(
+                validate_command(&cli.command, true, false).is_ok(),
+                "{flags:?}"
+            );
         }
         let summary = Cli::try_parse_from(["entra", "user", "list"]).unwrap();
-        assert!(validate_command(&summary.command, false).is_ok());
+        assert!(validate_command(&summary.command, false, false).is_ok());
         let misspelled =
             Cli::try_parse_from(["entra", "user", "list", "--group", "identitty"]).unwrap();
-        assert!(validate_command(&misspelled.command, true)
+        assert!(validate_command(&misspelled.command, true, false)
             .unwrap_err()
             .to_string()
             .contains("available"));
@@ -4633,6 +4936,7 @@ mod tests {
         let output = OutputOptions {
             wrap_untrusted: true,
             lookup: None,
+            account: None,
             ..json_output(false)
         };
         let mut written = Vec::new();
@@ -5343,7 +5647,7 @@ mod tests {
             );
         }
         let table = Cli::try_parse_from(["entra", "user", "list", "--disabled-manager"]).unwrap();
-        assert!(validate_command(&table.command, false).is_ok());
+        assert!(validate_command(&table.command, false, false).is_ok());
     }
 
     #[test]
@@ -5444,15 +5748,14 @@ mod tests {
                 }),
             ),
         ]);
-        let observed_at = DateTime::parse_from_rfc3339("2026-08-31T01:01:01Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let observed_at = "2026-08-31T01:01:01Z".parse::<Timestamp>().unwrap();
         let options = OutputOptions {
             format: OutputFormat::Table,
             select: String::new(),
             results_only: false,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         };
         let mut output = Vec::new();
         write_sign_in_activity(
@@ -5479,15 +5782,14 @@ mod tests {
                 "lastSignInRequestId": "request-id"
             }),
         )]);
-        let observed_at = DateTime::parse_from_rfc3339("2026-08-31T00:01:30Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let observed_at = "2026-08-31T00:01:30Z".parse::<Timestamp>().unwrap();
         let options = OutputOptions {
             format: OutputFormat::Json,
             select: String::new(),
             results_only: false,
             wrap_untrusted: false,
             lookup: None,
+            account: None,
         };
         let mut output = Vec::new();
         write_sign_in_activity(
@@ -5710,23 +6012,26 @@ mod tests {
         for command in ["get", "manager", "reports", "chain", "groups"] {
             for key in ["", "   "] {
                 let cli = Cli::try_parse_from(["entra", "user", command, key]).unwrap();
-                let error = validate_command(&cli.command, false).unwrap_err();
+                let error = validate_command(&cli.command, false, false).unwrap_err();
                 assert!(error.to_string().contains("empty"), "{command} {key:?}");
             }
         }
         let cli = Cli::try_parse_from(["entra", "user", "manager", "Smith"]).unwrap();
-        assert!(validate_command(&cli.command, false).is_ok());
+        assert!(validate_command(&cli.command, false, false).is_ok());
     }
 
     #[test]
     fn licence_arguments_are_validated_before_authentication() {
         for sku in ["", "   ", "\u{200b}", "é", "bad\u{7}name"] {
             let cli = Cli::try_parse_from(["entra", "licences", "holders", "--sku", sku]).unwrap();
-            assert!(validate_command(&cli.command, false).is_err(), "{sku:?}");
+            assert!(
+                validate_command(&cli.command, false, false).is_err(),
+                "{sku:?}"
+            );
         }
         let long = "x".repeat(300);
         let cli = Cli::try_parse_from(["entra", "licences", "holders", "--sku", &long]).unwrap();
-        assert!(validate_command(&cli.command, false).is_err());
+        assert!(validate_command(&cli.command, false, false).is_err());
         assert!(Cli::try_parse_from(["entra", "licenses", "list"]).is_ok());
         assert!(Cli::try_parse_from(["entra", "licences", "holders"]).is_err());
     }
@@ -5978,6 +6283,7 @@ mod tests {
         let options = OutputOptions {
             wrap_untrusted: true,
             lookup: None,
+            account: None,
             ..json_output(true)
         };
         let mut written = Vec::new();
@@ -6888,6 +7194,7 @@ mod tests {
             tenant_id: "00000000-0000-4000-8000-000000000091".into(),
             client_id: "00000000-0000-4000-8000-000000000092".into(),
             login_time: "2026-11-07T12:00:00Z".into(),
+            object_id: String::new(),
         };
         let output = OutputOptions {
             wrap_untrusted: true,
@@ -6924,6 +7231,7 @@ mod tests {
             tenant_id: "00000000-0000-4000-8000-000000000091".into(),
             client_id: "00000000-0000-4000-8000-000000000092".into(),
             login_time: "2026-11-07T12:00:00Z".into(),
+            object_id: String::new(),
         };
         for (wrap_untrusted, results_only) in
             [(false, false), (false, true), (true, false), (true, true)]
@@ -6960,5 +7268,825 @@ mod tests {
             );
             assert_eq!(value.get("count").is_some(), !results_only);
         }
+    }
+
+    const DIRECTORY_A: &str = "00000000-0000-4000-8000-0000000000b1";
+    const DIRECTORY_B: &str = "00000000-0000-4000-8000-0000000000b2";
+
+    #[tokio::test]
+    async fn deep_list_plain_is_one_row_per_person_in_column_order() {
+        let (_server, graph) = listing_server(json!({
+            "value": [
+                {"id": "one", "displayName": "Al\tSmith", "otherMails": ["a@example.test"]},
+                {"id": "two", "displayName": "Bo", "manager": {"id": "boss", "@odata.type": "x"}}
+            ]
+        }))
+        .await;
+        let list = user_list(&["--group", "addresses", "--manager"]);
+        assert_eq!(
+            list_columns(&list).unwrap(),
+            [
+                "id",
+                "mail",
+                "otherMails",
+                "proxyAddresses",
+                "imAddresses",
+                "businessPhones",
+                "mobilePhone",
+                "faxNumber",
+                "manager"
+            ]
+        );
+
+        let mut written = Vec::new();
+        run_user_list(&mut written, &plain_output(), &graph, &list)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "one\t\t[\"a@example.test\"]\t\t\t\t\t\t\ntwo\t\t\t\t\t\t\t\t{\"id\":\"boss\"}\n"
+        );
+
+        let selected = OutputOptions {
+            select: "manager,ID".into(),
+            ..plain_output()
+        };
+        let mut written = Vec::new();
+        run_user_list(&mut written, &selected, &graph, &list)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "\tone\n{\"id\":\"boss\"}\ttwo\n"
+        );
+    }
+
+    #[test]
+    fn a_deep_list_needs_json_or_plain_and_names_why() {
+        let cli = Cli::try_parse_from(["entra", "user", "list", "--manager"]).unwrap();
+        let error = validate_command(&cli.command, false, false).unwrap_err();
+        assert!(error.to_string().contains("too many columns"), "{error}");
+        assert!(validate_command(&cli.command, false, true).is_ok());
+        assert!(validate_command(&cli.command, true, false).is_ok());
+    }
+
+    #[test]
+    fn a_deep_record_in_plain_has_a_line_for_every_requested_attribute() {
+        let record: BTreeMap<String, Value> = [
+            ("id".to_owned(), json!("one")),
+            ("otherMails".to_owned(), json!(["a@example.test"])),
+            ("accountEnabled".to_owned(), json!(true)),
+            ("unrequested".to_owned(), json!("left out")),
+        ]
+        .into();
+        let mut written = Vec::new();
+        write_deep_record(
+            &mut written,
+            &plain_output(),
+            "someone@example.test",
+            &["id", "mail", "otherMails", "accountEnabled"],
+            &record,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "id\tone\nmail\t\notherMails\t[\"a@example.test\"]\naccountEnabled\ttrue\n"
+        );
+    }
+
+    #[test]
+    fn a_summary_record_in_plain_uses_the_json_field_names() {
+        let user: User = serde_json::from_value(json!({
+            "@odata.context": "https://graph.example.test/$metadata",
+            "id": "one",
+            "displayName": "Al Smith",
+            "mail": "al@example.test",
+            "userPrincipalName": "al@example.test",
+            "accountEnabled": false,
+            "proxyAddresses": ["SMTP:al@example.test"]
+        }))
+        .unwrap();
+        let mut written = Vec::new();
+        write_plain_object(&mut written, &user).unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "accountEnabled\tfalse\ndisplayName\tAl Smith\nid\tone\nmail\tal@example.test\nproxyAddresses\t[\"SMTP:al@example.test\"]\nuserPrincipalName\tal@example.test\n"
+        );
+    }
+
+    #[test]
+    fn version_in_plain_is_a_record() {
+        let mut written = Vec::new();
+        write_version(&mut written, &plain_output()).unwrap();
+        let text = String::from_utf8(written).unwrap();
+        let fields: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split('\t').next())
+            .collect();
+        assert_eq!(fields, ["version", "commit", "built"]);
+        assert!(text.starts_with(concat!("version\t", env!("CARGO_PKG_VERSION"), "\n")));
+    }
+
+    #[test]
+    fn saved_tenants_decide_a_fallback_only_when_both_are_specific() {
+        const TENANT_A: &str = "00000000-0000-4000-8000-0000000000b1";
+        const TENANT_B: &str = "00000000-0000-4000-8000-0000000000b2";
+        let in_tenant = |email: &str, tenant: &str| AccountInfo {
+            tenant_id: tenant.into(),
+            ..account(email)
+        };
+        let config = Config::default();
+        let a = in_tenant("a@example.test", TENANT_A);
+        assert_eq!(
+            saved_tenants_match(
+                &config,
+                &a,
+                &in_tenant("b@example.test", &TENANT_A.to_uppercase())
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            saved_tenants_match(&config, &a, &in_tenant("b@example.test", TENANT_B)),
+            Some(false)
+        );
+        for vague in ["common", "organizations", ""] {
+            assert_eq!(
+                saved_tenants_match(&config, &a, &in_tenant("b@example.test", vague)),
+                None,
+                "{vague:?}"
+            );
+        }
+        // The configuration fills in for an account file with no tenant,
+        // but when the two disagree neither is believed.
+        let mut config = Config::default();
+        config.clients.insert(
+            "B@example.test".into(),
+            ClientConfig {
+                client_id: String::new(),
+                tenant_id: TENANT_A.into(),
+            },
+        );
+        assert_eq!(
+            saved_tenants_match(&config, &a, &in_tenant("b@example.test", "")),
+            Some(true)
+        );
+        assert_eq!(
+            saved_tenants_match(&config, &a, &in_tenant("b@example.test", TENANT_B)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_answering_account_is_recorded_in_the_envelope_only_after_a_fallback() {
+        let user = User::default();
+        let value = json_output(false).user_json_value(&user).unwrap();
+        assert!(value.get("account").is_none());
+        let answered = OutputOptions {
+            account: Some("admin@example.test".into()),
+            ..json_output(false)
+        };
+        let value = answered.user_json_value(&user).unwrap();
+        assert_eq!(value["account"], "admin@example.test");
+        assert_eq!(
+            answered.users_json_value(&[user]).unwrap()["account"],
+            "admin@example.test"
+        );
+    }
+
+    /// One mock Graph that tells the accounts apart by their access token,
+    /// which here is the account's address.
+    struct Directory {
+        server: wiremock::MockServer,
+        opened: std::sync::Mutex<Vec<String>>,
+        unusable: Vec<&'static str>,
+    }
+
+    impl Directory {
+        async fn new(unusable: &[&'static str]) -> Self {
+            Self {
+                server: wiremock::MockServer::start().await,
+                opened: std::sync::Mutex::new(Vec::new()),
+                unusable: unusable.to_vec(),
+            }
+        }
+
+        async fn answers(&self, account: &str, route: &str, status: u16, body: Value) {
+            use wiremock::matchers::{header, method, path};
+            wiremock::Mock::given(method("GET"))
+                .and(path(format!("/v1.0/{route}")))
+                .and(header("authorization", format!("Bearer {account}")))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+                .mount(&self.server)
+                .await;
+        }
+
+        async fn refuses(&self, account: &str) {
+            let denied = json!({"error": {"code": "Authorization_RequestDenied", "message": "no"}});
+            self.answers(account, "users/someone@example.test", 403, denied)
+                .await;
+        }
+
+        async fn finds(&self, account: &str) {
+            let person = json!({
+                "id": "00000000-0000-4000-8000-0000000000e1",
+                "displayName": "Some One",
+                "userPrincipalName": "someone@example.test"
+            });
+            self.answers(account, "users/someone@example.test", 200, person)
+                .await;
+        }
+
+        async fn is_in(&self, account: &str, directory: &str) {
+            self.answers(
+                account,
+                "organization",
+                200,
+                json!({"value": [{"id": directory}]}),
+            )
+            .await;
+        }
+
+        /// Runs `user get someone@example.test` over the accounts, first one
+        /// first, and returns the outcome with the accounts that were opened.
+        async fn run(&self, accounts: &[AccountInfo]) -> (Result<()>, Vec<String>) {
+            self.run_command(&["entra", "user", "get", "someone@example.test"], accounts)
+                .await
+        }
+
+        /// Runs a `user` or `group` command line over the accounts.
+        async fn run_command(
+            &self,
+            line: &[&str],
+            accounts: &[AccountInfo],
+        ) -> (Result<()>, Vec<String>) {
+            let command = match Cli::try_parse_from(line).unwrap().command {
+                Command::User(args) => DirectoryCommand::User(args.command),
+                Command::Group(args) => DirectoryCommand::Group(args.command),
+                _ => unreachable!(),
+            };
+            let outcome = run_directory_with_fallback(
+                &json_output(false),
+                &Config::default(),
+                accounts,
+                command,
+                &|account| {
+                    Box::pin(async move {
+                        self.opened.lock().unwrap().push(account.email.clone());
+                        if self.unusable.contains(&account.email.as_str()) {
+                            return Err(EntraError::message("no stored credential exists"));
+                        }
+                        Ok(
+                            GraphClient::new(&account.email, Duration::from_secs(2), false)?
+                                .with_base_url(
+                                    reqwest::Url::parse(&format!("{}/v1.0/", self.server.uri()))
+                                        .unwrap(),
+                                ),
+                        )
+                    })
+                },
+            )
+            .await;
+            (outcome, self.opened.lock().unwrap().clone())
+        }
+    }
+
+    fn account_in(email: &str, tenant: &str) -> AccountInfo {
+        AccountInfo {
+            tenant_id: tenant.into(),
+            ..account(email)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_falls_back_past_another_directory_to_an_account_in_the_same_one() {
+        let directory = Directory::new(&[]).await;
+        directory.refuses("a@example.test").await;
+        directory.finds("b@example.test").await;
+        directory.finds("c@example.test").await;
+        let accounts = [
+            account_in("a@example.test", DIRECTORY_A),
+            account_in("b@example.test", DIRECTORY_B),
+            account_in("c@example.test", DIRECTORY_A),
+        ];
+        let (outcome, opened) = directory.run(&accounts).await;
+        outcome.unwrap();
+        // The account in the other directory could have answered and was
+        // never even opened.
+        assert_eq!(opened, ["a@example.test", "c@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn a_group_command_falls_back_by_the_same_rule() {
+        const GROUP: &str = "00000000-0000-4000-8000-0000000000f1";
+        let route = format!("groups/{GROUP}");
+        let directory = Directory::new(&[]).await;
+        let denied = json!({"error": {"code": "Authorization_RequestDenied", "message": "no"}});
+        directory
+            .answers("a@example.test", &route, 403, denied)
+            .await;
+        for account in ["b@example.test", "c@example.test"] {
+            let group = json!({"id": GROUP, "displayName": "Example Group"});
+            directory.answers(account, &route, 200, group).await;
+        }
+        let accounts = [
+            account_in("a@example.test", DIRECTORY_A),
+            account_in("b@example.test", DIRECTORY_B),
+            account_in("c@example.test", DIRECTORY_A),
+        ];
+        let (outcome, opened) = directory
+            .run_command(&["entra", "group", "get", GROUP], &accounts)
+            .await;
+        outcome.unwrap();
+        assert_eq!(opened, ["a@example.test", "c@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn an_account_that_cannot_be_opened_does_not_stop_a_later_one() {
+        let directory = Directory::new(&["b@example.test"]).await;
+        directory.refuses("a@example.test").await;
+        directory.finds("c@example.test").await;
+        let accounts =
+            ["a", "b", "c"].map(|name| account_in(&format!("{name}@example.test"), DIRECTORY_A));
+        let (outcome, opened) = directory.run(&accounts).await;
+        outcome.unwrap();
+        assert_eq!(opened.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn accounts_saved_against_common_are_compared_by_their_directory_ids() {
+        let directory = Directory::new(&[]).await;
+        directory.refuses("a@example.test").await;
+        directory.is_in("a@example.test", DIRECTORY_A).await;
+        // In another directory, in one that cannot be read, and in the same.
+        directory.is_in("b@example.test", DIRECTORY_B).await;
+        directory.finds("b@example.test").await;
+        directory.finds("c@example.test").await;
+        directory
+            .is_in("d@example.test", &DIRECTORY_A.to_uppercase())
+            .await;
+        directory.refuses("d@example.test").await;
+        let accounts =
+            ["a", "b", "c", "d"].map(|name| account_in(&format!("{name}@example.test"), "common"));
+        let (outcome, _) = directory.run(&accounts).await;
+        let error = outcome.unwrap_err();
+        assert!(error.is_authorization_failure());
+        let message = error.to_string();
+        assert!(
+            message.contains("tried a@example.test, d@example.test"),
+            "{message}"
+        );
+        assert!(
+            message.contains("b@example.test (it is signed in to another directory)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("c@example.test (its directory could not be confirmed"),
+            "{message}"
+        );
+        // Neither skipped account was asked about the person.
+        let asked: Vec<_> = directory
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().contains("/users/"))
+            .map(|request| {
+                request.headers["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(asked, ["Bearer a@example.test", "Bearer d@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn without_the_default_accounts_directory_no_other_account_is_opened() {
+        let directory = Directory::new(&[]).await;
+        directory.refuses("a@example.test").await;
+        directory.finds("b@example.test").await;
+        let accounts = ["a", "b"].map(|name| account_in(&format!("{name}@example.test"), "common"));
+        let (outcome, opened) = directory.run(&accounts).await;
+        assert!(outcome.unwrap_err().is_authorization_failure());
+        assert_eq!(opened, ["a@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn an_error_that_is_not_a_refusal_never_changes_account() {
+        let directory = Directory::new(&[]).await;
+        let broken = json!({"error": {"code": "ServiceUnavailable", "message": "later"}});
+        directory
+            .answers("a@example.test", "users/someone@example.test", 400, broken)
+            .await;
+        directory.finds("b@example.test").await;
+        let accounts =
+            ["a", "b"].map(|name| account_in(&format!("{name}@example.test"), DIRECTORY_A));
+        let (outcome, opened) = directory.run(&accounts).await;
+        assert!(outcome.is_err());
+        assert_eq!(opened, ["a@example.test"]);
+    }
+
+    #[test]
+    fn a_deep_list_always_leads_with_the_object_id() {
+        let first = ATTRIBUTE_GROUPS[0].name;
+        for groups in [
+            vec![first],
+            vec!["identity"],
+            vec!["identity", first, "identity"],
+        ] {
+            let mut args = vec!["entra", "user", "list", "--plain"];
+            for group in &groups {
+                args.extend(["--group", group]);
+            }
+            let cli = Cli::try_parse_from(&args).unwrap();
+            let Command::User(UserArgs {
+                command: UserCommand::List(list),
+            }) = cli.command
+            else {
+                unreachable!()
+            };
+            let columns = list_columns(&list).unwrap();
+            assert_eq!(columns[0], "id", "{groups:?}");
+            assert_eq!(
+                columns.iter().filter(|column| **column == "id").count(),
+                1,
+                "{groups:?}"
+            );
+        }
+    }
+
+    fn graph_as(server: &wiremock::MockServer, token: &str) -> Result<GraphClient> {
+        Ok(GraphClient::new(token, Duration::from_secs(2), false)?
+            .with_base_url(reqwest::Url::parse(&format!("{}/v1.0/", server.uri())).unwrap()))
+    }
+
+    /// Resolves `--account requested` over stored accounts whose `/me`
+    /// profiles the mock serves, each account's token being its address.
+    async fn resolve_alias(
+        server: &wiremock::MockServer,
+        accounts: &[AccountInfo],
+        requested: &str,
+        failing: Option<fn() -> EntraError>,
+    ) -> Result<AccountInfo> {
+        resolve_account_among(accounts, requested, false, &|account| {
+            Box::pin(async move {
+                match failing {
+                    Some(failure) if account.email.starts_with("locked") => Err(failure()),
+                    _ => graph_as(server, &account.email),
+                }
+            })
+        })
+        .await
+    }
+
+    async fn mount_profile(server: &wiremock::MockServer, account: &str, status: u16, body: Value) {
+        use wiremock::matchers::{header, method, path};
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1.0/me"))
+            .and(header("authorization", format!("Bearer {account}")))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_alias_selects_the_one_account_whose_own_profile_carries_it() {
+        let server = wiremock::MockServer::start().await;
+        mount_profile(
+            &server,
+            "jane@example.test",
+            200,
+            json!({
+                "mail": "jane@example.test",
+                "displayName": "Admin",
+                "userPrincipalName": "jane@login.example.test",
+                "proxyAddresses": ["smtp:j.doe@example.test"]
+            }),
+        )
+        .await;
+        mount_profile(
+            &server,
+            "admin@example.test",
+            200,
+            json!({
+                "mail": "admin@example.test",
+                "displayName": "jane@login.example.test",
+                "userPrincipalName": "admin@login.example.test"
+            }),
+        )
+        .await;
+        let accounts = [account("jane@example.test"), account("admin@example.test")];
+        let resolve = |requested: &'static str| resolve_alias(&server, &accounts, requested, None);
+
+        // The stored name needs no request at all.
+        assert_eq!(
+            resolve(" JANE@example.test ").await.unwrap().email,
+            "jane@example.test"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        for alias in ["jane@LOGIN.example.test", "j.doe@example.test"] {
+            assert_eq!(resolve(alias).await.unwrap().email, "jane@example.test");
+        }
+        // A display name never selects an account, and an unknown address
+        // lists what is stored.
+        let error = resolve("Admin").await.unwrap_err().to_string();
+        assert!(
+            error.contains("Stored accounts: jane@example.test, admin@example.test"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_alias_two_accounts_carry_is_refused_and_an_unreadable_one_is_named() {
+        let server = wiremock::MockServer::start().await;
+        let shared = json!({"mail": "shared@example.test", "userPrincipalName": "x@example.test"});
+        mount_profile(&server, "a@example.test", 200, shared.clone()).await;
+        mount_profile(&server, "b@example.test", 200, shared).await;
+        mount_profile(&server, "c@example.test", 503, json!({})).await;
+        let accounts = ["a", "b", "c"].map(|name| account(&format!("{name}@example.test")));
+
+        let error = resolve_alias(&server, &accounts, "shared@example.test", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("a@example.test, b@example.test"), "{error}");
+
+        let error = resolve_alias(&server, &accounts[2..], "other@example.test", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Could not inspect: c@example.test"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_credential_store_is_reported_as_itself_not_as_no_match() {
+        let server = wiremock::MockServer::start().await;
+        let accounts = [account("locked@example.test")];
+        let busy = || EntraError::CredentialLockBusy {
+            path: "credentials.lock".into(),
+            seconds: 5,
+        };
+        let error = resolve_alias(&server, &accounts, "other@example.test", Some(busy))
+            .await
+            .unwrap_err();
+        assert!(error.is_credential_lock_error(), "{error}");
+    }
+
+    /// A mock tenant that completes a device-code sign-in as one person.
+    async fn sign_in(
+        store: Arc<crate::secrets::test_support::MemoryStore>,
+        tenant: &str,
+        access_token: &str,
+        profile: Value,
+    ) -> Result<AccountInfo> {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(path(format!("/{tenant}/oauth2/v2.0/devicecode")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "device_code": "device",
+                "user_code": "ABCD",
+                "verification_uri": "https://login.example.test/device",
+                "interval": 1
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(path(format!("/{tenant}/oauth2/v2.0/token")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": access_token,
+                "refresh_token": format!("refresh-{access_token}"),
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1.0/me"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(profile))
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        Authenticator::new(store, "00000000-0000-4000-8000-000000000002", tenant)?
+            .with_endpoints(base.clone(), base.join("v1.0/me").unwrap())
+            .login_device_code(&["User.Read".to_owned()], false)
+            .await
+    }
+
+    const HOME_OBJECT: &str = "00000000-0000-4000-8000-0000000000a1";
+    const GUEST_OBJECT: &str = "00000000-0000-4000-8000-0000000000a2";
+    const GUEST_NAME: &str = "jane_example.test#ext#@other.example.test";
+
+    fn home_profile() -> Value {
+        json!({
+            "id": HOME_OBJECT,
+            "mail": "Jane@example.test",
+            "userPrincipalName": "jane@example.test",
+            "displayName": "Jane"
+        })
+    }
+
+    fn guest_profile() -> Value {
+        json!({
+            "id": GUEST_OBJECT,
+            "mail": "jane@example.test",
+            "userPrincipalName": "jane_example.test#EXT#@other.example.test",
+            "displayName": "Jane (guest)"
+        })
+    }
+
+    fn stored_access_token(
+        store: &crate::secrets::test_support::MemoryStore,
+        account: &str,
+    ) -> Option<String> {
+        let raw = crate::secrets::get_value(store, &crate::secrets::token_key(account)).ok()?;
+        Some(
+            serde_json::from_str::<Value>(&raw).unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_guest_sign_in_is_stored_beside_the_home_account_not_over_it() {
+        let _config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+
+        let home = sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+            .await
+            .unwrap();
+        assert_eq!(home.email, "jane@example.test");
+        assert_eq!(home.object_id, HOME_OBJECT);
+        assert_eq!(home.tenant_id, DIRECTORY_A);
+
+        let guest = sign_in(store.clone(), DIRECTORY_B, "guest-access", guest_profile())
+            .await
+            .unwrap();
+        assert_eq!(guest.email, GUEST_NAME);
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-access")
+        );
+        assert_eq!(
+            stored_access_token(&store, GUEST_NAME).as_deref(),
+            Some("guest-access")
+        );
+        let stored = crate::auth::list_accounts().unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(saved_tenants_match(&Config::default(), &stored[0], &stored[1]) == Some(false));
+
+        // Signing in again as the home account replaces its own token only.
+        sign_in(store.clone(), DIRECTORY_A, "home-again", home_profile())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-again")
+        );
+        assert_eq!(crate::auth::list_accounts().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_with_no_free_name_is_refused_and_stores_nothing() {
+        let _config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+        // The guest signs in first and takes the home address as its name
+        // only when it has no other: here its sign-in name is that address.
+        let mut first = guest_profile();
+        first["userPrincipalName"] = json!("jane@example.test");
+        sign_in(store.clone(), DIRECTORY_B, "guest-access", first)
+            .await
+            .unwrap();
+
+        // Compared as a whole: Windows stores one credential under several keys.
+        let sorted_keys = || {
+            let mut keys = store.keys();
+            keys.sort();
+            keys
+        };
+        let before = sorted_keys();
+
+        let error = sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("entra auth logout jane@example.test"),
+            "{error}"
+        );
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("guest-access")
+        );
+        assert_eq!(sorted_keys(), before);
+        assert_eq!(crate::auth::list_accounts().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_account_file_that_cannot_be_decoded_stops_a_sign_in_under_its_name() {
+        let config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+        sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+            .await
+            .unwrap();
+        let file = config
+            .directory
+            .path()
+            .join("accounts")
+            .join("jane@example.test.json");
+        std::fs::write(&file, b"{ not json").unwrap();
+
+        // The guest carries the same mail. With the file unreadable nothing
+        // says whose name it is, so the home token must not be replaced.
+        let error = sign_in(store.clone(), DIRECTORY_B, "guest-access", guest_profile())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot be read"), "{error}");
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-access")
+        );
+    }
+
+    /// Makes the accounts directory one that can be read but not written,
+    /// so a sign-in finds no account there and then fails to save one.
+    /// Windows has no such mode, so there a file stands where the directory
+    /// should be, which a read reports as nothing found.
+    fn unwritable_accounts(config: &ConfigDir) -> impl Drop {
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // Read on every platform, so the field is used on Windows too.
+                let _path = &self.0;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+        let accounts = config.directory.path().join("accounts");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_dir(&accounts).unwrap();
+            std::fs::write(&accounts, b"not a directory").unwrap();
+        }
+        Restore(accounts)
+    }
+
+    #[tokio::test]
+    async fn a_first_sign_in_that_cannot_save_its_account_leaves_no_token() {
+        let config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+        // Nothing can be saved where the accounts directory should be.
+        let _unwritable = unwritable_accounts(&config);
+
+        assert!(
+            sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+                .await
+                .is_err()
+        );
+        // The token was stored and then removed, not merely never written.
+        assert!(store.locks() > 0);
+        assert!(store.keys().is_empty(), "{:?}", store.keys());
+    }
+
+    #[tokio::test]
+    async fn a_failed_sign_in_for_a_token_another_config_directory_uses_keeps_it() {
+        let config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+        // The credential store is shared by every configuration directory:
+        // this token was stored by a sign-in under another one.
+        crate::secrets::store_value(
+            store.as_ref(),
+            &crate::secrets::token_key("jane@example.test"),
+            r#"{"access_token":"working","refresh_token":"kept"}"#,
+        )
+        .unwrap();
+        let _unwritable = unwritable_accounts(&config);
+
+        assert!(
+            sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+                .await
+                .is_err()
+        );
+        // The sign-in got as far as replacing the token, and the failed
+        // save did not then remove it.
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-access")
+        );
     }
 }
