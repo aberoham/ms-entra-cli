@@ -1069,12 +1069,11 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_AUDIT_CLIENT_ID` | `auth login --audit-client-id` | Read by `auth login --audit` only; ignored by everyday sign-ins |
 | `ENTRA_ACCOUNT` | `--account` | Selects stored identity (or saved registration at `auth login`); also read by `create-entra-app.sh` |
 | `ENTRA_JSON` | `--json` | Boolean (`true` or `false`) |
-| `ENTRA_PLAIN` | `--plain` | Tab-separated or plain output |
+| `ENTRA_PLAIN` | `--plain` | Tab-separated output with no header row: rows for a list, `field<TAB>value` lines for a single record |
 | `ENTRA_SELECT` | `--select` | Comma-separated table or `--plain` column names |
 | `ENTRA_RESULTS_ONLY` | `--results-only` | Omit the `{results, count}` JSON envelope |
 | `ENTRA_TIMEOUT` | `--timeout` | Per-request timeout in seconds for command Graph requests (`0` means `60`, max `600`); OAuth requests and the sign-in `/me` request use a fixed 30-second timeout |
 | `ENTRA_VERBOSE` | `--verbose` | Print request and authentication steps on standard error |
-| `ENTRA_COLOR` | `--color` | Accepts `auto`, `never` or `always`; output is not coloured |
 | `ENTRA_NO_WRITE` | `--no-write` | Refuses `audit query create`, the one command that creates anything in the tenant; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
 | `ENTRA_NO_INPUT` | `--no-input` | Rejects `auth login` and the `audit` commands, which ask for Touch ID, before they start; `auth refresh` stays available; does not suppress OS credential-store dialogs |
 | `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output, `audit records --jsonl` and `user get --jsonl`; deep records, several `user list` exports and `auth list` are not wrapped, as `entra --help` lists under `--wrap-untrusted` |

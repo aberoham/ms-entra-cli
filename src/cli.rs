@@ -36,11 +36,11 @@ use crate::model::{
     SubscribedSku, User,
 };
 use crate::output::{
-    columns, sanitize, sanitize_multiline, selected_indices, terminal_progress,
+    columns, plain_value, sanitize, sanitize_multiline, selected_indices, terminal_progress,
     write_company_counts, write_company_usage, write_copilot_summary, write_copilot_trend,
     write_copilot_usage, write_group_memberships, write_licence_holders, write_managed_users,
-    write_pretty_json, write_report_settings, write_rows, write_skus, write_users, OutputFormat,
-    OutputOptions,
+    write_plain_record, write_pretty_json, write_report_settings, write_rows, write_skus,
+    write_users, OutputFormat, OutputOptions,
 };
 use crate::policy::{run_policy, PolicyArgs};
 use crate::secrets::{CredentialLock, CredentialStore, KeyringStore};
@@ -81,7 +81,7 @@ there as \"lookup\", with \"setAside\" counting the matches set aside.";
 /// Long help for `--group`, which lists the valid attribute group names.
 const ATTRIBUTE_GROUP_LONG_HELP: &str = "\
 Attribute group to include. Repeat the option for several groups. Named \
-groups win over --all. On 'user list' it needs --json.
+groups win over --all. On 'user list' it needs --json or --plain.
 
 Groups: identity, addresses, organisation, location, account, credentials, \
 onpremises, signinactivity. signinactivity needs AuditLog.Read.All, a \
@@ -133,13 +133,16 @@ results alone"
         long,
         global = true,
         env = "ENTRA_PLAIN",
-        help = "Print lists as tab-separated values with no header row",
+        help = "Print tab-separated values with no header row, for scripts",
         long_help = "\
-Print lists and tables as tab-separated values with no header row, for \
-scripts. Single records keep their own form: the 'user get' summary prints \
-one 'Label: value' line per field, 'user get --all' and '--group' print JSON, \
-'auth list' prints rows, and the other auth commands and version print \
-sentences."
+Print tab-separated values with no header row, for scripts. A list prints \
+one row per item. A single record, such as 'user get', 'group get', \
+'auth status' or 'version', prints one 'field<TAB>value' line per field, \
+named as in --json. \
+A value that is a list or an object is printed as compact JSON; an empty \
+value is left empty. Tabs and line breaks inside a value become spaces. \
+Where the table would print a sentence, such as 'no manager recorded', \
+--plain prints nothing."
     )]
     plain: bool,
     #[arg(
@@ -170,16 +173,6 @@ stored address, and without it use the default or the only stored account."
     #[arg(
         long,
         global = true,
-        env = "ENTRA_COLOR",
-        default_value = "auto",
-        value_parser = ["auto", "never", "always"],
-        hide_short_help = true,
-        help = "Accepted for compatibility; output is not coloured"
-    )]
-    color: String,
-    #[arg(
-        long,
-        global = true,
         env = "ENTRA_SELECT",
         default_value = "",
         hide_default_value = true,
@@ -188,7 +181,9 @@ stored address, and without it use the default or the only stored account."
         long_help = "\
 Show only these columns of a table or --plain list, in this order, by their \
 header names, such as NAME,EMAIL or \"NAME,SIGN-IN NAME\". Case is ignored. \
-A name the output has no column for is an error that lists its columns.
+A name the output has no column for is an error that lists its columns. A \
+'user list' export with --plain takes attribute names, such as \
+userPrincipalName,manager.
 
 It has no effect on --json output, on the 'user chain' tree, on the \
 'user get' record and its --all or --group views, or on the 'group get' record. It does apply to the \
@@ -267,7 +262,7 @@ Look up people in the directory.
   groups            The groups they belong to
   search            People whose name or address starts with some text
   disabled-manager  People whose manager's account is disabled
-  list              Everyone in the directory, or a JSON export
+  list              Everyone in the directory, or a full export
 
 There is no command that walks the whole tree downwards. Use 'entra user list \
 --manager --json' to export everyone with their manager and build the tree \
@@ -729,9 +724,9 @@ company, office and account state. Every email alias is listed, with the \
 primary address marked.
 
 --all and --group show the unmapped Graph attributes of the chosen attribute \
-groups instead; --all means every group except signinactivity. With --json or \
---plain that record is printed as JSON without the {results, count} \
-envelope.
+groups instead; --all means every group except signinactivity. With --json \
+that record is printed without the {results, count} envelope. With --plain \
+it is one 'attribute<TAB>value' line per requested attribute.
 
 The summary record's --json output is wrapped in {\"results\": ..., \"count\": \
 ...}, so read a field as .results.mail, or add --results-only to drop the \
@@ -765,8 +760,8 @@ Examples:
 Show a person's direct manager, one level up. For the whole line up to the \
 top, use 'entra user chain'.
 
-When no manager is recorded, table and --plain output say so in a sentence, \
-and --json returns an empty list.",
+When no manager is recorded, table output says so in a sentence, --plain \
+prints nothing and --json returns an empty list.",
         after_help = "\
 Examples:
   entra user manager jane.doe@example.com
@@ -896,14 +891,20 @@ Examples:
     )]
     DisabledManager(DisabledManagerArgs),
     #[command(
-        about = "List everyone in the directory, or export them as JSON",
+        about = "List everyone in the directory, or export their full records",
         long_about = "\
 List everyone in the directory as a table of name, email, sign-in name, job \
 title and department.
 
---all, --group, --sign-in-activity and --manager produce a JSON export \
-instead and need --json. --manager adds each person's manager, which is the \
-way to build a full reporting tree.
+--all, --group, --sign-in-activity and --manager produce an export instead, \
+which has too many columns for a table and needs --json or --plain. --manager \
+adds each person's manager, which is the way to build a full reporting tree.
+
+With --plain the export is one row per person and one column per attribute: \
+the object id first, then the attributes of each group in the order the \
+groups are listed in 'entra user get --help', and the manager last, as \
+compact JSON. --select picks columns by attribute name, such as \
+id,userPrincipalName,manager.
 
 --disabled-manager lists only people whose manager's account is disabled, \
 the same as 'entra user disabled-manager'.",
@@ -1090,27 +1091,28 @@ impl ReportPeriod {
 struct UserList {
     #[arg(
         long,
-        help = "Include every attribute group except signinactivity (JSON only)"
+        help = "Include every attribute group except signinactivity (needs --json or --plain)"
     )]
     all: bool,
     #[arg(
         long = "group",
         value_name = "GROUP",
         action = clap::ArgAction::Append,
-        help = "Include only this attribute group (repeatable; JSON only; --help lists them)",
+        help = "Include only this attribute group (repeatable; needs --json or --plain; --help \
+lists them)",
         long_help = ATTRIBUTE_GROUP_LONG_HELP
     )]
     groups: Vec<String>,
     #[arg(
         long,
-        help = "Include sign-in activity (JSON only; needs AuditLog.Read.All, a supported \
-Entra role, and P1/P2)"
+        help = "Include sign-in activity (needs --json or --plain, AuditLog.Read.All, a \
+supported Entra role, and P1/P2)"
     )]
     sign_in_activity: bool,
     #[arg(
         long,
         help = "Include each person's manager: id, name, sign-in name and enabled state \
-(JSON only)"
+(needs --json or --plain)"
     )]
     manager: bool,
     #[arg(
@@ -1253,7 +1255,7 @@ pub async fn execute() -> i32 {
 }
 
 async fn run(mut cli: Cli) -> Result<()> {
-    validate_command(&cli.command, cli.json)?;
+    validate_command(&cli.command, cli.json, cli.plain)?;
     if let Command::User(UserArgs {
         command: UserCommand::Get(get),
     }) = &cli.command
@@ -1270,6 +1272,14 @@ async fn run(mut cli: Cli) -> Result<()> {
         if let Some(headers) = table_columns(&cli.command, cli.plain) {
             selected_indices(&cli.select, headers)?;
         }
+        if let Command::User(UserArgs {
+            command: UserCommand::List(list),
+        }) = &cli.command
+        {
+            if list.is_deep() {
+                selected_indices(&cli.select, &list_columns(list)?)?;
+            }
+        }
     }
     if cli.timeout == 0 {
         cli.timeout = 60;
@@ -1280,7 +1290,6 @@ async fn run(mut cli: Cli) -> Result<()> {
         );
         cli.timeout = 600;
     }
-    let _color_contract = &cli.color;
     let output = OutputOptions {
         format: if cli.json {
             OutputFormat::Json
@@ -1560,7 +1569,7 @@ async fn audit_graph_client(
     })
 }
 
-fn validate_command(command: &Command, json: bool) -> Result<()> {
+fn validate_command(command: &Command, json: bool, plain: bool) -> Result<()> {
     if let Command::Licences(LicencesArgs {
         command: LicencesCommand::Holders(holders),
     }) = command
@@ -1597,9 +1606,9 @@ fn validate_command(command: &Command, json: bool) -> Result<()> {
         }
         UserCommand::List(list) => {
             list_properties(list)?;
-            if list.is_deep() && !json {
+            if list.is_deep() && !json && !plain {
                 return Err(EntraError::message(
-                    "user list with --all, --group, --sign-in-activity or --manager writes JSON only; add --json",
+                    "user list with --all, --group, --sign-in-activity or --manager has too many columns for a table; add --json or --plain",
                 ));
             }
         }
@@ -1740,13 +1749,23 @@ async fn run_auth(
                 .refresh(&email, requested.as_deref(), cli.verbose)
                 .await
                 .map_err(|error| annotate_refresh_error(error, &email))?;
-            if output.format == OutputFormat::Json {
-                let result = json!({
-                    "account": email,
-                    "expiresAt": token.expires_at,
-                    "scope": token.scope,
-                });
-                return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?);
+            let result = json!({
+                "account": email,
+                "expiresAt": token.expires_at,
+                "scope": token.scope,
+            });
+            match output.format {
+                OutputFormat::Json => {
+                    return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?)
+                }
+                OutputFormat::Plain => {
+                    let fields = ["account", "expiresAt", "scope"];
+                    return write_plain_record(
+                        io::stdout(),
+                        fields.map(|field| (field, &result[field])),
+                    );
+                }
+                OutputFormat::Table => {}
             }
             println!("Refreshed token for {}", sanitize(&email));
             if !token.scope.is_empty() {
@@ -1859,13 +1878,20 @@ async fn run_logout(
             .save()
             .map_err(|error| error.context("saving config"))?;
     }
-    if output.format == OutputFormat::Json {
-        let result = json!({
-            "account": email,
-            "signedOut": !audit_only,
-            "auditSignedOut": audit_removed,
-        });
-        return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?);
+    let result = json!({
+        "account": email,
+        "signedOut": !audit_only,
+        "auditSignedOut": audit_removed,
+    });
+    match output.format {
+        OutputFormat::Json => {
+            return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?)
+        }
+        OutputFormat::Plain => {
+            let fields = ["account", "signedOut", "auditSignedOut"];
+            return write_plain_record(io::stdout(), fields.map(|field| (field, &result[field])));
+        }
+        OutputFormat::Table => {}
     }
     if !audit_only {
         println!("Signed out {}", sanitize(&email));
@@ -1966,6 +1992,16 @@ async fn run_auth_status(
     // From config alone: the audit credential is never read here, so
     // status never raises a Touch ID prompt.
     let audit = config.audit_client_for(&email).is_some();
+    if output.format == OutputFormat::Plain {
+        let result = json!({
+            "account": email,
+            "displayName": me.display_name,
+            "expiresAt": token.expires_at,
+            "audit": audit,
+        });
+        let fields = ["account", "displayName", "expiresAt", "audit"];
+        return write_plain_record(io::stdout(), fields.map(|field| (field, &result[field])));
+    }
     if output.format != OutputFormat::Json {
         println!(
             "Account: {}\nStatus: Authenticated as {}\nAudit sign-in: {}",
@@ -2010,13 +2046,18 @@ fn status_json(
 fn write_version(writer: impl Write, output: &OutputOptions) -> Result<()> {
     let commit = option_env!("ENTRA_BUILD_COMMIT");
     let built = option_env!("ENTRA_BUILD_DATE");
-    if output.format == OutputFormat::Json {
-        let result = json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "commit": commit,
-            "built": built,
-        });
-        return write_pretty_json(writer, &output.json_value(&result, 1)?);
+    let result = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": commit,
+        "built": built,
+    });
+    match output.format {
+        OutputFormat::Json => return write_pretty_json(writer, &output.json_value(&result, 1)?),
+        OutputFormat::Plain => {
+            let fields = ["version", "commit", "built"];
+            return write_plain_record(writer, fields.map(|field| (field, &result[field])));
+        }
+        OutputFormat::Table => {}
     }
     let mut writer = writer;
     writeln!(
@@ -2106,11 +2147,20 @@ async fn run_login(
         },
     )?;
     let note = "Note: full directory and sign-in-activity lookups need 'entra auth login --directory',\nwhich requests User.Read.All and AuditLog.Read.All and requires administrator consent.";
-    if output.format == OutputFormat::Json {
-        if !login.directory {
-            eprintln!("{note}");
+    match output.format {
+        OutputFormat::Json => {
+            if !login.directory {
+                eprintln!("{note}");
+            }
+            return write_pretty_json(io::stdout(), &login_json(output, &info)?);
         }
-        return write_pretty_json(io::stdout(), &login_json(output, &info)?);
+        OutputFormat::Plain => {
+            if !login.directory {
+                eprintln!("{note}");
+            }
+            return write_plain_object(io::stdout(), &LoginResult::from(&info));
+        }
+        OutputFormat::Table => {}
     }
     println!(
         "Logged in as {} ({})",
@@ -2227,9 +2277,16 @@ async fn run_audit_login(
     config
         .save()
         .map_err(|error| error.context("saving config"))?;
-    if output.format == OutputFormat::Json {
-        let result = json!({"account": email, "audit": true, "scope": signed_in.granted_scope});
-        return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?);
+    let result = json!({"account": email, "audit": true, "scope": signed_in.granted_scope});
+    match output.format {
+        OutputFormat::Json => {
+            return write_pretty_json(io::stdout(), &output.json_value(&result, 1)?)
+        }
+        OutputFormat::Plain => {
+            let fields = ["account", "audit", "scope"];
+            return write_plain_record(io::stdout(), fields.map(|field| (field, &result[field])));
+        }
+        OutputFormat::Table => {}
     }
     println!(
         "Audit sign-in stored for {} ({}), behind Touch ID",
@@ -2372,13 +2429,18 @@ struct LoginResult {
 
 /// The `auth login --json` document for a completed sign-in.
 fn login_json(output: &OutputOptions, info: &AccountInfo) -> Result<Value> {
-    let result = LoginResult {
-        account: info.email.clone(),
-        display_name: info.display_name.clone(),
-        tenant_id: info.tenant_id.clone(),
-        client_id: info.client_id.clone(),
-    };
-    output.wrapped_json_value(&result, LoginResult::wrap_untrusted)
+    output.wrapped_json_value(&LoginResult::from(info), LoginResult::wrap_untrusted)
+}
+
+impl From<&AccountInfo> for LoginResult {
+    fn from(info: &AccountInfo) -> Self {
+        Self {
+            account: info.email.clone(),
+            display_name: info.display_name.clone(),
+            tenant_id: info.tenant_id.clone(),
+            client_id: info.client_id.clone(),
+        }
+    }
 }
 
 impl LoginResult {
@@ -2711,7 +2773,7 @@ async fn run_user(
             let output = &person.output;
             match graph.get_manager(&person.graph_key).await? {
                 Some(user) => write_users(io::stdout(), output, &[user]),
-                None if output.format == OutputFormat::Json => {
+                None if output.format != OutputFormat::Table => {
                     write_users(io::stdout(), output, &[])
                 }
                 None => {
@@ -2784,13 +2846,17 @@ async fn run_user_get(
             Some(user) => user,
             None => graph.get_user(&key).await?,
         };
-        if output.format == OutputFormat::Json {
-            return write_pretty_json(io::stdout(), &output.user_json_value(&user)?);
-        }
-        return write_user_detail(io::stdout(), &user);
+        return match output.format {
+            OutputFormat::Json => write_pretty_json(io::stdout(), &output.user_json_value(&user)?),
+            OutputFormat::Plain => write_plain_object(io::stdout(), &user),
+            OutputFormat::Table => write_user_detail(io::stdout(), &user),
+        };
     }
     let lookup = person.graph_key;
     let mut properties = selected_properties(&get)?;
+    // What was asked for decides the plain lines, so a record read without
+    // sign-in activity still has that line, empty.
+    let requested = properties.clone();
     let record = match graph.get_user_attributes(&lookup, &properties).await {
         Ok(record) => record,
         Err(error)
@@ -2812,7 +2878,20 @@ async fn run_user_get(
     if sign_in_activity_only {
         return write_sign_in_activity(io::stdout(), output, &key, &record, Timestamp::now());
     }
-    write_deep_record(output, &key, &record)
+    write_deep_record(io::stdout(), output, &key, &requested, &record)
+}
+
+/// Writes a typed record for `--plain` under the field names `--json` uses.
+/// OData annotations, such as `@odata.context`, are left out.
+fn write_plain_object(writer: impl Write, record: &impl serde::Serialize) -> Result<()> {
+    let value = serde_json::to_value(record)?;
+    let fields = value.as_object().into_iter().flatten();
+    write_plain_record(
+        writer,
+        fields
+            .filter(|(field, _)| !field.starts_with('@'))
+            .map(|(field, value)| (field.as_str(), value)),
+    )
 }
 
 /// The person a user command acts on.
@@ -2936,7 +3015,20 @@ async fn run_user_list(
     }
     let properties = list_properties(list)?;
     let records = graph.list_user_records(&properties, list.manager).await?;
-    write_pretty_json(writer, &output.json_value(&records, records.len())?)
+    if output.format == OutputFormat::Json {
+        return write_pretty_json(writer, &output.json_value(&records, records.len())?);
+    }
+    let columns = list_columns(list)?;
+    let rows: Vec<Vec<String>> = records
+        .iter()
+        .map(|record| {
+            columns
+                .iter()
+                .map(|column| record.get(*column).map(plain_value).unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    write_rows(writer, output, &columns, &rows)
 }
 
 /// Lists the people whose manager's account is disabled, after reading the
@@ -3530,13 +3622,23 @@ fn list_properties(list: &UserList) -> Result<Vec<&'static str>> {
     } else {
         PROFILE_FIELDS.to_vec()
     };
-    if !properties.contains(&"id") {
-        properties.insert(0, "id");
-    }
+    // Always first, wherever its group puts it, so a script can count on it.
+    properties.retain(|property| *property != "id");
+    properties.insert(0, "id");
     if list.sign_in_activity && !properties.contains(&"signInActivity") {
         properties.extend_from_slice(SIGN_IN_ACTIVITY_GROUP.properties);
     }
     Ok(properties)
+}
+
+/// The columns of a deep `user list --plain` export: the requested
+/// attributes in order, then the manager when it was asked for.
+fn list_columns(list: &UserList) -> Result<Vec<&'static str>> {
+    let mut columns = list_properties(list)?;
+    if list.manager {
+        columns.push("manager");
+    }
+    Ok(columns)
 }
 
 /// A refusal the sign-in-activity read can recover from by dropping that
@@ -3635,11 +3737,13 @@ fn write_sign_in_activity(
         writeln!(writer, "Observed at: {observed}\n")?;
     }
     if rows.is_empty() {
-        writeln!(
-            writer,
-            "No sign-in activity is recorded for {}.",
-            sanitize(key)
-        )?;
+        if output.format == OutputFormat::Table {
+            writeln!(
+                writer,
+                "No sign-in activity is recorded for {}.",
+                sanitize(key)
+            )?;
+        }
         return Ok(());
     }
     write_rows(&mut writer, output, columns::SIGN_IN_ACTIVITY, &rows)
@@ -3715,7 +3819,7 @@ fn json_requested(
 /// Whether the command is `audit query create`: its first three positional
 /// arguments, skipping flags and the values of global flags that take one.
 fn names_audit_query_create(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    const VALUED: &[&str] = &["--account", "--color", "--select", "--timeout"];
+    const VALUED: &[&str] = &["--account", "--select", "--timeout"];
     let mut positionals = Vec::new();
     let mut args = args.into_iter().skip(1);
     while let Some(arg) = args.next() {
@@ -3764,22 +3868,38 @@ fn write_command_error(json_mode: bool, error: &EntraError) {
 }
 
 fn write_deep_record(
+    mut writer: impl Write,
     output: &OutputOptions,
     key: &str,
+    properties: &[&str],
     record: &BTreeMap<String, Value>,
 ) -> Result<()> {
-    if matches!(output.format, OutputFormat::Json | OutputFormat::Plain) {
-        return write_pretty_json(io::stdout(), &serde_json::to_value(record)?);
+    match output.format {
+        OutputFormat::Json => write_pretty_json(writer, &serde_json::to_value(record)?),
+        // Every requested attribute has a line, empty when Graph sent
+        // nothing, so the lines do not depend on the person.
+        OutputFormat::Plain => write_plain_record(
+            writer,
+            properties
+                .iter()
+                .map(|property| (*property, record.get(*property).unwrap_or(&Value::Null))),
+        ),
+        OutputFormat::Table => {
+            writeln!(writer, "# {}", sanitize(key))?;
+            print_group(&mut writer, record, &SIGN_IN_ACTIVITY_GROUP)?;
+            for group in ATTRIBUTE_GROUPS {
+                print_group(&mut writer, record, group)?;
+            }
+            Ok(())
+        }
     }
-    println!("# {}", sanitize(key));
-    print_group(record, &SIGN_IN_ACTIVITY_GROUP);
-    for group in ATTRIBUTE_GROUPS {
-        print_group(record, group);
-    }
-    Ok(())
 }
 
-fn print_group(record: &BTreeMap<String, Value>, group: &AttributeGroup) {
+fn print_group(
+    writer: &mut impl Write,
+    record: &BTreeMap<String, Value>,
+    group: &AttributeGroup,
+) -> Result<()> {
     let lines: Vec<_> = group
         .properties
         .iter()
@@ -3791,12 +3911,13 @@ fn print_group(record: &BTreeMap<String, Value>, group: &AttributeGroup) {
         })
         .collect();
     if lines.is_empty() {
-        return;
+        return Ok(());
     }
-    println!("\n## {} — {}", group.name, group.description);
+    writeln!(writer, "\n## {} — {}", group.name, group.description)?;
     for line in lines {
-        println!("{line}");
+        writeln!(writer, "{line}")?;
     }
+    Ok(())
 }
 
 fn is_empty_value(value: &Value) -> bool {
@@ -4446,7 +4567,7 @@ mod tests {
             "identitty",
         ])
         .unwrap();
-        let error = validate_command(&cli.command, false).unwrap_err();
+        let error = validate_command(&cli.command, false, false).unwrap_err();
         assert!(error.to_string().contains("available"));
     }
 
@@ -4723,15 +4844,18 @@ mod tests {
             &["--manager"],
         ] {
             let cli = Cli::try_parse_from(["entra", "user", "list"].iter().chain(flags)).unwrap();
-            let error = validate_command(&cli.command, false).unwrap_err();
+            let error = validate_command(&cli.command, false, false).unwrap_err();
             assert!(error.to_string().contains("add --json"), "{flags:?}");
-            assert!(validate_command(&cli.command, true).is_ok(), "{flags:?}");
+            assert!(
+                validate_command(&cli.command, true, false).is_ok(),
+                "{flags:?}"
+            );
         }
         let summary = Cli::try_parse_from(["entra", "user", "list"]).unwrap();
-        assert!(validate_command(&summary.command, false).is_ok());
+        assert!(validate_command(&summary.command, false, false).is_ok());
         let misspelled =
             Cli::try_parse_from(["entra", "user", "list", "--group", "identitty"]).unwrap();
-        assert!(validate_command(&misspelled.command, true)
+        assert!(validate_command(&misspelled.command, true, false)
             .unwrap_err()
             .to_string()
             .contains("available"));
@@ -5512,7 +5636,7 @@ mod tests {
             );
         }
         let table = Cli::try_parse_from(["entra", "user", "list", "--disabled-manager"]).unwrap();
-        assert!(validate_command(&table.command, false).is_ok());
+        assert!(validate_command(&table.command, false, false).is_ok());
     }
 
     #[test]
@@ -5877,23 +6001,26 @@ mod tests {
         for command in ["get", "manager", "reports", "chain", "groups"] {
             for key in ["", "   "] {
                 let cli = Cli::try_parse_from(["entra", "user", command, key]).unwrap();
-                let error = validate_command(&cli.command, false).unwrap_err();
+                let error = validate_command(&cli.command, false, false).unwrap_err();
                 assert!(error.to_string().contains("empty"), "{command} {key:?}");
             }
         }
         let cli = Cli::try_parse_from(["entra", "user", "manager", "Smith"]).unwrap();
-        assert!(validate_command(&cli.command, false).is_ok());
+        assert!(validate_command(&cli.command, false, false).is_ok());
     }
 
     #[test]
     fn licence_arguments_are_validated_before_authentication() {
         for sku in ["", "   ", "\u{200b}", "é", "bad\u{7}name"] {
             let cli = Cli::try_parse_from(["entra", "licences", "holders", "--sku", sku]).unwrap();
-            assert!(validate_command(&cli.command, false).is_err(), "{sku:?}");
+            assert!(
+                validate_command(&cli.command, false, false).is_err(),
+                "{sku:?}"
+            );
         }
         let long = "x".repeat(300);
         let cli = Cli::try_parse_from(["entra", "licences", "holders", "--sku", &long]).unwrap();
-        assert!(validate_command(&cli.command, false).is_err());
+        assert!(validate_command(&cli.command, false, false).is_err());
         assert!(Cli::try_parse_from(["entra", "licenses", "list"]).is_ok());
         assert!(Cli::try_parse_from(["entra", "licences", "holders"]).is_err());
     }
@@ -7135,6 +7262,120 @@ mod tests {
     const DIRECTORY_A: &str = "00000000-0000-4000-8000-0000000000b1";
     const DIRECTORY_B: &str = "00000000-0000-4000-8000-0000000000b2";
 
+    #[tokio::test]
+    async fn deep_list_plain_is_one_row_per_person_in_column_order() {
+        let (_server, graph) = listing_server(json!({
+            "value": [
+                {"id": "one", "displayName": "Al\tSmith", "otherMails": ["a@example.test"]},
+                {"id": "two", "displayName": "Bo", "manager": {"id": "boss", "@odata.type": "x"}}
+            ]
+        }))
+        .await;
+        let list = user_list(&["--group", "addresses", "--manager"]);
+        assert_eq!(
+            list_columns(&list).unwrap(),
+            [
+                "id",
+                "mail",
+                "otherMails",
+                "proxyAddresses",
+                "imAddresses",
+                "businessPhones",
+                "mobilePhone",
+                "faxNumber",
+                "manager"
+            ]
+        );
+
+        let mut written = Vec::new();
+        run_user_list(&mut written, &plain_output(), &graph, &list)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "one\t\t[\"a@example.test\"]\t\t\t\t\t\t\ntwo\t\t\t\t\t\t\t\t{\"id\":\"boss\"}\n"
+        );
+
+        let selected = OutputOptions {
+            select: "manager,ID".into(),
+            ..plain_output()
+        };
+        let mut written = Vec::new();
+        run_user_list(&mut written, &selected, &graph, &list)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "\tone\n{\"id\":\"boss\"}\ttwo\n"
+        );
+    }
+
+    #[test]
+    fn a_deep_list_needs_json_or_plain_and_names_why() {
+        let cli = Cli::try_parse_from(["entra", "user", "list", "--manager"]).unwrap();
+        let error = validate_command(&cli.command, false, false).unwrap_err();
+        assert!(error.to_string().contains("too many columns"), "{error}");
+        assert!(validate_command(&cli.command, false, true).is_ok());
+        assert!(validate_command(&cli.command, true, false).is_ok());
+    }
+
+    #[test]
+    fn a_deep_record_in_plain_has_a_line_for_every_requested_attribute() {
+        let record: BTreeMap<String, Value> = [
+            ("id".to_owned(), json!("one")),
+            ("otherMails".to_owned(), json!(["a@example.test"])),
+            ("accountEnabled".to_owned(), json!(true)),
+            ("unrequested".to_owned(), json!("left out")),
+        ]
+        .into();
+        let mut written = Vec::new();
+        write_deep_record(
+            &mut written,
+            &plain_output(),
+            "someone@example.test",
+            &["id", "mail", "otherMails", "accountEnabled"],
+            &record,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "id\tone\nmail\t\notherMails\t[\"a@example.test\"]\naccountEnabled\ttrue\n"
+        );
+    }
+
+    #[test]
+    fn a_summary_record_in_plain_uses_the_json_field_names() {
+        let user: User = serde_json::from_value(json!({
+            "@odata.context": "https://graph.example.test/$metadata",
+            "id": "one",
+            "displayName": "Al Smith",
+            "mail": "al@example.test",
+            "userPrincipalName": "al@example.test",
+            "accountEnabled": false,
+            "proxyAddresses": ["SMTP:al@example.test"]
+        }))
+        .unwrap();
+        let mut written = Vec::new();
+        write_plain_object(&mut written, &user).unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "accountEnabled\tfalse\ndisplayName\tAl Smith\nid\tone\nmail\tal@example.test\nproxyAddresses\t[\"SMTP:al@example.test\"]\nuserPrincipalName\tal@example.test\n"
+        );
+    }
+
+    #[test]
+    fn version_in_plain_is_a_record() {
+        let mut written = Vec::new();
+        write_version(&mut written, &plain_output()).unwrap();
+        let text = String::from_utf8(written).unwrap();
+        let fields: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split('\t').next())
+            .collect();
+        assert_eq!(fields, ["version", "commit", "built"]);
+        assert!(text.starts_with(concat!("version\t", env!("CARGO_PKG_VERSION"), "\n")));
+    }
+
     #[test]
     fn saved_tenants_decide_a_fallback_only_when_both_are_specific() {
         const TENANT_A: &str = "00000000-0000-4000-8000-0000000000b1";
@@ -7433,6 +7674,35 @@ mod tests {
         let (outcome, opened) = directory.run(&accounts).await;
         assert!(outcome.is_err());
         assert_eq!(opened, ["a@example.test"]);
+    }
+
+    #[test]
+    fn a_deep_list_always_leads_with_the_object_id() {
+        let first = ATTRIBUTE_GROUPS[0].name;
+        for groups in [
+            vec![first],
+            vec!["identity"],
+            vec!["identity", first, "identity"],
+        ] {
+            let mut args = vec!["entra", "user", "list", "--plain"];
+            for group in &groups {
+                args.extend(["--group", group]);
+            }
+            let cli = Cli::try_parse_from(&args).unwrap();
+            let Command::User(UserArgs {
+                command: UserCommand::List(list),
+            }) = cli.command
+            else {
+                unreachable!()
+            };
+            let columns = list_columns(&list).unwrap();
+            assert_eq!(columns[0], "id", "{groups:?}");
+            assert_eq!(
+                columns.iter().filter(|column| **column == "id").count(),
+                1,
+                "{groups:?}"
+            );
+        }
     }
 
     fn graph_as(server: &wiremock::MockServer, token: &str) -> Result<GraphClient> {

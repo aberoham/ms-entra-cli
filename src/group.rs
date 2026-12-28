@@ -10,8 +10,11 @@ use crate::cli::classify_proxy_address;
 use crate::error::{EntraError, Result};
 use crate::graph::{group_read_permission, is_name_key, odata_literal, GraphClient};
 use crate::model::{GroupMember, GroupRecord, MemberType};
+use serde_json::Value;
+
 use crate::output::{
-    columns, sanitize, write_pretty_json, write_rows, OutputFormat, OutputOptions,
+    columns, sanitize, write_plain_record, write_pretty_json, write_rows, OutputFormat,
+    OutputOptions,
 };
 
 const GROUP_KEY_HELP: &str = "The group's email address, any of its aliases, or its object id";
@@ -254,6 +257,26 @@ fn write_group_record(
     if output.format == OutputFormat::Json {
         let value = output.wrapped_json_value(group, GroupRecord::wrap_untrusted)?;
         return write_pretty_json(writer, &value);
+    }
+    if output.format == OutputFormat::Plain {
+        // Every field has a line, empty when the group has no value for
+        // it, so the lines do not depend on the group.
+        let record = serde_json::to_value(group)?;
+        let fields = [
+            "id",
+            "displayName",
+            "description",
+            "mail",
+            "proxyAddresses",
+            "kind",
+            "source",
+            "onPremisesSamAccountName",
+            "createdDateTime",
+        ];
+        return write_plain_record(
+            writer,
+            fields.map(|field| (field, record.get(field).unwrap_or(&Value::Null))),
+        );
     }
     let fields = [
         ("Display name", group.display_name.as_str()),
@@ -552,6 +575,35 @@ mod tests {
         assert_eq!(
             String::from_utf8(plain).unwrap(),
             "Carol\tcarol@example.test\tuser\tdirect\t00000000-0000-4000-8000-000000000006\n"
+        );
+    }
+
+    #[test]
+    fn a_group_record_in_plain_has_a_line_for_every_field_named_as_in_json() {
+        let record = GroupRecord {
+            id: "00000000-0000-4000-8000-000000000007".into(),
+            display_name: "Sales\tteam".into(),
+            description: String::new(),
+            mail: "sales@example.test".into(),
+            proxy_addresses: vec!["SMTP:sales@example.test".into()],
+            kind: crate::model::GroupKind::Distribution,
+            source: crate::model::GroupSource::OnPremises,
+            on_premises_sam_account_name: String::new(),
+            created_date_time: String::new(),
+        };
+        let mut plain = Vec::new();
+        write_group_record(&mut plain, &options(OutputFormat::Plain), &record).unwrap();
+        assert_eq!(
+            String::from_utf8(plain).unwrap(),
+            "id\t00000000-0000-4000-8000-000000000007\n\
+             displayName\tSales team\n\
+             description\t\n\
+             mail\tsales@example.test\n\
+             proxyAddresses\t[\"SMTP:sales@example.test\"]\n\
+             kind\tdistribution\n\
+             source\ton-premises\n\
+             onPremisesSamAccountName\t\n\
+             createdDateTime\t\n"
         );
     }
 

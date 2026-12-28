@@ -287,6 +287,30 @@ pub fn write_pretty_json(mut writer: impl Write, value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Writes one record for `--plain`: a `field<TAB>value` line per field, in
+/// the order given. A record is tab-separated like a list, but turned on its
+/// side, so a script picks a field by name: `awk -F'\t' '$1 == "mail"'`.
+pub fn write_plain_record<'a>(
+    mut writer: impl Write,
+    fields: impl IntoIterator<Item = (&'a str, &'a Value)>,
+) -> Result<()> {
+    for (field, value) in fields {
+        writeln!(writer, "{}\t{}", sanitize(field), plain_value(value))?;
+    }
+    Ok(())
+}
+
+/// One value as a `--plain` field: text as it is, nothing for null, and
+/// compact JSON for a number, boolean, list or object. Sanitised, so it can
+/// hold no tab or line break.
+pub fn plain_value(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => sanitize(text),
+        other => sanitize(&other.to_string()),
+    }
+}
+
 pub fn write_users(mut writer: impl Write, options: &OutputOptions, users: &[User]) -> Result<()> {
     if options.format == OutputFormat::Json {
         return write_pretty_json(&mut writer, &options.users_json_value(users)?);
@@ -781,6 +805,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_plain_record_is_one_tab_separated_line_per_field() {
+        let record = serde_json::json!({
+            "name": "Al\tSmith\nJr",
+            "missing": null,
+            "enabled": true,
+            "addresses": ["a@example.test", "b@example.test"],
+        });
+        let mut written = Vec::new();
+        let fields = ["name", "missing", "enabled", "addresses"];
+        write_plain_record(&mut written, fields.map(|field| (field, &record[field]))).unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "name\tAl Smith Jr\nmissing\t\nenabled\ttrue\naddresses\t[\"a@example.test\",\"b@example.test\"]\n"
+        );
+    }
+
+    #[test]
     fn progress_rewrites_one_line_and_erases_it_at_the_end() {
         let width = AtomicUsize::new(0);
         let mut written = Vec::new();
@@ -951,5 +992,94 @@ mod tests {
             String::from_utf8(output).unwrap(),
             "person@example.test\tPerson\n"
         );
+    }
+
+    /// Arbitrary text that is rich in the characters the sanitisers exist
+    /// for: controls, line breaks, invisible and bidirectional characters,
+    /// Unicode spaces and the escape that starts a terminal sequence.
+    fn hostile_text() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let special = prop::sample::select(vec![
+            '\n',
+            '\r',
+            '\t',
+            '\0',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{85}',
+            '\u{a0}',
+            '\u{ad}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{202e}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2066}',
+            '\u{3000}',
+            '\u{feff}',
+            '\u{fe0f}',
+            '\u{e0001}',
+            ' ',
+            '\'',
+            '[',
+            ']',
+        ]);
+        prop::collection::vec(prop_oneof![any::<char>(), special], 0..48)
+            .prop_map(|characters| characters.into_iter().collect())
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn sanitised_text_is_one_line_of_visible_characters(text in hostile_text()) {
+            let clean = sanitize(&text);
+            for character in clean.chars() {
+                proptest::prop_assert!(!character.is_control(), "{character:?}");
+                proptest::prop_assert!(!is_default_ignorable(character), "{character:?}");
+                proptest::prop_assert!(!character.is_whitespace() || character == ' ', "{character:?}");
+            }
+            // Cleaning again changes nothing, and nothing is ever added.
+            proptest::prop_assert_eq!(sanitize(&clean), clean.clone());
+            proptest::prop_assert!(clean.chars().count() <= text.chars().count());
+        }
+
+        #[test]
+        fn multiline_sanitising_keeps_only_line_breaks_and_tabs(text in hostile_text()) {
+            let clean = sanitize_multiline(&text);
+            for character in clean.chars() {
+                proptest::prop_assert!(
+                    !character.is_control() || matches!(character, '\n' | '\t'),
+                    "{character:?}"
+                );
+                proptest::prop_assert!(!is_default_ignorable(character), "{character:?}");
+            }
+            proptest::prop_assert_eq!(sanitize_multiline(&clean), clean.clone());
+            // Flattened, it is exactly what the one-line form gives.
+            proptest::prop_assert_eq!(sanitize(&clean), sanitize(&text));
+        }
+
+        #[test]
+        fn visible_ascii_is_never_changed(text in "[!-~ ]{0,48}") {
+            proptest::prop_assert_eq!(sanitize(&text), text.clone());
+            proptest::prop_assert_eq!(sanitize_multiline(&text), text);
+        }
+
+        #[test]
+        fn a_plain_record_is_one_line_with_one_tab_whatever_it_holds(
+            field in hostile_text(),
+            text in hostile_text(),
+        ) {
+            for value in [
+                serde_json::json!(text),
+                serde_json::json!([text]),
+                serde_json::json!({ "nested": text }),
+            ] {
+                let mut written = Vec::new();
+                write_plain_record(&mut written, [(field.as_str(), &value)]).unwrap();
+                let written = String::from_utf8(written).unwrap();
+                proptest::prop_assert_eq!(written.matches('\n').count(), 1);
+                proptest::prop_assert!(written.ends_with('\n'));
+                proptest::prop_assert_eq!(written.matches('\t').count(), 1);
+            }
+        }
     }
 }

@@ -145,7 +145,8 @@ Not an error. The person exists and their manager field is empty.
 
 This is a real and reasonably common state. Any process that routes work to a
 person's manager, such as an approval flow, has nowhere to go for that person.
-The tool reports it plainly rather than as a failure, so it can be counted.
+The tool reports it rather than failing, so it can be counted: the table says
+so in a sentence, `--json` returns an empty list and `--plain` prints nothing.
 
 ## `no authenticated accounts are available`
 

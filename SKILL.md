@@ -220,15 +220,20 @@ hold, or recently held, a Microsoft 365 Copilot licence; unlicensed Copilot
 Chat use is not in it. If `reports settings` says names are concealed, rows
 carry opaque codes and cannot be matched to companies.
 
-`user list --all`, `--group`, `--sign-in-activity` and `--manager` write JSON
-only. `--manager` gives each record a `manager` object (`id`, `displayName`,
+`user list --all`, `--group`, `--sign-in-activity` and `--manager` export
+unmapped records and need `--json` or `--plain`. With `--plain` each person
+is one tab-separated row; name the columns with `--select`, as in
+`entra user list --manager --plain --select userPrincipalName,manager`.
+`--manager` gives each record a `manager` object (`id`, `displayName`,
 `userPrincipalName`, `accountEnabled`) or `null`, so a whole directory's
 management lines can be analysed from one export instead of a lookup per
 person.
 
 `--json`, `--results-only`, `--plain` and `--select COLUMN,COLUMN` control
-output. `--select` picks table and `--plain` columns by header name, such as
-`NAME,EMAIL`; it has no effect on `--json`. `--json`
+output. `--plain` is tab-separated with no header row: one row per item for
+a list, and one `field<TAB>value` line per field for a single record such as
+`user get` or `group get`. `--select` picks table and `--plain` columns by
+header name, such as `NAME,EMAIL`; it has no effect on `--json`. `--json`
 applies to every command, including `auth status`, whose envelope adds
 `"account"`, `"audit"` and `"expiresAt"` so you can check sign-in before a run. Set
 `--wrap-untrusted` with `--json`, `audit records --jsonl` or `user get --jsonl` when output feeds a
@@ -287,8 +292,8 @@ a work one. All of these except `mail` and `userPrincipalName` need
 ## Every attribute, machine-readable
 
 `user get` defaults to a curated summary. `--all` requests every
-attribute group except `signinactivity` and returns the directory's own JSON,
-unmapped. Use it when feeding a script; Graph properties the tool has no
+attribute group except `signinactivity` and, with `--json`, returns the
+directory's own JSON, unmapped. Use it when feeding a script; Graph properties the tool has no
 typed field for are kept rather than dropped.
 
 ```
@@ -333,7 +338,8 @@ dates.
   audit scope but the signed-in person lacks a reporting role. The focused
   command recommends Reports Reader; a full-record request warns and retries
   without sign-in activity.
-- A person with **no manager** is reported plainly, not as an error. An empty
+- A person with **no manager** is not an error: the table says so, `--json`
+  returns an empty list and `--plain` prints nothing. An empty
   manager field is a real state, and finding it is often the point.
 
 ## Documentation
