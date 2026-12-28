@@ -177,7 +177,7 @@ pub enum EntraError {
         reason: String,
         /// Why the search for the query failed; `None` when it was read and
         /// did not list the query.
-        search_error: Option<String>,
+        search_error: Option<Box<EntraError>>,
         /// The command prefix to repeat, `entra` or `entra --account <email>`.
         entra: String,
     },
@@ -285,10 +285,11 @@ impl ProtectedFailure {
     }
 }
 
-fn search_outcome(error: Option<&str>) -> String {
+fn search_outcome(error: Option<&EntraError>) -> String {
     match error {
         None => "No query with its name was listed yet. ".to_owned(),
         Some(error) => {
+            let error = crate::output::sanitize(&error.to_string());
             format!("Listing the queries to look for it also failed ({error}). ")
         }
     }
@@ -420,7 +421,7 @@ impl EntraError {
                 status: mark_code(status, id),
                 entra,
             },
-            // The reason can quote what Graph answered.
+            // The reason is entra's own; the search's error can quote Graph.
             Self::AuditQueryOutcomeUnknown {
                 name,
                 reason,
@@ -428,8 +429,8 @@ impl EntraError {
                 entra,
             } => Self::AuditQueryOutcomeUnknown {
                 name,
-                reason: mark(reason),
-                search_error: search_error.map(mark),
+                reason,
+                search_error: search_error.map(inner),
                 entra,
             },
             Self::Permission {
