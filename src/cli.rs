@@ -7145,6 +7145,8 @@ mod tests {
         struct Restore(std::path::PathBuf);
         impl Drop for Restore {
             fn drop(&mut self) {
+                // Read on every platform, so the field is used on Windows too.
+                let _path = &self.0;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
