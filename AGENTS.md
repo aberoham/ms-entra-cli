@@ -195,7 +195,26 @@ Entra licence and remains opt-in per query.
 Tokens belong only in the OS keyring. Preserve service name `entra`, key
 `entra:token:<lowercase-email>`, and the existing refresh-token JSON shape so
 users do not have to log in again after an upgrade. Preserve the existing
-`config.json` and account-file shapes for the same reason.
+`config.json` and account-file shapes for the same reason; `object_id` in the
+account file is optional, and files without it must keep loading.
+
+An account is named by primary mail, else sign-in name, as `account_name` in
+`auth.rs` decides. When that mail already names a stored account for a
+different directory object, the sign-in is stored under its sign-in name, so
+a guest sign-in in another tenant cannot replace the home account's token.
+When no name is free the sign-in is refused, and so is one whose name is held
+by an account file that cannot be read. Two limits: a stored account with no
+`object_id` is another object only when both tenants are specific and differ,
+and the credential store is shared by every `ENTRA_CONFIG_DIR`, so the check
+sees only the accounts of the directory in use. The audit sign-in keeps the plain address, mail else sign-in
+name, and `AuditSignIn::is_account` matches it to the everyday account by
+directory object when both record one, else by address or sign-in name, so an
+account stored under its sign-in name can still add an audit sign-in.
+
+Never change the permissions of a configuration directory that already
+exists. Create missing ones with mode `0700` given at creation, refuse the
+directory or its `accounts` directory before reading either when its group or
+other users can write to it, and warn when they can list it.
 
 On Linux the `keyring` crate's `linux-native` feature stores tokens in the
 kernel key-retention service (keyutils), not Secret Service. Those entries are

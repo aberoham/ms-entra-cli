@@ -2189,7 +2189,7 @@ async fn run_audit_login(
         .sign_in_audit(flow, cli.verbose)
         .await
         .map_err(|error| error.context("audit login failed"))?;
-    if !signed_in.email.eq_ignore_ascii_case(&email) {
+    if !signed_in.is_account(&account) {
         return Err(EntraError::AuditAccountMismatch {
             expected: email,
             signed_in: signed_in.email,
@@ -3738,6 +3738,7 @@ mod tests {
             tenant_id: "00000000-0000-4000-8000-000000000001".into(),
             client_id: "00000000-0000-4000-8000-000000000002".into(),
             login_time: "2026-08-31T00:00:00Z".into(),
+            object_id: String::new(),
         }
     }
 
@@ -6881,6 +6882,7 @@ mod tests {
             tenant_id: "00000000-0000-4000-8000-000000000091".into(),
             client_id: "00000000-0000-4000-8000-000000000092".into(),
             login_time: "2026-11-07T12:00:00Z".into(),
+            object_id: String::new(),
         };
         let output = OutputOptions {
             wrap_untrusted: true,
@@ -6917,6 +6919,7 @@ mod tests {
             tenant_id: "00000000-0000-4000-8000-000000000091".into(),
             client_id: "00000000-0000-4000-8000-000000000092".into(),
             login_time: "2026-11-07T12:00:00Z".into(),
+            object_id: String::new(),
         };
         for (wrap_untrusted, results_only) in
             [(false, false), (false, true), (true, false), (true, true)]
@@ -6953,5 +6956,260 @@ mod tests {
             );
             assert_eq!(value.get("count").is_some(), !results_only);
         }
+    }
+
+    const DIRECTORY_A: &str = "00000000-0000-4000-8000-0000000000b1";
+    const DIRECTORY_B: &str = "00000000-0000-4000-8000-0000000000b2";
+
+    /// A mock tenant that completes a device-code sign-in as one person.
+    async fn sign_in(
+        store: Arc<crate::secrets::test_support::MemoryStore>,
+        tenant: &str,
+        access_token: &str,
+        profile: Value,
+    ) -> Result<AccountInfo> {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(path(format!("/{tenant}/oauth2/v2.0/devicecode")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "device_code": "device",
+                "user_code": "ABCD",
+                "verification_uri": "https://login.example.test/device",
+                "interval": 1
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(path(format!("/{tenant}/oauth2/v2.0/token")))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": access_token,
+                "refresh_token": format!("refresh-{access_token}"),
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/v1.0/me"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(profile))
+            .mount(&server)
+            .await;
+        let base = reqwest::Url::parse(&server.uri()).unwrap();
+        Authenticator::new(store, "00000000-0000-4000-8000-000000000002", tenant)?
+            .with_endpoints(base.clone(), base.join("v1.0/me").unwrap())
+            .login_device_code(&["User.Read".to_owned()], false)
+            .await
+    }
+
+    const HOME_OBJECT: &str = "00000000-0000-4000-8000-0000000000a1";
+    const GUEST_OBJECT: &str = "00000000-0000-4000-8000-0000000000a2";
+    const GUEST_NAME: &str = "jane_example.test#ext#@other.example.test";
+
+    fn home_profile() -> Value {
+        json!({
+            "id": HOME_OBJECT,
+            "mail": "Jane@example.test",
+            "userPrincipalName": "jane@example.test",
+            "displayName": "Jane"
+        })
+    }
+
+    fn guest_profile() -> Value {
+        json!({
+            "id": GUEST_OBJECT,
+            "mail": "jane@example.test",
+            "userPrincipalName": "jane_example.test#EXT#@other.example.test",
+            "displayName": "Jane (guest)"
+        })
+    }
+
+    fn stored_access_token(
+        store: &crate::secrets::test_support::MemoryStore,
+        account: &str,
+    ) -> Option<String> {
+        let raw = crate::secrets::get_value(store, &crate::secrets::token_key(account)).ok()?;
+        Some(
+            serde_json::from_str::<Value>(&raw).unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_guest_sign_in_is_stored_beside_the_home_account_not_over_it() {
+        let _config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+
+        let home = sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+            .await
+            .unwrap();
+        assert_eq!(home.email, "jane@example.test");
+        assert_eq!(home.object_id, HOME_OBJECT);
+        assert_eq!(home.tenant_id, DIRECTORY_A);
+
+        let guest = sign_in(store.clone(), DIRECTORY_B, "guest-access", guest_profile())
+            .await
+            .unwrap();
+        assert_eq!(guest.email, GUEST_NAME);
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-access")
+        );
+        assert_eq!(
+            stored_access_token(&store, GUEST_NAME).as_deref(),
+            Some("guest-access")
+        );
+        let stored = crate::auth::list_accounts().unwrap();
+        assert_eq!(stored.len(), 2);
+
+        // Signing in again as the home account replaces its own token only.
+        sign_in(store.clone(), DIRECTORY_A, "home-again", home_profile())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-again")
+        );
+        assert_eq!(crate::auth::list_accounts().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_with_no_free_name_is_refused_and_stores_nothing() {
+        let _config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+        // The guest signs in first and takes the home address as its name
+        // only when it has no other: here its sign-in name is that address.
+        let mut first = guest_profile();
+        first["userPrincipalName"] = json!("jane@example.test");
+        sign_in(store.clone(), DIRECTORY_B, "guest-access", first)
+            .await
+            .unwrap();
+
+        // Compared as a whole: Windows stores one credential under several keys.
+        let sorted_keys = || {
+            let mut keys = store.keys();
+            keys.sort();
+            keys
+        };
+        let before = sorted_keys();
+
+        let error = sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("entra auth logout jane@example.test"),
+            "{error}"
+        );
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("guest-access")
+        );
+        assert_eq!(sorted_keys(), before);
+        assert_eq!(crate::auth::list_accounts().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_account_file_that_cannot_be_decoded_stops_a_sign_in_under_its_name() {
+        let config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+        sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+            .await
+            .unwrap();
+        let file = config
+            .directory
+            .path()
+            .join("accounts")
+            .join("jane@example.test.json");
+        std::fs::write(&file, b"{ not json").unwrap();
+
+        // The guest carries the same mail. With the file unreadable nothing
+        // says whose name it is, so the home token must not be replaced.
+        let error = sign_in(store.clone(), DIRECTORY_B, "guest-access", guest_profile())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot be read"), "{error}");
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-access")
+        );
+    }
+
+    /// Makes the accounts directory one that can be read but not written,
+    /// so a sign-in finds no account there and then fails to save one.
+    /// Windows has no such mode, so there a file stands where the directory
+    /// should be, which a read reports as nothing found.
+    fn unwritable_accounts(config: &ConfigDir) -> impl Drop {
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // Read on every platform, so the field is used on Windows too.
+                let _path = &self.0;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+        let accounts = config.directory.path().join("accounts");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_dir(&accounts).unwrap();
+            std::fs::write(&accounts, b"not a directory").unwrap();
+        }
+        Restore(accounts)
+    }
+
+    #[tokio::test]
+    async fn a_first_sign_in_that_cannot_save_its_account_leaves_no_token() {
+        let config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+        // Nothing can be saved where the accounts directory should be.
+        let _unwritable = unwritable_accounts(&config);
+
+        assert!(
+            sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+                .await
+                .is_err()
+        );
+        // The token was stored and then removed, not merely never written.
+        assert!(store.locks() > 0);
+        assert!(store.keys().is_empty(), "{:?}", store.keys());
+    }
+
+    #[tokio::test]
+    async fn a_failed_sign_in_for_a_token_another_config_directory_uses_keeps_it() {
+        let config = ConfigDir::new(&[], "");
+        let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
+        // The credential store is shared by every configuration directory:
+        // this token was stored by a sign-in under another one.
+        crate::secrets::store_value(
+            store.as_ref(),
+            &crate::secrets::token_key("jane@example.test"),
+            r#"{"access_token":"working","refresh_token":"kept"}"#,
+        )
+        .unwrap();
+        let _unwritable = unwritable_accounts(&config);
+
+        assert!(
+            sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
+                .await
+                .is_err()
+        );
+        // The sign-in got as far as replacing the token, and the failed
+        // save did not then remove it.
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-access")
+        );
     }
 }

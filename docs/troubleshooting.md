@@ -189,9 +189,10 @@ an account picker.
 
 This reads like "not logged in" and usually means "wrong address".
 
-Tokens are keyed by the account's **primary email address**, not its sign-in
-name. Check with `entra auth list`, which prints the addresses actually
-stored.
+Tokens are keyed by the account name `entra auth list` prints. That is
+normally the **primary email address**, not the sign-in name; it is the
+sign-in name only when the account has no mail address or the address already
+named a different stored account.
 
 On Linux, the same error usually means the token has gone from the kernel
 keyring. `entra` stores Linux tokens in the kernel's key-retention service

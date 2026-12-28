@@ -123,11 +123,13 @@ display name in `auth login` and `auth status` is marked as untrusted:
 | `auth login --audit` | `{"account", "audit": true, "scope"}`, where `scope` is the granted scope string, empty when the identity platform reported none. |
 | `auth refresh` | `{"account", "expiresAt", "scope"}` |
 | `auth logout` | `{"account", "signedOut", "auditSignedOut"}`; `signedOut` is `false` with `--audit`, and `auditSignedOut` says whether an audit sign-in was removed. |
-| `auth list` | One `{"email", "display_name", "tenant_id", "client_id", "login_time", "audit"}` per stored account; `audit` says whether an audit sign-in is configured. The table adds an `AUDIT` column. |
+| `auth list` | One `{"email", "display_name", "tenant_id", "client_id", "login_time", "audit"}` per stored account; `audit` says whether an audit sign-in is configured, and `object_id` is added for an account signed in since it was recorded. The table adds an `AUDIT` column. |
 | `auth status` | The signed-in account's profile, as `whoami --json` returns it. The envelope adds `"account"`, `"audit"` (whether an audit sign-in is configured) and `"expiresAt"`, the expiry of the access token the check actually used, including a refreshed token that could not be stored; `--results-only` returns the profile alone. |
 | `version` | `{"version", "commit", "built"}`; `commit` and `built` are `null` in a local build. |
 
-Account files are keyed by the primary email shown by `entra auth list`, but
+Account files are keyed by the primary email shown by `entra auth list`, or by
+the sign-in name when that email already belongs to a different stored
+account, but
 `--account` also accepts that identity's sign-in name (user principal name,
 UPN) or a proxy address.
 Alternate forms are resolved against `/me`; an explicit account pins the
