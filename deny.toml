@@ -1,0 +1,32 @@
+# Checked by .github/workflows/audit.yml with `cargo deny check`.
+# Advisories come from https://github.com/rustsec/advisory-db.
+
+[graph]
+# The platforms release.yml builds for.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+# A yanked release is one its authors withdrew, usually for a serious bug.
+yanked = "deny"
+ignore = [
+    # chrono is marked unmaintained and has no successor release to move to.
+    # entra uses it to parse and print RFC 3339 timestamps only. Remove this
+    # entry by replacing chrono, or when the advisory is withdrawn.
+    { id = "RUSTSEC-2026-0543", reason = "no fixed release; timestamps only" },
+]
+
+[bans]
+# Two versions of one crate are common in a dependency tree and harmless.
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+# Every dependency comes from crates.io: no git or other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
