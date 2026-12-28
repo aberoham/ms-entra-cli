@@ -1886,13 +1886,7 @@ async fn run_logout(
     // Read again under the lock, so a concurrent audit sign-in's entry is
     // seen and removed rather than overwritten by a stale copy.
     let mut config = Config::load().map_err(|error| error.context("loading config"))?;
-    let mut changed = config
-        .audit_clients
-        .keys()
-        .find(|account| account.eq_ignore_ascii_case(&email))
-        .cloned()
-        .and_then(|key| config.audit_clients.remove(&key))
-        .is_some();
+    let mut changed = config.remove_audit_client(&email);
     if !audit_only {
         let auth = Authenticator::new(store, "", DEFAULT_TENANT_ID)?;
         auth.logout(&email)?;
@@ -2301,7 +2295,7 @@ async fn run_audit_login(
             &signed_in.refresh_token,
         ),
     )?;
-    config.audit_clients.insert(email.clone(), registration);
+    config.set_audit_client(&email, registration);
     config
         .save()
         .map_err(|error| error.context("saving config"))?;

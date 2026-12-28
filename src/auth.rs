@@ -1677,10 +1677,15 @@ mod tests {
                 listeners.accept().await
             }
         };
-        let (code, answer) = tokio::join!(
-            receive_callback_from(accept, "expected"),
-            send_request(port, "/callback?state=expected&code=abc")
-        );
+        // Bounded, because nobody answers the request if the wait ends early.
+        let (code, answer) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                receive_callback_from(accept, "expected"),
+                send_request(port, "/callback?state=expected&code=abc")
+            )
+        })
+        .await
+        .expect("the sign-in ended at the failed accept");
         assert_eq!(code.unwrap(), "abc");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }

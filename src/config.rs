@@ -31,6 +31,29 @@ pub struct ClientConfig {
     pub tenant_id: String,
 }
 
+/// The registration saved for an address, ignoring case. Sign-ins save
+/// lower-case addresses, so that entry wins over one in another case.
+fn registration<'a>(
+    saved: &'a BTreeMap<String, ClientConfig>,
+    email: &str,
+) -> Option<(&'a String, &'a ClientConfig)> {
+    saved
+        .get_key_value(&email.to_ascii_lowercase())
+        .or_else(|| {
+            saved
+                .iter()
+                .find(|(address, _)| address.eq_ignore_ascii_case(email))
+        })
+}
+
+/// Removes every entry for an address, ignoring case, and says whether there
+/// was one.
+fn remove_registrations(saved: &mut BTreeMap<String, ClientConfig>, email: &str) -> bool {
+    let before = saved.len();
+    saved.retain(|address, _| !address.eq_ignore_ascii_case(email));
+    saved.len() != before
+}
+
 impl Config {
     pub fn load() -> Result<Self> {
         refuse_shared_directories()?;
@@ -76,16 +99,9 @@ impl Config {
 
 impl Config {
     /// The everyday registration saved for an account, with the address it
-    /// is saved under. Sign-ins save lower-case addresses, so that entry
-    /// wins over one written in another case.
+    /// is saved under.
     pub fn saved_client(&self, email: &str) -> Option<(&String, &ClientConfig)> {
-        self.clients
-            .get_key_value(&email.to_ascii_lowercase())
-            .or_else(|| {
-                self.clients
-                    .iter()
-                    .find(|(saved, _)| saved.eq_ignore_ascii_case(email))
-            })
+        registration(&self.clients, email)
     }
 
     /// The registrations in force: `saved_client` for each address, without
@@ -100,17 +116,25 @@ impl Config {
     /// Saves an account's everyday registration in place of any entry for
     /// the same address in another case.
     pub fn set_client(&mut self, email: &str, client: ClientConfig) {
-        self.clients
-            .retain(|saved, _| !saved.eq_ignore_ascii_case(email));
+        remove_registrations(&mut self.clients, email);
         self.clients.insert(email.to_owned(), client);
     }
 
     /// The audit registration saved for an account, if it has one.
     pub fn audit_client_for(&self, email: &str) -> Option<&ClientConfig> {
-        self.audit_clients
-            .iter()
-            .find(|(account, _)| account.eq_ignore_ascii_case(email))
-            .map(|(_, client)| client)
+        registration(&self.audit_clients, email).map(|(_, client)| client)
+    }
+
+    /// `set_client` for the audit registration.
+    pub fn set_audit_client(&mut self, email: &str, client: ClientConfig) {
+        remove_registrations(&mut self.audit_clients, email);
+        self.audit_clients.insert(email.to_owned(), client);
+    }
+
+    /// Removes an account's audit registration, in whatever case it is
+    /// saved, and says whether there was one.
+    pub fn remove_audit_client(&mut self, email: &str) -> bool {
+        remove_registrations(&mut self.audit_clients, email)
     }
 
     /// Whether any account saved this client id as its audit registration.
@@ -421,6 +445,24 @@ mod tests {
         assert_eq!(config.clients.len(), 1);
         assert_eq!(saved(&config, "JANE@example.test").unwrap(), "newest");
         assert_eq!(saved(&config, "john@example.test"), None);
+
+        // The audit registrations follow the same rules.
+        let audit = |config: &Config| {
+            config
+                .audit_client_for("jane@example.test")
+                .map(|client| client.client_id.clone())
+        };
+        for (email, id) in [("Jane@example.test", "old"), ("jane@example.test", "new")] {
+            config.audit_clients.insert(email.into(), client(id));
+            assert_eq!(audit(&config).unwrap(), id);
+        }
+        let mut signed_in = config.clone();
+        signed_in.set_audit_client("jane@example.test", client("newest"));
+        assert_eq!(signed_in.audit_clients.len(), 1);
+        assert_eq!(audit(&signed_in).unwrap(), "newest");
+        assert!(config.remove_audit_client("jane@example.test"));
+        assert!(config.audit_clients.is_empty());
+        assert!(!config.remove_audit_client("jane@example.test"));
     }
 
     #[cfg(unix)]
