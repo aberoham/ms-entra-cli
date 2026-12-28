@@ -104,7 +104,8 @@ cargo build --release
   lead with `id` and never depend on the order or repetition of `--group`.
   JSON wins over `--plain` when both are requested, with a `warning:` on
   standard error.
-- JSON errors are `{ "error": { "code": ..., "status": ..., "message": ... } }`.
+- JSON errors are `{ "error": { "code": ..., "status": ..., "message": ... } }`,
+  with `untrustedNotice` beside `error` when the message holds markers.
   Human errors go to stderr. Do not place diagnostics on JSON stdout.
 - Commands return exit code `0` on success and `1` on failure, including
   argument validation failures.
@@ -118,7 +119,10 @@ cargo build --release
   text renders. JSON output keeps the directory value unchanged. Preserve `--wrap-untrusted` for typed JSON
   result types. It also covers JSON errors: `EntraError::with_untrusted_marked`
   marks the people, groups and Graph text inside a message, so give a new
-  variant that carries such text an arm there. Addresses, sign-in names,
+  variant that carries such text an arm there. Never format server or
+  directory text into `EntraError::message` or `context`, where it can no
+  longer be told apart: use `EntraError::quoted`, and
+  `OutputOptions::diagnostic_text` for notices. Addresses, sign-in names,
   aliases and object ids stay unmarked outside audit output, because the next
   command takes them as input.
 - `--no-write` refuses `audit query create` before account lookup, any

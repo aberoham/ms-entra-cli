@@ -998,8 +998,10 @@ and the text Graph sent are marked, `entra`'s own instructions are not, and an
 }
 ```
 
-The `notice:` on standard error that a name was matched marks the person it
-names, under an identifier of its own.
+Notices and warnings on standard error mark such text too, and with `--jsonl` so
+does the error that stops a run. `--verbose` lines are not marked. One run uses
+one identifier throughout. Text inside a marker can imitate a closing marker, so
+only one with that identifier ends it.
 
 Outside audit output, these fields are left unmarked even though the directory
 supplies them, because the next command takes them as input: `mail`,

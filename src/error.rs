@@ -6,6 +6,15 @@ pub enum EntraError {
     #[error("{0}")]
     Message(String),
 
+    /// A message that quotes text from outside entra, such as a server's
+    /// answer, kept apart from entra's own words so it can be marked.
+    #[error("{before}{text}{after}")]
+    Quoted {
+        before: String,
+        text: String,
+        after: String,
+    },
+
     /// One failure handed to several waiting callers, such as a token
     /// refresh that concurrent requests were all waiting on. It keeps the
     /// original error's type, code and status for every one of them.
@@ -160,12 +169,15 @@ pub enum EntraError {
     WriteRefused,
 
     #[error(
-        "whether the audit query was created is unknown: {reason}. entra did not send it again. {found}Before creating another, look for a query named {name:?} with '{entra} audit query list'"
+        "whether the audit query was created is unknown: {reason}. entra did not send it again. {}Before creating another, look for a query named {name:?} with '{entra} audit query list'",
+        search_outcome(.search_error.as_deref())
     )]
     AuditQueryOutcomeUnknown {
         name: String,
         reason: String,
-        found: String,
+        /// Why the search for the query failed; `None` when it was read and
+        /// did not list the query.
+        search_error: Option<String>,
         /// The command prefix to repeat, `entra` or `entra --account <email>`.
         entra: String,
     },
@@ -273,6 +285,29 @@ impl ProtectedFailure {
     }
 }
 
+fn search_outcome(error: Option<&str>) -> String {
+    match error {
+        None => "No query with its name was listed yet. ".to_owned(),
+        Some(error) => {
+            format!("Listing the queries to look for it also failed ({error}). ")
+        }
+    }
+}
+
+/// A server's error code or status, marked unless it is the plain word such
+/// a code should be, which holds no text to follow.
+fn mark_code(code: String, id: &str) -> String {
+    let plain = code.len() <= 100
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte));
+    if plain {
+        code
+    } else {
+        crate::output::mark_untrusted(&code, id)
+    }
+}
+
 /// A failed or cancelled query has nothing more to give, but a status this
 /// build does not know says nothing about the query, which may still run.
 fn audit_query_ended_message(id: &str, status: &str, entra: &str) -> String {
@@ -348,7 +383,7 @@ impl EntraError {
                 message,
             } => Self::Graph {
                 status,
-                code,
+                code: mark_code(code, id),
                 message: mark(message),
             },
             Self::OAuth {
@@ -359,19 +394,42 @@ impl EntraError {
             } => Self::OAuth {
                 status,
                 operation,
-                code,
+                code: mark_code(code, id),
                 description: mark(description),
+            },
+            Self::Quoted {
+                before,
+                text,
+                after,
+            } => Self::Quoted {
+                before,
+                text: mark(text),
+                after,
+            },
+            // A decoding error can quote the value it could not read.
+            Self::Json(error) => Self::Message(format!(
+                "JSON operation failed: {}",
+                mark(error.to_string())
+            )),
+            Self::AuditQueryEnded {
+                id: query,
+                status,
+                entra,
+            } => Self::AuditQueryEnded {
+                id: query,
+                status: mark_code(status, id),
+                entra,
             },
             // The reason can quote what Graph answered.
             Self::AuditQueryOutcomeUnknown {
                 name,
                 reason,
-                found,
+                search_error,
                 entra,
             } => Self::AuditQueryOutcomeUnknown {
                 name,
                 reason: mark(reason),
-                found,
+                search_error: search_error.map(mark),
                 entra,
             },
             Self::Permission {
@@ -425,6 +483,19 @@ impl EntraError {
         Self::Protected {
             kind: ProtectedFailure::from_status(status),
             status,
+        }
+    }
+
+    /// A message around text from outside entra; see `Quoted`.
+    pub fn quoted(
+        before: impl Into<String>,
+        text: impl std::fmt::Display,
+        after: impl Into<String>,
+    ) -> Self {
+        Self::Quoted {
+            before: before.into(),
+            text: text.to_string(),
+            after: after.into(),
         }
     }
 
