@@ -109,7 +109,8 @@ Examples:
             long,
             default_value_t = 25,
             value_name = "N",
-            help = "Most results to show"
+            value_parser = crate::cli::search_limit(),
+            help = "Most results to show, up to 999"
         )]
         top: usize,
     },
@@ -392,6 +393,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         }
     }
 

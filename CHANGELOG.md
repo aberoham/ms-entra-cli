@@ -6,6 +6,14 @@
 - With `--wrap-untrusted`, mark the text a JSON error takes from the directory or from Graph: the people or groups an ambiguous key matched, the near match of an inexact name, and what Graph or the sign-in service answered. An `untrustedNotice` beside `error` explains the markers. `error.code` and `error.status` are unchanged, and the instructions `entra` adds stay outside the markers. Someone who could choose a display name could until now put unmarked text into the error of a command that had asked for markers.
 - With `--wrap-untrusted`, mark the same kind of text in notices and warnings on standard error, such as the person a name matched, and in the error that stops a `--jsonl` run. `--verbose` lines are not marked. One run now uses one marker id throughout, and the notice says that only a closing marker with that id counts.
 - Say in the help and documentation that `--wrap-untrusted` leaves addresses, sign-in names, aliases and object IDs unmarked outside audit output.
+- Print the warning or notice that a name matched someone once per command. A command that was refused and retried with another account repeated it; the retry now repeats it only when it finds someone else.
+- Mark a guest as `(guest)` when a name lookup names the people it found, so that a guest who shares a name with a colleague stands out.
+- Refuse `user search -n` and `group search -n` outside 1 to 999, the most Graph returns, before signing in. A larger number used to fail at Graph, and 0 was read as 1.
+- Refuse a configuration directory, or an `accounts` directory in it, that belongs to another user, who could change the files in it. `root` may own it, and may use a user's own directory, as with `sudo`.
+- When `config.json` holds one address in two cases, use the app registration the latest sign-in saved. An entry written by hand in capitals could win over it, and a new sign-in now replaces such an entry.
+- Mark the default account in `auth list` when `default_account` is written in another case.
+- Keep waiting for `auth login --browser` when accepting a connection fails for a moment.
+- Document what a keychain grant to a self-signed local build trusts, and why to choose **Allow** rather than **Always Allow** when `codesign` asks for the certificate's key (`docs/macos-signing.md`).
 
 ## v0.9.3 - 2026-12-28
 

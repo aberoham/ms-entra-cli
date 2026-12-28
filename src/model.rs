@@ -38,6 +38,10 @@ pub struct User {
     pub mail: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub user_principal_name: String,
+    /// Read only when a name is looked up, to say that a match is a guest;
+    /// not part of a summary record's output.
+    #[serde(default, deserialize_with = "null_to_default", skip_serializing)]
+    pub user_type: String,
     #[serde(
         default,
         deserialize_with = "null_to_default",

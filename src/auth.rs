@@ -49,6 +49,9 @@ const EXPIRY_SKEW_SECS: i64 = 60;
 const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CALLBACK_REQUEST_LIMIT: usize = 16 * 1024;
 const LOOPBACK_BIND_ATTEMPTS: usize = 5;
+/// How often in a row accepting a connection may fail, and the wait between.
+const ACCEPT_ATTEMPTS: usize = 20;
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 pub fn default_scopes() -> Vec<String> {
     [SCOPE_OFFLINE_ACCESS, SCOPE_USER, SCOPE_USER_READ_BASIC_ALL]
@@ -1243,7 +1246,14 @@ impl LoopbackListeners {
         }
     }
 
+    /// The next connection. One that breaks before it is accepted, or a
+    /// moment without free file descriptors, does not end the sign-in; a
+    /// socket that keeps failing does.
     async fn accept(&self) -> std::io::Result<TcpStream> {
+        retry_accept(|| self.accept_once()).await
+    }
+
+    async fn accept_once(&self) -> std::io::Result<TcpStream> {
         let (stream, _) = match &self.v6 {
             Some(v6) => tokio::select! {
                 accepted = self.v4.accept() => accepted,
@@ -1252,6 +1262,20 @@ impl LoopbackListeners {
             None => self.v4.accept().await,
         }?;
         Ok(stream)
+    }
+}
+
+async fn retry_accept<T, F>(mut accept: impl FnMut() -> F) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match accept().await {
+            Err(_) if attempt < ACCEPT_ATTEMPTS => sleep(ACCEPT_RETRY_DELAY).await,
+            outcome => return outcome,
+        }
     }
 }
 
@@ -1605,6 +1629,30 @@ mod tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
         response
+    }
+
+    #[tokio::test]
+    async fn a_failed_accept_is_tried_again_but_not_for_ever() {
+        async fn accept_after(failures: usize) -> (std::io::Result<usize>, usize) {
+            let mut calls = 0;
+            let outcome = retry_accept(|| {
+                calls += 1;
+                let call = calls;
+                async move {
+                    if call > failures {
+                        Ok(call)
+                    } else {
+                        Err(std::io::ErrorKind::ConnectionAborted.into())
+                    }
+                }
+            })
+            .await;
+            (outcome, calls)
+        }
+        let (once, forever) = tokio::join!(accept_after(1), accept_after(usize::MAX));
+        assert_eq!(once.0.unwrap(), 2);
+        assert!(forever.0.is_err());
+        assert_eq!(forever.1, ACCEPT_ATTEMPTS);
     }
 
     #[tokio::test]

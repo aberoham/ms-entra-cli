@@ -95,6 +95,34 @@ application identifier, the team identifier and the access group, and does not e
 signature's entitlements with the requested ones exactly. Renew the profile
 before it expires; macOS refuses to launch a bundle whose profile has expired.
 
+## Local builds signed with your own certificate
+
+`contrib/resign.sh` signs a source build with a self-signed certificate from
+your login keychain, so that a keychain "Always Allow" grant outlasts a
+rebuild. That convenience is weaker than a Developer ID release signature,
+and it is worth knowing how.
+
+After "Always Allow", macOS releases the stored token to any program that is
+signed with the same certificate and carries the same identifier
+(`io.github.aberoham.entra-cli` unless `ENTRA_BUNDLE_ID` says otherwise). It
+no longer checks which binary is asking. The grant is therefore as strong as
+the certificate's private key:
+
+- When `codesign` first uses the key, macOS asks whether to allow it. Choose
+  **Allow**, not **Always Allow**. With **Always Allow**, any program running
+  as you can have `codesign` sign another binary with that certificate and
+  identifier, and that binary then reads the token without a prompt. With
+  **Allow**, each signing asks again.
+- Use the certificate for this tool only, and keep it in the login keychain,
+  which locks when you log out.
+- If the key may have been used by something else, delete the certificate in
+  Keychain Access and run `entra auth logout` then `entra auth login`. The new
+  keychain item has no grant for the old certificate.
+
+A build left ad-hoc signed has none of this exposure: its grant names that
+exact binary, which is why macOS asks again after every rebuild. Release
+binaries are signed with a Developer ID key that is not on your machine.
+
 ## Signing your own build
 
 Someone who maintains their own fork can publish signed bundles under their

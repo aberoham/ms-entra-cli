@@ -562,6 +562,8 @@ name prefixes, so a short key cannot single out someone by an address such as
   `WARNING:` line naming them. The warning is stronger when the key only starts
   that person's name: `"Sam"` can find Samantha Jones when the Sam you meant
   has left.
+  When the command is retried with another account, the warning is printed
+  again only if that account finds someone else.
 - **`--json` and `--plain`** accept only an exact display name or surname,
   ignoring case, because scripts do not read warnings. A key that only starts
   someone's name fails with the error code `InexactNameMatch`, which names the
@@ -570,6 +572,8 @@ name prefixes, so a short key cannot single out someone by an address such as
   `{results, count}` envelope and writes a `notice:` line to standard error.
   Plain output, `--results-only` and deep `user get --all/--group` output have
   no envelope, so there the notice on standard error is the only sign.
+
+A guest is marked `(guest)` wherever a name lookup names the people it found.
 
 If the name matches more than one person, an administrator account named
 after another match, such as "Alex Smith Admin" beside "Alex Smith", is set
@@ -648,6 +652,8 @@ build one, export everyone with `entra user list --manager --json`. Directories 
 recorded as their own manager, or a pair pointing at each other.
 
 `user search` matches a prefix of display name, mail, sign-in name or surname.
+`-n` sets the most results to show, from 1 to 999; `group search` takes the
+same.
 
 A distribution list or other group is not a user, so `user get` and
 `user search` never find one. When `user get` finds no one for an

@@ -504,6 +504,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         }
     }
 

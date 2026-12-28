@@ -864,7 +864,8 @@ Examples:
             long,
             default_value_t = 25,
             value_name = "N",
-            help = "Most results to show"
+            value_parser = search_limit(),
+            help = "Most results to show, up to 999"
         )]
         top: usize,
     },
@@ -1320,6 +1321,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         wrap_untrusted: cli.wrap_untrusted,
         lookup: None,
         account: None,
+        announced: Default::default(),
     };
     let store: Arc<dyn CredentialStore> = Arc::new(KeyringStore);
     match cli.command.clone() {
@@ -1829,7 +1831,11 @@ async fn run_auth(
                     vec![
                         listed.account.email.clone(),
                         listed.account.display_name.clone(),
-                        if listed.account.email == config.default_account {
+                        if listed
+                            .account
+                            .email
+                            .eq_ignore_ascii_case(&config.default_account)
+                        {
                             "*".into()
                         } else {
                             String::new()
@@ -2429,7 +2435,7 @@ fn directory_tenant(tenant: &str) -> Option<&str> {
 /// signed out names nobody, so the account just signed in replaces it.
 fn record_login(info: &AccountInfo, client: ClientConfig) -> Result<()> {
     let mut config = Config::load().map_err(|error| error.context("loading config"))?;
-    config.clients.insert(info.email.clone(), client);
+    config.set_client(&info.email, client);
     let accounts = crate::auth::list_accounts()?;
     if !is_stored_account(&config.default_account, &accounts) {
         config.default_account = info.email.clone();
@@ -2535,9 +2541,7 @@ fn saved_tenant_for<'a>(
     let preferred = non_empty(account).or(non_empty(Some(&config.default_account)));
     if let Some(tenant) = preferred.and_then(|wanted| {
         config
-            .clients
-            .iter()
-            .find(|(email, _)| email.eq_ignore_ascii_case(wanted))
+            .saved_client(wanted)
             .and_then(|(_, client)| tenant_of(client))
     }) {
         return Ok(Some(tenant));
@@ -2562,13 +2566,7 @@ fn saved_registration<'a>(
     let usable = |(email, client): (&'a String, &'a ClientConfig)| {
         (!client.client_id.trim().is_empty()).then_some((email.as_str(), client))
     };
-    let lookup = |wanted: &str| {
-        config
-            .clients
-            .iter()
-            .find(|(email, _)| email.eq_ignore_ascii_case(wanted))
-            .and_then(usable)
-    };
+    let lookup = |wanted: &str| config.saved_client(wanted).and_then(usable);
     if let Some(account) = non_empty(account) {
         return lookup(account).ok_or_else(|| {
             EntraError::message(format!(
@@ -2605,6 +2603,12 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 
 fn tenant_or_default(tenant: Option<&str>) -> String {
     non_empty(tenant).unwrap_or(DEFAULT_TENANT_ID).to_owned()
+}
+
+/// How many results a search may ask for: Graph refuses a page of more than
+/// 999 people or groups.
+pub(crate) fn search_limit() -> clap::builder::RangedU64ValueParser<usize> {
+    clap::builder::RangedU64ValueParser::new().range(1..=999)
 }
 
 /// A command that reads the directory with the everyday sign-in and may be
@@ -3008,6 +3012,10 @@ fn announce_name_match(
         person_label(&named.user),
         crate::graph::set_aside_clause(&named.set_aside)
     );
+    // A retry with another account that matches someone else says so.
+    if !output.announced.first(format!("{key} {person}")) {
+        return Ok(());
+    }
     match (output.format, named.matched) {
         (OutputFormat::Table, NameMatch::Prefix) => writeln!(
             stdout,
@@ -3388,9 +3396,7 @@ fn token_refresher(
 /// generic tenant.
 fn everyday_registration<'a>(config: &'a Config, account: &'a AccountInfo) -> (&'a str, &'a str) {
     let configured = config
-        .clients
-        .iter()
-        .find(|(email, _)| email.eq_ignore_ascii_case(&account.email))
+        .saved_client(&account.email)
         .map(|(_, client)| client);
     let client_id = configured
         .map(|client| client.client_id.as_str())
@@ -3406,9 +3412,7 @@ fn everyday_registration<'a>(config: &'a Config, account: &'a AccountInfo) -> (&
 
 fn configured_tenant<'a>(config: &'a Config, account: &AccountInfo) -> Option<&'a str> {
     config
-        .clients
-        .iter()
-        .find(|(email, _)| email.eq_ignore_ascii_case(&account.email))
+        .saved_client(&account.email)
         .map(|(_, client)| client.tenant_id.as_str())
         .filter(|value| !value.is_empty())
 }
@@ -4892,6 +4896,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         }
     }
 
@@ -5831,6 +5836,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         };
         let mut output = Vec::new();
         write_sign_in_activity(
@@ -5865,6 +5871,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         };
         let mut output = Vec::new();
         write_sign_in_activity(
@@ -7218,6 +7225,25 @@ mod tests {
             stdout.starts_with("WARNING: \"Jones\" was looked up by name"),
             "{stdout}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_retry_announces_the_same_match_once_and_another_one_again() {
+        let other = || {
+            let mut other = samantha();
+            other["userPrincipalName"] = json!("another@example.test");
+            other
+        };
+        for output in [table_output(), json_output(false), plain_output()] {
+            // Each attempt works on a clone, as a retry with another account does.
+            let said = |(_, stdout, stderr): (Person, String, String)| stdout + &stderr;
+            let first = said(announce(output.clone(), "Samantha Jones", samantha()).await);
+            assert!(first.contains("Samantha Jones"), "{first}");
+            let again = said(announce(output.clone(), "Samantha Jones", samantha()).await);
+            assert_eq!(again, "");
+            let changed = said(announce(output.clone(), "Samantha Jones", other()).await);
+            assert!(changed.contains("another@example.test"), "{changed}");
+        }
     }
 
     #[tokio::test]

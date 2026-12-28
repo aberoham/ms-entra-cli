@@ -26,6 +26,9 @@
 # Keep ENTRA_BUNDLE_ID constant once chosen. Changing it, like changing the
 # certificate, makes macOS ask once more.
 #
+# When codesign first asks to use the certificate's key, choose "Allow", not
+# "Always Allow": docs/macos-signing.md explains why.
+#
 # The default target is target/release/entra; explicit binary paths may be
 # supplied as arguments. After a source build:
 #   cargo build --release && ./contrib/resign.sh

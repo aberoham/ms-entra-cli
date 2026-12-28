@@ -31,6 +31,23 @@ pub struct OutputOptions {
     /// The account that answered, when it is not the default one because the
     /// default was refused. Added to the JSON envelope as `account`.
     pub account: Option<String>,
+    /// The name matches already announced. Clones share it, so a command
+    /// retried with another account announces the same match once.
+    pub announced: Announced,
+}
+
+/// See `OutputOptions::announced`.
+#[derive(Debug, Clone, Default)]
+pub struct Announced(std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>);
+
+impl Announced {
+    /// Records an announcement, and says whether it is new.
+    pub(crate) fn first(&self, announcement: String) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(announcement)
+    }
 }
 
 impl OutputOptions {
@@ -869,6 +886,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         };
         let mut out = Vec::new();
         let settings = ReportSettings {
@@ -957,6 +975,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         };
         let mut written = Vec::new();
         write_copilot_summary(&mut written, &options, &summary).unwrap();
@@ -1053,6 +1072,7 @@ mod tests {
             wrap_untrusted: false,
             lookup: None,
             account: None,
+            announced: Default::default(),
         };
         let mut output = Vec::new();
         write_rows(
