@@ -652,8 +652,7 @@ build one, export everyone with `entra user list --manager --json`. Directories 
 recorded as their own manager, or a pair pointing at each other.
 
 `user search` matches a prefix of display name, mail, sign-in name or surname.
-`-n` sets the most results to show, from 1 to 999; `group search` takes the
-same.
+`-n` sets the most results to show; more than 999 are read in pages.
 
 A distribution list or other group is not a user, so `user get` and
 `user search` never find one. When `user get` finds no one for an

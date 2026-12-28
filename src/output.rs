@@ -31,22 +31,24 @@ pub struct OutputOptions {
     /// The account that answered, when it is not the default one because the
     /// default was refused. Added to the JSON envelope as `account`.
     pub account: Option<String>,
-    /// The name matches already announced. Clones share it, so a command
-    /// retried with another account announces the same match once.
+    /// The name match last announced. Clones share it, so a command retried
+    /// with another account announces the same person once.
     pub announced: Announced,
 }
 
 /// See `OutputOptions::announced`.
 #[derive(Debug, Clone, Default)]
-pub struct Announced(std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>);
+pub struct Announced(std::sync::Arc<std::sync::Mutex<Option<String>>>);
 
 impl Announced {
-    /// Records an announcement, and says whether it is new.
-    pub(crate) fn first(&self, announcement: String) -> bool {
-        self.0
+    /// Records what is about to be announced, and says whether it differs
+    /// from the last announcement.
+    pub(crate) fn changes_to(&self, announcement: String) -> bool {
+        let mut last = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(announcement)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.replace(announcement.clone()) != Some(announcement)
     }
 }
 

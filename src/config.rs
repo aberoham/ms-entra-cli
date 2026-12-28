@@ -88,6 +88,15 @@ impl Config {
             })
     }
 
+    /// The registrations in force: `saved_client` for each address, without
+    /// the entries it passes over.
+    pub fn saved_clients(&self) -> impl Iterator<Item = (&String, &ClientConfig)> {
+        self.clients.iter().filter(|(email, _)| {
+            self.saved_client(email)
+                .is_some_and(|(winner, _)| winner == *email)
+        })
+    }
+
     /// Saves an account's everyday registration in place of any entry for
     /// the same address in another case.
     pub fn set_client(&mut self, email: &str, client: ClientConfig) {
@@ -188,6 +197,16 @@ fn owned_by_another(owner: u32, user: u32) -> bool {
 /// through, so whoever can replace them can redirect it. A directory that
 /// does not exist yet is fine: it will be created private.
 pub fn refuse_shared_directory(path: &Path) -> Result<()> {
+    // SAFETY: geteuid takes nothing, cannot fail and touches no memory.
+    #[cfg(unix)]
+    let user = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let user = 0;
+    refuse_shared_directory_as(path, user)
+}
+
+/// `refuse_shared_directory` for the user with this id.
+fn refuse_shared_directory_as(path: &Path, user: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -199,8 +218,6 @@ pub fn refuse_shared_directory(path: &Path) -> Result<()> {
                     .context(format!("checking config directory {}", path.display())));
             }
         };
-        // SAFETY: geteuid takes nothing, cannot fail and touches no memory.
-        let user = unsafe { libc::geteuid() };
         if metadata.is_dir() && owned_by_another(metadata.uid(), user) {
             return Err(EntraError::message(format!(
                 "config directory {} belongs to another user, who can change the files in it; choose a directory of your own with ENTRA_CONFIG_DIR",
@@ -216,7 +233,7 @@ pub fn refuse_shared_directory(path: &Path) -> Result<()> {
         }
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = (path, user);
     Ok(())
 }
 
@@ -398,6 +415,8 @@ mod tests {
             assert_eq!(saved(&config, email).unwrap(), "new");
             assert_eq!(config.client_for(email).client_id, "new");
         }
+        let in_force: Vec<_> = config.saved_clients().map(|(email, _)| email).collect();
+        assert_eq!(in_force, ["jane@example.test"]);
         config.set_client("jane@example.test", client("newest"));
         assert_eq!(config.clients.len(), 1);
         assert_eq!(saved(&config, "JANE@example.test").unwrap(), "newest");
@@ -414,6 +433,19 @@ mod tests {
             !owned_by_another(501, 0),
             "sudo with the user's own directory"
         );
+
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir().unwrap();
+        let owner = fs::metadata(dir.path()).unwrap().uid();
+        refuse_shared_directory_as(dir.path(), owner).unwrap();
+        // Tests run as root create directories every user accepts.
+        if owner != 0 {
+            let error = refuse_shared_directory_as(dir.path(), owner + 1).unwrap_err();
+            assert!(
+                error.to_string().contains("belongs to another user"),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]

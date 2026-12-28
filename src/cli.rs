@@ -864,8 +864,7 @@ Examples:
             long,
             default_value_t = 25,
             value_name = "N",
-            value_parser = search_limit(),
-            help = "Most results to show, up to 999"
+            help = "Most results to show"
         )]
         top: usize,
     },
@@ -2546,7 +2545,10 @@ fn saved_tenant_for<'a>(
     }) {
         return Ok(Some(tenant));
     }
-    let mut tenants: Vec<&str> = config.clients.values().filter_map(tenant_of).collect();
+    let mut tenants: Vec<&str> = config
+        .saved_clients()
+        .filter_map(|(_, client)| tenant_of(client))
+        .collect();
     tenants.sort_by_key(|tenant| tenant.to_ascii_lowercase());
     tenants.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
     match tenants.as_slice() {
@@ -2577,7 +2579,7 @@ fn saved_registration<'a>(
     if let Some(found) = non_empty(Some(&config.default_account)).and_then(lookup) {
         return Ok(found);
     }
-    let saved: Vec<_> = config.clients.iter().filter_map(usable).collect();
+    let saved: Vec<_> = config.saved_clients().filter_map(usable).collect();
     let first = saved.first().copied();
     let shared = first.filter(|(_, first)| {
         saved.iter().all(|(_, client)| {
@@ -2603,12 +2605,6 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 
 fn tenant_or_default(tenant: Option<&str>) -> String {
     non_empty(tenant).unwrap_or(DEFAULT_TENANT_ID).to_owned()
-}
-
-/// How many results a search may ask for: Graph refuses a page of more than
-/// 999 people or groups.
-pub(crate) fn search_limit() -> clap::builder::RangedU64ValueParser<usize> {
-    clap::builder::RangedU64ValueParser::new().range(1..=999)
 }
 
 /// A command that reads the directory with the everyday sign-in and may be
@@ -3012,8 +3008,10 @@ fn announce_name_match(
         person_label(&named.user),
         crate::graph::set_aside_clause(&named.set_aside)
     );
-    // A retry with another account that matches someone else says so.
-    if !output.announced.first(format!("{key} {person}")) {
+    // By object id: two people can share every text shown. The last line
+    // printed always names the person the answer is about.
+    let announcement = format!("{} {:?}", named.user.id, named.matched);
+    if !output.announced.changes_to(announcement) {
         return Ok(());
     }
     match (output.format, named.matched) {
@@ -4594,8 +4592,16 @@ mod tests {
             tenant_id: "00000000-0000-4000-8000-000000000001".into(),
         };
         let stale = ConfigDir::new(&["new@example.test"], "gone@example.test");
+        let mut config = Config::load().unwrap();
+        // An entry written by hand; the sign-in takes its place.
+        config
+            .clients
+            .insert("New@example.test".into(), ClientConfig::default());
+        config.save().unwrap();
         record_login(&account("new@example.test"), client()).unwrap();
         assert_eq!(stale.default_account(), "new@example.test");
+        let saved = Config::load().unwrap().clients;
+        assert_eq!(saved.keys().collect::<Vec<_>>(), ["new@example.test"]);
         drop(stale);
         let valid = ConfigDir::new(
             &["old@example.test", "new@example.test"],
@@ -7228,21 +7234,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_retry_announces_the_same_match_once_and_another_one_again() {
-        let other = || {
-            let mut other = samantha();
-            other["userPrincipalName"] = json!("another@example.test");
-            other
+    async fn a_retry_announces_the_same_person_once_and_another_one_again() {
+        // The same texts, another person.
+        let namesake = || {
+            let mut namesake = samantha();
+            namesake["id"] = json!("00000000-0000-4000-8000-000000000079");
+            namesake
+        };
+        // The same person, whose address changed between the attempts.
+        let moved = || {
+            let mut moved = samantha();
+            moved["userPrincipalName"] = json!("moved@example.test");
+            moved
         };
         for output in [table_output(), json_output(false), plain_output()] {
-            // Each attempt works on a clone, as a retry with another account does.
-            let said = |(_, stdout, stderr): (Person, String, String)| stdout + &stderr;
-            let first = said(announce(output.clone(), "Samantha Jones", samantha()).await);
-            assert!(first.contains("Samantha Jones"), "{first}");
-            let again = said(announce(output.clone(), "Samantha Jones", samantha()).await);
-            assert_eq!(again, "");
-            let changed = said(announce(output.clone(), "Samantha Jones", other()).await);
-            assert!(changed.contains("another@example.test"), "{changed}");
+            for (person, announced) in [
+                (samantha(), true),
+                (moved(), false),
+                (namesake(), true),
+                (samantha(), true),
+            ] {
+                // Each attempt works on a clone, as a retry does.
+                let (_, stdout, stderr) =
+                    announce(output.clone(), "Samantha Jones", person.clone()).await;
+                let said = stdout + &stderr;
+                assert_eq!(
+                    said.contains("Samantha Jones"),
+                    announced,
+                    "{person}: {said}"
+                );
+            }
         }
     }
 

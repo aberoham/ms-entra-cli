@@ -113,11 +113,16 @@ the certificate's private key:
   as you can have `codesign` sign another binary with that certificate and
   identifier, and that binary then reads the token without a prompt. With
   **Allow**, each signing asks again.
-- Use the certificate for this tool only, and keep it in the login keychain,
-  which locks when you log out.
-- If the key may have been used by something else, delete the certificate in
-  Keychain Access and run `entra auth logout` then `entra auth login`. The new
-  keychain item has no grant for the old certificate.
+- Prefer a certificate used for this tool only, named `entra-cli-signer`, and
+  keep it in the login keychain, which locks when you log out. Without one,
+  the script uses `teams-cli-signer`, the sibling Teams tool's certificate, if
+  it finds it.
+- If something else may have used the key, make a certificate with a new name,
+  sign the build again with `SIGN_IDENTITY` set to that name, and delete the
+  old certificate in Keychain Access. Then run `entra auth logout <email>` and
+  `entra auth login` for each account, which replaces the keychain items whose
+  grants name the old certificate. A token that was already read survives a
+  logout, so also have the account's sessions revoked in Microsoft Entra.
 
 A build left ad-hoc signed has none of this exposure: its grant names that
 exact binary, which is why macOS asks again after every rebuild. Release

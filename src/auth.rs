@@ -1246,14 +1246,7 @@ impl LoopbackListeners {
         }
     }
 
-    /// The next connection. One that breaks before it is accepted, or a
-    /// moment without free file descriptors, does not end the sign-in; a
-    /// socket that keeps failing does.
     async fn accept(&self) -> std::io::Result<TcpStream> {
-        retry_accept(|| self.accept_once()).await
-    }
-
-    async fn accept_once(&self) -> std::io::Result<TcpStream> {
         let (stream, _) = match &self.v6 {
             Some(v6) => tokio::select! {
                 accepted = self.v4.accept() => accepted,
@@ -1265,6 +1258,9 @@ impl LoopbackListeners {
     }
 }
 
+/// The next connection. One that breaks before it is accepted, or a moment
+/// without free file descriptors, does not end the sign-in; a socket that
+/// keeps failing does.
 async fn retry_accept<T, F>(mut accept: impl FnMut() -> F) -> std::io::Result<T>
 where
     F: std::future::Future<Output = std::io::Result<T>>,
@@ -1284,10 +1280,21 @@ where
 /// wrong `state` is answered and forgotten: a browser's spare connection, a
 /// port scan or another local program must not end the sign-in.
 async fn receive_callback(listeners: LoopbackListeners, expected_state: &str) -> Result<String> {
+    receive_callback_from(|| listeners.accept(), expected_state).await
+}
+
+/// `receive_callback`, with the connections `accept` gives.
+async fn receive_callback_from<F>(
+    mut accept: impl FnMut() -> F,
+    expected_state: &str,
+) -> Result<String>
+where
+    F: std::future::Future<Output = std::io::Result<TcpStream>>,
+{
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listeners.accept() => {
+            accepted = retry_accept(&mut accept) => {
                 let stream = accepted?;
                 let state = expected_state.to_owned();
                 connections.spawn(async move { answer_callback(stream, &state).await });
@@ -1653,6 +1660,29 @@ mod tests {
         assert_eq!(once.0.unwrap(), 2);
         assert!(forever.0.is_err());
         assert_eq!(forever.1, ACCEPT_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn the_callback_wait_outlasts_a_failed_accept() {
+        let listeners = LoopbackListeners::bind().await.unwrap();
+        let port = listeners.port;
+        let mut failed = false;
+        let accept = || {
+            let fails = !std::mem::replace(&mut failed, true);
+            let listeners = &listeners;
+            async move {
+                if fails {
+                    return Err(std::io::ErrorKind::ConnectionAborted.into());
+                }
+                listeners.accept().await
+            }
+        };
+        let (code, answer) = tokio::join!(
+            receive_callback_from(accept, "expected"),
+            send_request(port, "/callback?state=expected&code=abc")
+        );
+        assert_eq!(code.unwrap(), "abc");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }
 
     #[tokio::test]

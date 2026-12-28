@@ -296,14 +296,17 @@ that copy can no longer use the Touch ID protected keychain.
 with every build. For source builds, `contrib/resign.sh` explains how to create
 a free self-signed code-signing certificate in Keychain Access, then signs
 with it. It looks for a certificate named `entra-cli-signer`, or the name in
-`SIGN_IDENTITY`. The installer builds, tests, signs and installs
+`SIGN_IDENTITY`, and then for `teams-cli-signer`. The installer builds, tests, signs and installs
 `~/.local/bin/entra` in one step:
 
 ```bash
 ./contrib/install.sh
 ```
 
-The next prompt after signing is the last one. Click "Always Allow".
+When `codesign` asks to use the certificate's key, click "Allow". When `entra`
+then asks for its stored sign-in, click "Always Allow"; that prompt is the last
+one. [macos-signing.md](macos-signing.md#local-builds-signed-with-your-own-certificate)
+explains the difference.
 
 Silent refresh updates the existing keychain item in place, preserving its
 access-control list. It does not delete and recreate the item.

@@ -989,7 +989,7 @@ impl GraphClient {
         url.query_pairs_mut()
             .append_pair("$select", select)
             .append_pair("$filter", filter)
-            .append_pair("$top", &top.max(1).to_string());
+            .append_pair("$top", &top.clamp(1, MAX_PAGE_SIZE).to_string());
         self.get_all_pages(url, Some(top.max(1)))
             .await
             .map_err(|error| {
@@ -2410,6 +2410,35 @@ mod tests {
             panic!("expected an ambiguous user, got {error:?}");
         };
         assert_eq!(candidates.len(), NAME_MATCH_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn a_large_search_is_read_in_pages_graph_accepts() {
+        let server = MockServer::start().await;
+        let next = format!("{}/v1.0/users?page=2", server.uri());
+        Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .and(query_param("$top", "999"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [person("00000000-0000-4000-8000-000000000046", "Alex Smith")],
+                "@odata.nextLink": next,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .and(query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [person("00000000-0000-4000-8000-000000000047", "Alex Jones")],
+            })))
+            .mount(&server)
+            .await;
+        let found = client(&server)
+            .await
+            .search_users("Alex", 5_000)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 2);
     }
 
     #[tokio::test]

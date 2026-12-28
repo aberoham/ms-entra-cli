@@ -110,7 +110,9 @@ saved_registration() {
   [ -f "$file" ] && command -v jq >/dev/null 2>&1 || return 0
   jq -r --arg section "$1" --arg field "$2" --arg account "${ENTRA_ACCOUNT:-}" '
     (if $account != "" then $account else (.default_account // "") end) as $who
-    | [(.[$section] // {}) | to_entries[]
+    # The lower-case entry first, as entra reads them.
+    | [(.[$section] // {}) | to_entries
+       | sort_by(.key != (.key | ascii_downcase)) | .[]
        | select((.key | ascii_downcase) == ($who | ascii_downcase))
        | .value[$field] // empty][0] // empty' "$file"
 }

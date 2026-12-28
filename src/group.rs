@@ -109,8 +109,7 @@ Examples:
             long,
             default_value_t = 25,
             value_name = "N",
-            value_parser = crate::cli::search_limit(),
-            help = "Most results to show, up to 999"
+            help = "Most results to show"
         )]
         top: usize,
     },
