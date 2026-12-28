@@ -3,11 +3,11 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use clap::parser::ValueSource;
 use clap::{
     error::ErrorKind, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
 };
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -1384,7 +1384,7 @@ async fn run_audit(
         AuditCommand::Query(query) => match &query.command {
             QueryCommand::Create(args) => Some(QueryRequest::build(
                 args,
-                Utc::now(),
+                Timestamp::now(),
                 &crate::audit::name_suffix()?,
             )?),
             QueryCommand::Get(args) => {
@@ -2716,7 +2716,7 @@ async fn run_user_get(
         Err(error) => return Err(error),
     };
     if sign_in_activity_only {
-        return write_sign_in_activity(io::stdout(), output, &key, &record, Utc::now());
+        return write_sign_in_activity(io::stdout(), output, &key, &record, Timestamp::now());
     }
     write_deep_record(output, &key, &record)
 }
@@ -3400,8 +3400,12 @@ fn write_sign_in_activity(
     output: &OutputOptions,
     key: &str,
     record: &BTreeMap<String, Value>,
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
 ) -> Result<()> {
+    // Whole seconds in UTC, such as 2026-08-31T01:01:01Z.
+    let observed = Timestamp::from_second(observed_at.as_second())
+        .map_err(|error| EntraError::message(format!("reading the clock: {error}")))?
+        .to_string();
     let activity = record.get("signInActivity").cloned().unwrap_or(Value::Null);
     let activity_object = activity.as_object();
     let mut ages = serde_json::Map::new();
@@ -3446,10 +3450,7 @@ fn write_sign_in_activity(
                 result.insert(field.into(), value.clone());
             }
         }
-        result.insert(
-            "observedAt".into(),
-            Value::String(observed_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
-        );
+        result.insert("observedAt".into(), Value::String(observed));
         result.insert("signInActivity".into(), activity);
         result.insert("signInActivityAge".into(), Value::Object(ages));
         return write_pretty_json(&mut writer, &output.json_value(&Value::Object(result), 1)?);
@@ -3462,11 +3463,7 @@ fn write_sign_in_activity(
             .filter(|value| !value.is_empty())
             .unwrap_or(key);
         writeln!(writer, "Sign-in activity for {}", sanitize(identity))?;
-        writeln!(
-            writer,
-            "Observed at: {}\n",
-            observed_at.to_rfc3339_opts(SecondsFormat::Secs, true)
-        )?;
+        writeln!(writer, "Observed at: {observed}\n")?;
     }
     if rows.is_empty() {
         writeln!(
@@ -3485,9 +3482,9 @@ struct SignInAge {
     human: String,
 }
 
-fn sign_in_age(raw: &str, observed_at: DateTime<Utc>) -> Option<SignInAge> {
-    let timestamp = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
-    let seconds = observed_at.signed_duration_since(timestamp).num_seconds();
+fn sign_in_age(raw: &str, observed_at: Timestamp) -> Option<SignInAge> {
+    let timestamp: Timestamp = raw.parse().ok()?;
+    let seconds = observed_at.duration_since(timestamp).as_secs();
     Some(SignInAge {
         seconds,
         human: human_age(seconds),
@@ -5444,9 +5441,7 @@ mod tests {
                 }),
             ),
         ]);
-        let observed_at = DateTime::parse_from_rfc3339("2026-08-31T01:01:01Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let observed_at = "2026-08-31T01:01:01Z".parse::<Timestamp>().unwrap();
         let options = OutputOptions {
             format: OutputFormat::Table,
             select: String::new(),
@@ -5479,9 +5474,7 @@ mod tests {
                 "lastSignInRequestId": "request-id"
             }),
         )]);
-        let observed_at = DateTime::parse_from_rfc3339("2026-08-31T00:01:30Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let observed_at = "2026-08-31T00:01:30Z".parse::<Timestamp>().unwrap();
         let options = OutputOptions {
             format: OutputFormat::Json,
             select: String::new(),
