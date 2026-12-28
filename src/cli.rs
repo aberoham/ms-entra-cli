@@ -2241,7 +2241,7 @@ async fn run_audit_login(
         .sign_in_audit(flow, cli.verbose)
         .await
         .map_err(|error| error.context("audit login failed"))?;
-    if !signed_in.email.eq_ignore_ascii_case(&email) {
+    if !signed_in.is_account(&account) {
         return Err(EntraError::AuditAccountMismatch {
             expected: email,
             signed_in: signed_in.email,
@@ -8005,20 +8005,50 @@ mod tests {
         );
     }
 
+    /// Makes the accounts directory one that can be read but not written,
+    /// so a sign-in finds no account there and then fails to save one.
+    /// Windows has no such mode, so there a file stands where the directory
+    /// should be, which a read reports as nothing found.
+    fn unwritable_accounts(config: &ConfigDir) -> impl Drop {
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+        let accounts = config.directory.path().join("accounts");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::remove_dir(&accounts).unwrap();
+            std::fs::write(&accounts, b"not a directory").unwrap();
+        }
+        Restore(accounts)
+    }
+
     #[tokio::test]
     async fn a_first_sign_in_that_cannot_save_its_account_leaves_no_token() {
         let config = ConfigDir::new(&[], "");
         let store = Arc::new(crate::secrets::test_support::MemoryStore::default());
         // Nothing can be saved where the accounts directory should be.
-        let accounts = config.directory.path().join("accounts");
-        std::fs::remove_dir(&accounts).unwrap();
-        std::fs::write(&accounts, b"not a directory").unwrap();
+        let _unwritable = unwritable_accounts(&config);
 
         assert!(
             sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
                 .await
                 .is_err()
         );
+        // The token was stored and then removed, not merely never written.
+        assert!(store.locks() > 0);
         assert!(store.keys().is_empty(), "{:?}", store.keys());
     }
 
@@ -8034,15 +8064,18 @@ mod tests {
             r#"{"access_token":"working","refresh_token":"kept"}"#,
         )
         .unwrap();
-        let accounts = config.directory.path().join("accounts");
-        std::fs::remove_dir(&accounts).unwrap();
-        std::fs::write(&accounts, b"not a directory").unwrap();
+        let _unwritable = unwritable_accounts(&config);
 
         assert!(
             sign_in(store.clone(), DIRECTORY_A, "home-access", home_profile())
                 .await
                 .is_err()
         );
-        assert!(stored_access_token(&store, "jane@example.test").is_some());
+        // The sign-in got as far as replacing the token, and the failed
+        // save did not then remove it.
+        assert_eq!(
+            stored_access_token(&store, "jane@example.test").as_deref(),
+            Some("home-access")
+        );
     }
 }
