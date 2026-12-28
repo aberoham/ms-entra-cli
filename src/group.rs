@@ -10,10 +10,8 @@ use crate::cli::classify_proxy_address;
 use crate::error::{EntraError, Result};
 use crate::graph::{group_read_permission, is_name_key, odata_literal, GraphClient};
 use crate::model::{GroupMember, GroupRecord, MemberType};
-use serde_json::Value;
-
 use crate::output::{
-    columns, sanitize, write_plain_record, write_pretty_json, write_rows, OutputFormat,
+    columns, sanitize, write_plain_fields, write_pretty_json, write_rows, OutputFormat,
     OutputOptions,
 };
 
@@ -261,7 +259,6 @@ fn write_group_record(
     if output.format == OutputFormat::Plain {
         // Every field has a line, empty when the group has no value for
         // it, so the lines do not depend on the group.
-        let record = serde_json::to_value(group)?;
         let fields = [
             "id",
             "displayName",
@@ -273,10 +270,7 @@ fn write_group_record(
             "onPremisesSamAccountName",
             "createdDateTime",
         ];
-        return write_plain_record(
-            writer,
-            fields.map(|field| (field, record.get(field).unwrap_or(&Value::Null))),
-        );
+        return write_plain_fields(writer, group, &fields);
     }
     let fields = [
         ("Display name", group.display_name.as_str()),

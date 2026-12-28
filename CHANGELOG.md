@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Breaking:** print `audit query create`, `audit query get`, `policy security-defaults` and `reports settings` with `--plain` as `field<TAB>value` lines named as in `--json`, like every other single record. They printed table labels: `Record types` is now `recordTypeFilters`, `Security Defaults<TAB>disabled` is `isEnabled<TAB>false`, and the report settings line is `displayConcealedNames`. An audit query prints every field, where it used to leave out the empty ones, and its lists are compact JSON. `--select` no longer has an effect on these four with `--plain`. Tables and JSON are unchanged.
 - With `--wrap-untrusted`, mark the text a JSON error takes from the directory or from Graph: the people or groups an ambiguous key matched, the near match of an inexact name, and Graph's own message. An `untrustedNotice` beside `error` explains the markers. `error.code` and `error.status` are unchanged, and the instructions `entra` adds stay outside the markers. Someone who could choose a display name could until now put unmarked text into the error of a command that had asked for markers.
 - With `--wrap-untrusted`, mark the person named in the `notice:` on standard error that a name was matched, for `--json` and `user get --jsonl`.
 - Say in the help and documentation that `--wrap-untrusted` leaves addresses, sign-in names, aliases and object IDs unmarked outside audit output.

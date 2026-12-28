@@ -42,7 +42,7 @@ use crate::output::{
     write_licence_holders, write_managed_users, write_plain_record, write_pretty_json,
     write_report_settings, write_rows, write_skus, write_users, OutputFormat, OutputOptions,
 };
-use crate::policy::{run_policy, PolicyArgs};
+use crate::policy::{run_policy, PolicyArgs, PolicyCommand};
 use crate::secrets::{CredentialLock, CredentialStore, KeyringStore};
 use crate::succession::fill_next_enabled_managers;
 use crate::user_batch::{collect_inputs, needs_sign_in, run_batch};
@@ -137,7 +137,7 @@ results alone"
         long_help = "\
 Print tab-separated values with no header row, for scripts. A list prints \
 one row per item. A single record, such as 'user get', 'group get', \
-'auth status' or 'version', prints one 'field<TAB>value' line per field, \
+'audit query get', 'auth status' or 'version', prints one 'field<TAB>value' line per field, \
 named as in --json. \
 A value that is a list or an object is printed as compact JSON; an empty \
 value is left empty. Tabs and line breaks inside a value become spaces. \
@@ -1692,6 +1692,10 @@ fn table_columns(command: &Command, plain: bool) -> Option<&'static [&'static st
         Command::Group(GroupArgs { command }) => command.columns(),
         Command::Mfa(MfaArgs { command }) => command.columns(),
         Command::Domains(DomainsArgs { command }) => command.columns(),
+        // One record: --plain prints its fields, which --select does not pick.
+        Command::Policy(PolicyArgs {
+            command: PolicyCommand::SecurityDefaults,
+        }) if plain => None,
         Command::Policy(PolicyArgs { command }) => command.columns(),
         Command::Licences(LicencesArgs { command }) => match command {
             LicencesCommand::List => Some(columns::SKUS),
@@ -1705,13 +1709,15 @@ fn table_columns(command: &Command, plain: bool) -> Option<&'static [&'static st
             ReportsCommand::CopilotUsage(_) => Some(columns::COPILOT_USAGE),
             ReportsCommand::CopilotSummary(_) => Some(columns::COPILOT_APPS),
             ReportsCommand::CopilotTrend(_) => Some(columns::COPILOT_TREND),
-            ReportsCommand::Settings => Some(columns::REPORT_SETTINGS),
+            ReportsCommand::Settings => (!plain).then_some(columns::REPORT_SETTINGS),
         },
         Command::Audit(AuditArgs {
             command: AuditCommand::Query(query),
         }) => match query.command {
             QueryCommand::List => Some(columns::AUDIT_QUERIES),
-            QueryCommand::Create(_) | QueryCommand::Get(_) => Some(columns::AUDIT_QUERY),
+            QueryCommand::Create(_) | QueryCommand::Get(_) => {
+                (!plain).then_some(columns::AUDIT_QUERY)
+            }
         },
         Command::Audit(AuditArgs {
             command: AuditCommand::Records(records),
@@ -7323,6 +7329,18 @@ mod tests {
             Some(columns::COMPANY_USAGE)
         );
         assert_eq!(columns_of(&["auth", "status"], false), None);
+        // A table of labels and values, but one record with --plain.
+        for (args, headers) in [
+            (&["audit", "query", "get", "x"][..], columns::AUDIT_QUERY),
+            (
+                &["policy", "security-defaults"][..],
+                columns::SECURITY_DEFAULTS,
+            ),
+            (&["reports", "settings"][..], columns::REPORT_SETTINGS),
+        ] {
+            assert_eq!(columns_of(args, false), Some(headers));
+            assert_eq!(columns_of(args, true), None);
+        }
     }
 
     #[test]
