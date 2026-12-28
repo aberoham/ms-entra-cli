@@ -207,7 +207,9 @@ by an account file that cannot be read. Two limits: a stored account with no
 `object_id` is another object only when both tenants are specific and differ,
 and the credential store is shared by every `ENTRA_CONFIG_DIR`, so the check
 sees only the accounts of the directory in use. The audit sign-in keeps the plain address, mail else sign-in
-name.
+name, and `AuditSignIn::is_account` matches it to the everyday account by
+directory object when both record one, else by address or sign-in name, so an
+account stored under its sign-in name can still add an audit sign-in.
 
 Never change the permissions of a configuration directory that already
 exists. Create missing ones with mode `0700` given at creation, refuse the

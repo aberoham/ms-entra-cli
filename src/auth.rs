@@ -400,11 +400,30 @@ pub enum SignInFlow {
 #[derive(Clone)]
 pub struct AuditSignIn {
     pub email: String,
+    /// The sign-in name, in lower case; an everyday account is stored under
+    /// it when its mail address was already another account's name.
+    pub sign_in_name: String,
+    /// The directory object that signed in, or empty when Graph sent none.
+    pub object_id: String,
     pub display_name: String,
     /// The scope the identity platform reported, or empty when it reported
     /// none.
     pub granted_scope: String,
     pub refresh_token: String,
+}
+
+impl AuditSignIn {
+    /// Whether this sign-in is the stored everyday account: the same
+    /// directory object when both record one, else the same address or
+    /// sign-in name.
+    pub fn is_account(&self, account: &AccountInfo) -> bool {
+        if !self.object_id.is_empty() && !account.object_id.is_empty() {
+            return self.object_id.eq_ignore_ascii_case(&account.object_id);
+        }
+        account.email.eq_ignore_ascii_case(&self.email)
+            || (!self.sign_in_name.is_empty()
+                && account.email.eq_ignore_ascii_case(&self.sign_in_name))
+    }
 }
 
 impl std::fmt::Debug for AuditSignIn {
@@ -686,6 +705,8 @@ impl Authenticator {
         let me = self.signed_in_profile(&token.access_token).await?;
         Ok(AuditSignIn {
             email: me.address()?,
+            sign_in_name: me.user_principal_name.trim().to_ascii_lowercase(),
+            object_id: me.id,
             display_name: me.display_name,
             granted_scope: token.scope,
             refresh_token: token.refresh_token,
@@ -1416,7 +1437,6 @@ fn account_file_path(email: &str) -> Result<PathBuf> {
     Ok(config::accounts_dir()?.join(format!("{lowered}.json")))
 }
 
-/// The account a file records, or `None` when there is no readable one.
 /// The account saved under `name`, for deciding whose name it is. A name
 /// that cannot name a file names no stored account. A file that is there
 /// but cannot be read or decoded is an error: taking it for a free name
@@ -1978,6 +1998,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(token.refresh_token, "secret");
+    }
+
+    #[test]
+    fn an_audit_sign_in_is_matched_to_its_account_by_object_then_by_name() {
+        let signed_in = |object_id: &str| AuditSignIn {
+            email: "jane@example.test".into(),
+            sign_in_name: "jane_example.test#ext#@other.example.test".into(),
+            object_id: object_id.into(),
+            display_name: String::new(),
+            granted_scope: String::new(),
+            refresh_token: String::new(),
+        };
+        let stored = |email: &str, object_id: &str| AccountInfo {
+            email: email.into(),
+            display_name: String::new(),
+            tenant_id: String::new(),
+            client_id: String::new(),
+            login_time: String::new(),
+            object_id: object_id.into(),
+        };
+        // A guest stored under its sign-in name is the same account.
+        let guest = "jane_example.test#ext#@other.example.test";
+        assert!(signed_in("a2").is_account(&stored(guest, "A2")));
+        assert!(signed_in("").is_account(&stored(guest, "")));
+        // The same mail on a different object is not.
+        assert!(!signed_in("a2").is_account(&stored("jane@example.test", "a1")));
+        // Without an object id on one side, the names decide.
+        assert!(signed_in("a2").is_account(&stored("jane@example.test", "")));
+        assert!(!signed_in("").is_account(&stored("other@example.test", "")));
     }
 
     #[test]
