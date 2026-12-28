@@ -563,7 +563,8 @@ name prefixes, so a short key cannot single out someone by an address such as
   that person's name: `"Sam"` can find Samantha Jones when the Sam you meant
   has left.
   When the command is retried with another account, the warning is printed
-  again only if that account finds someone else.
+  again only if that account finds someone else, or matches the same person
+  differently.
 - **`--json` and `--plain`** accept only an exact display name or surname,
   ignoring case, because scripts do not read warnings. A key that only starts
   someone's name fails with the error code `InexactNameMatch`, which names the

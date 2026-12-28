@@ -7259,6 +7259,15 @@ mod tests {
                 );
             }
         }
+
+        // The same person by a looser match gets the stronger warning.
+        let output = table_output();
+        announce(output.clone(), "Samantha Jones", samantha()).await;
+        let mut renamed = samantha();
+        renamed["displayName"] = json!("Samantha Jones-Smith");
+        renamed["surname"] = json!("Smith");
+        let (_, stdout, _) = announce(output.clone(), "Samantha Jones", renamed).await;
+        assert!(stdout.starts_with("WARNING:"), "{stdout}");
     }
 
     #[tokio::test]

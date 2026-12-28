@@ -2420,7 +2420,7 @@ mod tests {
             .and(path("/v1.0/users"))
             .and(query_param("$top", "999"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "value": [person("00000000-0000-4000-8000-000000000046", "Alex Smith")],
+                "value": vec![person("00000000-0000-4000-8000-000000000046", "Alex Smith"); 999],
                 "@odata.nextLink": next,
             })))
             .mount(&server)
@@ -2438,7 +2438,7 @@ mod tests {
             .search_users("Alex", 5_000)
             .await
             .unwrap();
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 1_000);
     }
 
     #[tokio::test]
