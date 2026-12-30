@@ -88,7 +88,7 @@ pub struct NamedUser {
 /// chosen; otherwise a single exact display name among the rest. A surname
 /// alone never chooses, because "Lee" can be one person's surname and
 /// another's first name.
-/// is. Anything else is left ambiguous.
+/// Anything else is left ambiguous.
 fn choose_named(key: &str, found: &[User]) -> Option<usize> {
     let lowered: Vec<String> = found
         .iter()
@@ -121,8 +121,6 @@ fn choose_named(key: &str, found: &[User]) -> Option<usize> {
     }
 }
 
-/// A person as `Name <sign-in name>`, sanitised because it ends up in error
-/// messages that reach both the terminal and JSON.
 /// The clause a name-match warning or notice adds when other matches were
 /// set aside, or an empty string. The labels are already sanitised.
 pub fn set_aside_clause(set_aside: &[String]) -> String {
@@ -133,12 +131,21 @@ pub fn set_aside_clause(set_aside: &[String]) -> String {
     }
 }
 
+/// A person as `Name <sign-in name>`, sanitised because it ends up in error
+/// messages that reach both the terminal and JSON. A guest and a disabled
+/// account are marked, because a name can match one beside a colleague who
+/// was meant. Without `accountEnabled` in the answer nothing is claimed.
 pub fn person_label(user: &User) -> String {
+    let state = match (is_guest(user), user.account_enabled == Some(false)) {
+        (true, true) => " (guest, disabled)",
+        (true, false) => " (guest)",
+        (false, true) => " (disabled)",
+        (false, false) => "",
+    };
     format!(
-        "{} <{}>{}",
+        "{} <{}>{state}",
         sanitize(&user.display_name),
         sanitize(&user.user_principal_name),
-        if is_guest(user) { " (guest)" } else { "" }
     )
 }
 
@@ -3495,6 +3502,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.len(), 1_000);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_account_found_by_name_is_named_as_one() {
+        let mut left = person("00000000-0000-4000-8000-000000000048", "Alex Smith");
+        left["accountEnabled"] = json!(false);
+        let mut colleague = person("00000000-0000-4000-8000-000000000049", "Alex Smithson");
+        colleague["accountEnabled"] = json!(true);
+        let server = MockServer::start().await;
+        mount_name_search(&server, vec![left.clone(), colleague]).await;
+        let named = client(&server)
+            .await
+            .resolve_by_name("Alex Smith")
+            .await
+            .unwrap();
+        assert!(person_label(&named.user).ends_with("> (disabled)"));
+        assert_eq!(named.set_aside.len(), 1);
+        assert!(named.set_aside[0].ends_with('>'), "{:?}", named.set_aside);
+
+        left["userType"] = json!("Guest");
+        let guest: User = serde_json::from_value(left).unwrap();
+        assert!(person_label(&guest).ends_with("> (guest, disabled)"));
     }
 
     #[tokio::test]

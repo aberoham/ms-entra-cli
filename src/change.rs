@@ -212,6 +212,11 @@ impl ChangeReport {
         }
     }
 
+    /// Takes a field out again, such as a warning that no longer applies.
+    pub fn unset(&mut self, name: &'static str) {
+        self.fields.retain(|(field, _)| *field != name);
+    }
+
     pub fn wrap_untrusted(&self, id: &str) -> Self {
         let mut out = self.clone();
         let mark = |value: &mut Value| {

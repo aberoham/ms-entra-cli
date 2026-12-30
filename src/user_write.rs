@@ -296,7 +296,10 @@ Examples:
         long_about = "\
 Assign one of the tenant's licences to a person, with every service plan \
 on. Name the licence as 'entra licences list' shows it, or by SKU id. The \
-person needs a usage location; set one with 'entra user update'.
+person needs a usage location; set one with 'entra user update', or \
+in the Microsoft 365 admin center for an account synchronised from \
+on-premises. Nothing is sent when the person \
+already has the licence directly with every plan on.
 
 This changes the directory, with the same confirmation, --yes, --dry-run and \
 --no-write as the other user changes. A licence costs money.",
@@ -318,7 +321,8 @@ Examples:
         long_about = "\
 Remove one directly assigned licence from a person. Data in the services of \
 that licence, such as a mailbox, is kept for a time and then deleted. A \
-licence the person has through a group is removed from the group instead.
+licence the person has only through a group is refused: change the group \
+instead. Nothing is sent when the person does not have the licence.
 
 This changes the directory, with the same confirmation, --yes, --dry-run and \
 --no-write as the other user changes."
@@ -686,6 +690,10 @@ impl Person {
         }
     }
 
+    fn is_synchronised(&self) -> bool {
+        self.on_premises_sync_enabled == Some(Some(true))
+    }
+
     /// Refuses a person whose account is mastered on-premises.
     pub(crate) fn cloud_only(&self) -> Result<()> {
         match self.on_premises_sync_enabled {
@@ -721,6 +729,82 @@ pub(crate) async fn person(graph: &GraphClient, key: &str) -> Result<Person> {
     }
     found.id = id.to_string();
     Ok(found)
+}
+
+/// How a person holds one licence, from `licenseAssignmentStates`. `Some(true)`
+/// is an assignment that works with every plan on; `Some(false)` one with
+/// plans off or an error.
+#[derive(Debug, Default)]
+struct Held {
+    directly: Option<bool>,
+    /// The best of the groups that give it.
+    through_group: Option<bool>,
+    /// Some assignment is active, so the person has a unit already.
+    active: bool,
+}
+
+/// One way a licence reached a person: `assignedByGroup` is null for a direct
+/// assignment and the group's id for an inherited one.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LicenceState {
+    #[serde(default)]
+    sku_id: Option<String>,
+    #[serde(default, deserialize_with = "crate::model::present")]
+    assigned_by_group: Option<Option<String>>,
+    #[serde(default)]
+    disabled_plans: Option<Vec<Value>>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// Reads how the person holds the licence now. An answer that does not say
+/// is refused, not taken for "not held".
+async fn held(graph: &GraphClient, who: &Person, sku_id: Uuid) -> Result<Held> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Answer {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        license_assignment_states: Option<Vec<LicenceState>>,
+    }
+    const NOT_SAID: &str = "Graph did not say which licences the person holds";
+    let answer: Answer = graph
+        .get_user_properties(who.uuid()?, &["id", "licenseAssignmentStates"])
+        .await?;
+    let states = answer
+        .license_assignment_states
+        .filter(|_| answer.id.eq_ignore_ascii_case(&who.id))
+        .ok_or_else(|| who.refuse(NOT_SAID))?;
+    let mut held = Held::default();
+    for row in states {
+        let is_id = |text: &str| Uuid::parse_str(text).ok();
+        let Some(sku) = row.sku_id.as_deref().and_then(is_id) else {
+            return Err(who.refuse(NOT_SAID));
+        };
+        if sku != sku_id {
+            continue;
+        }
+        let (Some(by_group), Some(plans_off), Some(state)) =
+            (row.assigned_by_group, row.disabled_plans, row.state)
+        else {
+            return Err(who.refuse(NOT_SAID));
+        };
+        if by_group.as_deref().is_some_and(|id| is_id(id).is_none()) {
+            return Err(who.refuse(NOT_SAID));
+        }
+        let active = state.eq_ignore_ascii_case("active");
+        held.active |= active || state.eq_ignore_ascii_case("activewitherror");
+        let in_full = active && plans_off.is_empty();
+        let way = if by_group.is_some() {
+            &mut held.through_group
+        } else {
+            &mut held.directly
+        };
+        *way = Some(in_full || *way == Some(true));
+    }
+    Ok(held)
 }
 
 /// Refuses a change to the account the command itself is signed in with.
@@ -1295,6 +1379,23 @@ async fn set_enabled(
     report.write(writer, output, &sentence)
 }
 
+/// Whether every unit the tenant pays for is in use, as far as the counts
+/// say. Several subscriptions can carry one product, so they are added up.
+/// A count Graph left out reads as 0, so no paid units proves nothing.
+fn used_up(skus: &[crate::model::SubscribedSku], sku_id: Uuid) -> bool {
+    let id = sku_id.to_string();
+    let (used, paid) = skus
+        .iter()
+        .filter(|sku| sku.sku_id.eq_ignore_ascii_case(&id))
+        .fold((0u64, 0u64), |(used, paid), sku| {
+            (
+                used.saturating_add(sku.consumed_units),
+                paid.saturating_add(sku.prepaid_units.enabled),
+            )
+        });
+    paid > 0 && used >= paid
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn licence(
     writer: &mut impl Write,
@@ -1329,29 +1430,96 @@ async fn licence(
         .find(|known| known.sku_id.eq_ignore_ascii_case(&sku_id.to_string()))
         .map(|known| sanitize(&known.sku_part_number))
         .unwrap_or_default();
-    if add && who.usage_location.as_deref().unwrap_or_default().is_empty() {
-        return Err(who.refuse(
-            "the person has no usage location, which a licence needs; set one with 'entra user update <USER> --usage-location <CC>'",
-        ));
-    }
+    let held = held(graph, &who, sku_id).await?;
     let action = if add { "add-licence" } else { "remove-licence" };
     let mut report = who
         .report(action)
         .field("skuId", sku_id.to_string())
         .field("skuPartNumber", name.clone());
+    if !add && held.directly.is_none() && held.through_group.is_some() {
+        return Err(who.refuse(
+            "the person has this licence only through a group; remove them from the group, or the licence from the group",
+        ));
+    }
+    let nothing_to_do = if add {
+        held.directly == Some(true)
+    } else {
+        held.directly.is_none()
+    };
+    if nothing_to_do {
+        report.set("outcome", "unchanged");
+        let sentence = if add {
+            format!("{} already has the licence {name}.", who.label())
+        } else {
+            format!("{} does not have the licence {name}.", who.label())
+        };
+        return report.write(writer, output, &format!("{sentence} Nothing was sent."));
+    }
+    if add && who.usage_location.as_deref().unwrap_or_default().is_empty() {
+        return Err(who.refuse(if who.is_synchronised() {
+            "the person has no usage location, which a licence needs; the account is synchronised from on-premises Active Directory, and 'entra user update' refuses those, so set the location in the Microsoft 365 admin center, or on-premises if your organisation synchronises it from there"
+        } else {
+            "the person has no usage location, which a licence needs; set one with 'entra user update <USER> --usage-location <CC>'"
+        }));
+    }
     let plan = if add {
         format!("assign the licence {name} to {}", who.label())
     } else {
         format!("take the licence {name} away from {}", who.label())
     };
-    if flags.dry_run {
-        return report.write(writer, output, &format!("Would {plan}. Nothing was sent."));
+    // What the operator should know. In the report as well, because --yes
+    // asks no question.
+    let mut warnings: Vec<&str> = Vec::new();
+    if add && held.directly.is_some() {
+        warnings.push(
+            "They had it already, with some of its service plans off or an error; this turns every plan on.",
+        );
     }
-    let note = if add {
-        "It uses one of the tenant's paid licences."
-    } else {
-        "Their data in the services of that licence is kept for a time and then deleted."
+    match (add, held.through_group) {
+        (_, None) => {}
+        (true, Some(true)) => warnings.push("They also have it through a group."),
+        (false, Some(true)) => warnings
+            .push("They also have it through a group, with every service plan on, and keep it that way."),
+        (true, Some(false)) => warnings.push(
+            "They also have it through a group, with some of its service plans off or an error.",
+        ),
+        (false, Some(false)) => warnings.push(
+            "They also have it through a group, but with some of its service plans off or an error, so they can lose services.",
+        ),
+    }
+    let lasting = warnings.join(" ");
+    if add && !held.active && used_up(&skus, sku_id) {
+        warnings.push(
+            "Every unit of this licence the tenant pays for is in use, so Graph may refuse it.",
+        );
+    }
+    let warning = warnings.join(" ");
+    if !warning.is_empty() {
+        report.set("warning", warning.clone());
+    }
+    let after = |text: &str| {
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!(" {text}")
+        }
     };
+    if flags.dry_run {
+        return report.write(
+            writer,
+            output,
+            &format!("Would {plan}.{} Nothing was sent.", after(&warning)),
+        );
+    }
+    let note = if add && !held.active {
+        "It uses one of the tenant's paid licences."
+    } else if !add && held.through_group != Some(true) {
+        "Their data in the services of that licence is kept for a time and then deleted."
+    } else {
+        ""
+    };
+    let note = format!("{note}{}", after(&warning));
+    let note = note.trim_start();
     confirm(asker, flags, &plan, note, "yes", "yes")?;
     let (adding, removing): (&[Uuid], &[Uuid]) = if add {
         (&[sku_id], &[])
@@ -1378,10 +1546,20 @@ async fn licence(
         }
     }
     report.set("outcome", if add { "assigned" } else { "removed" });
-    let sentence = if add {
-        format!("Assigned the licence {name} to {}.", who.label())
+    // Whether a unit was free is settled now.
+    if lasting.is_empty() {
+        report.unset("warning");
     } else {
-        format!("Took the licence {name} away from {}.", who.label())
+        report.set("warning", lasting.clone());
+    }
+    let lasting = after(&lasting);
+    let sentence = if add {
+        format!("Assigned the licence {name} to {}.{lasting}", who.label())
+    } else {
+        format!(
+            "Took the licence {name} away from {}.{lasting}",
+            who.label()
+        )
     };
     report.write(writer, output, &sentence)
 }
@@ -1768,7 +1946,8 @@ mod tests {
             "accountEnabled": true,
             "onPremisesSyncEnabled": null,
             "userType": "Member",
-            "usageLocation": "GB"
+            "usageLocation": "GB",
+            "licenseAssignmentStates": []
         });
         change(&mut person);
         person
@@ -2279,6 +2458,13 @@ mod tests {
         let (outcome, _) = run(&server, &add, &mut nobody(), OutputFormat::Json).await;
         assert!(outcome.unwrap_err().to_string().contains("usage location"));
         // Taking one away needs no usage location.
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |person| {
+            person["usageLocation"] = Value::Null;
+            person["licenseAssignmentStates"] = json!([assignment(None, &[], "Active")]);
+        })
+        .await;
+        mount_skus(&server).await;
         Mock::given(method("POST"))
             .and(path(format!("/v1.0/users/{PERSON}/assignLicense")))
             .and(body_json(
@@ -2299,6 +2485,222 @@ mod tests {
             written.starts_with("Took the licence O365_BUSINESS_ESSENTIALS away"),
             "{written}"
         );
+    }
+
+    fn assignment(group: Option<&str>, plans_off: &[&str], state: &str) -> Value {
+        json!({
+            "skuId": SKU, "assignedByGroup": group,
+            "disabledPlans": plans_off, "state": state, "error": "None"
+        })
+    }
+
+    #[tokio::test]
+    async fn a_licence_plan_says_how_the_person_holds_it_now() {
+        const GROUP: &str = "00000000-0000-4000-8000-0000000000aa";
+        let direct = || assignment(None, &[], "Active");
+        let group = || assignment(Some(GROUP), &[], "Active");
+        let partial = || assignment(None, &[SKU], "Active");
+        let failed = || assignment(None, &[], "Error");
+        let other = json!({ "skuId": GROUP, "assignedByGroup": null, "disabledPlans": [], "state": "Active" });
+        let without = |property: &str| {
+            let mut row = direct();
+            row.as_object_mut().unwrap().remove(property);
+            json!([row])
+        };
+        let blank = |property: &str| {
+            let mut row = direct();
+            row[property] = json!("");
+            json!([row])
+        };
+        let group_failed = || assignment(Some(GROUP), &[], "Error");
+        let group_partial = || assignment(Some(GROUP), &[SKU], "Active");
+        // What the person holds, whether it is added, the outcome (or part of
+        // the refusal) and part of the warning.
+        for (states, add, outcome, warning) in [
+            (json!([]), true, "dry-run", ""),
+            (json!([other.clone()]), true, "dry-run", ""),
+            (json!([direct()]), true, "unchanged", ""),
+            (json!([direct(), group()]), true, "unchanged", ""),
+            (json!([partial()]), true, "dry-run", "plans off"),
+            (json!([failed()]), true, "dry-run", "or an error"),
+            (json!([group()]), true, "dry-run", "through a group"),
+            (json!([]), false, "unchanged", ""),
+            (json!([other]), false, "unchanged", ""),
+            (json!([direct()]), false, "dry-run", ""),
+            (json!([failed()]), false, "dry-run", ""),
+            (json!([direct(), group()]), false, "dry-run", "keep it"),
+            (json!([group()]), false, "only through a group", ""),
+            (json!([group_failed()]), true, "dry-run", "or an error"),
+            (
+                json!([direct(), group_failed()]),
+                false,
+                "dry-run",
+                "can lose services",
+            ),
+            (
+                json!([direct(), group_partial()]),
+                false,
+                "dry-run",
+                "can lose services",
+            ),
+            (
+                json!([direct(), group_failed(), group()]),
+                false,
+                "dry-run",
+                "keep it",
+            ),
+            (without("assignedByGroup"), true, "did not say which", ""),
+            (without("assignedByGroup"), false, "did not say which", ""),
+            (without("disabledPlans"), true, "did not say which", ""),
+            (without("state"), true, "did not say which", ""),
+            (without("skuId"), true, "did not say which", ""),
+            (blank("skuId"), false, "did not say which", ""),
+            (blank("assignedByGroup"), false, "did not say which", ""),
+            (Value::Null, true, "did not say which", ""),
+            (Value::Null, false, "did not say which", ""),
+        ] {
+            let server = MockServer::start().await;
+            mount_person(&server, PERSON, "Alex Example", |person| {
+                person["licenseAssignmentStates"] = states.clone();
+            })
+            .await;
+            mount_skus(&server).await;
+            let (key, sku, flags) = (PERSON.to_owned(), SKU.to_owned(), DRY);
+            let change = if add {
+                UserChange::AddLicence { key, sku, flags }
+            } else {
+                UserChange::RemoveLicence { key, sku, flags }
+            };
+            let case = format!("{states} add={add}");
+            let (result, written) = run(&server, &change, &mut nobody(), OutputFormat::Json).await;
+            match result {
+                Ok(()) => {
+                    let report = results(&written);
+                    assert_eq!(report["outcome"], outcome, "{case}");
+                    let said = report["warning"].as_str().unwrap_or_default();
+                    assert!(said.contains(warning), "{case}: {said}");
+                    assert_eq!(said.is_empty(), warning.is_empty(), "{case}: {said}");
+                    let (_, sentence) =
+                        run(&server, &change, &mut nobody(), OutputFormat::Table).await;
+                    assert!(sentence.contains(warning), "{case}: {sentence}");
+                }
+                Err(error) => assert!(error.to_string().contains(outcome), "{case}: {error}"),
+            }
+            assert!(sent_changes(&server).await.is_empty(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_used_up_licence_is_said_before_and_not_after() {
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |_| {}).await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/subscribedSkus"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [{
+                "skuId": SKU, "skuPartNumber": "O365_BUSINESS_ESSENTIALS",
+                "consumedUnits": 5, "prepaidUnits": { "enabled": 5 }
+            }]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1.0/users/{PERSON}/assignLicense")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": PERSON })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let add = |flags| UserChange::AddLicence {
+            key: PERSON.into(),
+            sku: SKU.into(),
+            flags,
+        };
+        let (_, dry) = run(&server, &add(DRY), &mut nobody(), OutputFormat::Json).await;
+        assert!(results(&dry)["warning"]
+            .as_str()
+            .unwrap()
+            .contains("in use"));
+        let (outcome, done) = run(&server, &add(YES), &mut nobody(), OutputFormat::Json).await;
+        outcome.unwrap();
+        assert_eq!(results(&done)["outcome"], "assigned");
+        assert!(results(&done).get("warning").is_none(), "{done}");
+    }
+
+    #[tokio::test]
+    async fn a_warning_that_still_holds_is_in_the_report_of_an_unattended_change() {
+        let group = "00000000-0000-4000-8000-0000000000aa";
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |person| {
+            person["licenseAssignmentStates"] = json!([
+                assignment(None, &[SKU], "Active"),
+                assignment(Some(group), &[], "Error"),
+            ]);
+        })
+        .await;
+        mount_skus(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1.0/users/{PERSON}/assignLicense")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": PERSON })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (key, sku) = (PERSON.to_owned(), SKU.to_owned());
+        let add = UserChange::AddLicence {
+            key,
+            sku,
+            flags: YES,
+        };
+        let (_, done) = run(&server, &add, &mut nobody(), OutputFormat::Json).await;
+        let warning = results(&done)["warning"].as_str().unwrap().to_owned();
+        assert!(warning.contains("turns every plan on"), "{warning}");
+        assert!(warning.contains("through a group"), "{warning}");
+
+        // A failed group assignment does not hide that the data is lost.
+        let (key, sku) = (PERSON.to_owned(), SKU.to_owned());
+        let remove = UserChange::RemoveLicence {
+            key,
+            sku,
+            flags: ASK,
+        };
+        let mut asker = Typed(vec!["yes"], Vec::new());
+        let (outcome, _) = run(&server, &remove, &mut asker, OutputFormat::Json).await;
+        outcome.unwrap();
+        assert!(asker.1[0].contains("then deleted"), "{}", asker.1[0]);
+        assert!(asker.1[0].contains("can lose services"), "{}", asker.1[0]);
+    }
+
+    #[test]
+    fn units_are_counted_over_every_subscription_to_a_product() {
+        let row = |used: u64, paid: u64| {
+            serde_json::from_value(json!({
+                "skuId": SKU, "consumedUnits": used, "prepaidUnits": { "enabled": paid }
+            }))
+            .unwrap()
+        };
+        let id = Uuid::parse_str(SKU).unwrap();
+        assert!(!used_up(&[row(5, 5), row(0, 20)], id));
+        assert!(!used_up(&[row(0, 20), row(6, 5)], id));
+        assert!(used_up(&[row(5, 5), row(20, 20)], id));
+        assert!(!used_up(&[row(0, 0)], id));
+    }
+
+    #[tokio::test]
+    async fn a_synchronised_person_is_not_sent_to_a_command_that_refuses_them() {
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |person| {
+            person["usageLocation"] = Value::Null;
+            person["onPremisesSyncEnabled"] = json!(true);
+        })
+        .await;
+        mount_skus(&server).await;
+        let add = UserChange::AddLicence {
+            key: PERSON.into(),
+            sku: SKU.into(),
+            flags: DRY,
+        };
+        let (outcome, _) = run(&server, &add, &mut nobody(), OutputFormat::Json).await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("on-premises"), "{message}");
+        assert!(message.contains("admin center"), "{message}");
+        assert!(!message.contains("--usage-location"), "{message}");
     }
 
     fn new_person(flags: WriteFlags) -> UserChange {

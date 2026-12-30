@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Read how the person holds the licence in `user add-licence` and `remove-licence`. The commands report `unchanged` when there is nothing to do, refuse to remove a licence held only through a group, and warn when no unit is free or the licence is held in part or through a group. A dry run showed the same plan for all of these.
+- Say in `user add-licence` where to set the usage location of a synchronised person: the Microsoft 365 admin center, or on-premises where it is synchronised from. The advice named `user update`, which refuses them.
+- Say in the help of `group list --finding` that the findings shown leave out the side that was not read.
+- Mark a disabled account as `(disabled)` when a name lookup names the people it found. An exact name could choose one over a colleague with a longer name without saying so.
+
 ## v0.20.0 - 2026-12-30
 
 This release follows v0.10.0, which added the commands that change the directory, with what two rounds of review and a test in a large directory found. It also tightens what `--scope` accepts.
