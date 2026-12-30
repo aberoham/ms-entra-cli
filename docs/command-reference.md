@@ -1315,7 +1315,9 @@ application registered in another organisation.
   file with a private key in it is refused before sign-in, so the key never
   leaves the computer. The certificates already held are read and sent back
   with the new one, because Graph replaces the whole list; if Graph returns
-  one of them without its public key, nothing is sent. The confirmation and
+  one of them without its public key, or without the list at all, nothing is
+  sent; the same holds for declared permissions, redirect addresses and
+  the scopes of a consent grant. The confirmation and
   the report give the new certificate's SHA-256 fingerprint
   (`sha256Fingerprint`), which `openssl x509 -noout -fingerprint -sha256`
   prints with colons. Sending the same certificate again reports

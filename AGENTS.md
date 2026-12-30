@@ -464,7 +464,10 @@ Preserve these rules:
   `role remove` refuses it too. `mfa remove-method` refuses the password and
   any kind of method it does not know. `app delete` and `app disable`
   refuse the application the command is signed in through, which
-  `GraphClient::is_own_application` knows from `with_client_id`, and
+  `GraphClient::is_own_application` knows from `with_client_id` and, when
+  the access token is a readable JWT, from the application the token names
+  (`token_application`): the credential store is shared, so the token may
+  have come through another registration than this configuration names.
   `app revoke` refuses to take its last scope. A command that changes a
   registration refuses an enterprise application whose registration
   belongs to another organisation.
@@ -529,9 +532,18 @@ Preserve these rules:
   commands read the list and send it back changed. Certificates are read
   with `$select=keyCredentials` alone, the read that returns their keys.
   A held certificate that comes back without its key stops the command
-  (`with_keys`). Because the confirmation can wait, `run_app_change` plans
-  again after an interactive confirmation and sends only when the
-  `Request` equals the one confirmed; the window left is the one between
+  (`with_keys`). A list Graph left out of its answer is not an empty list:
+  `Registration::was_read`, `certificates` and `GrantRecord::scopes` refuse
+  (`not_read`) instead of sending back a list nobody read, and so does a
+  missing `accountEnabled` or `appRoleAssignmentRequired`. A grant or a
+  role assignment is changed only when its row names this application
+  (`clientId`, `principalId` or `resourceId`), and `grant_of` picks none
+  of two. `find_permission` takes an id first and never one of two names
+  that differ in case. Because the confirmation can wait, `run_app_change`
+  plans again after an interactive confirmation and sends only when the
+  `Request`, the plan shown and its note equal the ones confirmed, since
+  deleting a grant is the same request whatever scopes it holds by then;
+  the window left is the one between
   that second read and the request. `--yes` has no such wait and plans
   once.
 - `app assign` and `unassign` take a person or a group and refuse an

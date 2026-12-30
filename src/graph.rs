@@ -319,6 +319,11 @@ pub struct GraphClient {
     /// The application (client) id the sign-in was made through; empty
     /// when the caller did not say.
     client_id: String,
+    /// The application the access token itself names, when it could be
+    /// read; empty otherwise. It can differ from `client_id` when another
+    /// configuration directory signed the same account in through another
+    /// registration, because the credential store is shared.
+    token_client_id: String,
 }
 
 /// What became of the one request that creates an audit query. It is sent
@@ -612,6 +617,7 @@ impl GraphClient {
             progress: None,
             granted: String::new(),
             client_id: String::new(),
+            token_client_id: String::new(),
         })
     }
 
@@ -631,9 +637,19 @@ impl GraphClient {
         self
     }
 
-    /// Whether `app_id` is the application this client is signed in through.
+    /// Records the application the access token names for itself, beside
+    /// the configured one, so that either is refused.
+    pub fn with_token_application(mut self, client_id: Option<String>) -> Self {
+        self.token_client_id = client_id.unwrap_or_default();
+        self
+    }
+
+    /// Whether `app_id` is the application this client is signed in
+    /// through: the one the configuration names, or the one the token names.
     pub fn is_own_application(&self, app_id: &str) -> bool {
-        !self.client_id.is_empty() && self.client_id.eq_ignore_ascii_case(app_id.trim())
+        [&self.client_id, &self.token_client_id]
+            .into_iter()
+            .any(|own| !own.is_empty() && own.eq_ignore_ascii_case(app_id.trim()))
     }
 
     /// Rewords a refusal for this sign-in: see

@@ -3759,7 +3759,8 @@ async fn change_client(
         cli.verbose,
     )?
     .with_granted_scopes(&token.scope)
-    .with_client_id(everyday_registration(&config, account).0);
+    .with_client_id(everyday_registration(&config, account).0)
+    .with_token_application(crate::auth::token_application(&token.access_token));
     let graph = match terminal_progress() {
         Some(sink) => graph.with_progress(sink),
         None => graph,

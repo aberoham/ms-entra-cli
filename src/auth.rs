@@ -390,6 +390,27 @@ pub struct TokenData {
     pub scope: String,
 }
 
+/// The application an access token names for itself: the `appid` claim of a
+/// Microsoft Graph token, or `azp`. Nothing is verified and nothing depends
+/// on it but one more refusal: `app delete`, `disable` and `revoke` also
+/// spare this application, which is the one the token came through even
+/// when the configuration names another. `None` when the token is not a
+/// readable JWT, which Microsoft does not promise it is.
+pub fn token_application(access_token: &str) -> Option<String> {
+    use base64::Engine;
+    let payload = access_token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    ["appid", "azp"]
+        .into_iter()
+        .find_map(|claim| claims.get(claim)?.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 /// Leaves both tokens out, so a debug print can never leak them.
 impl std::fmt::Debug for TokenData {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
