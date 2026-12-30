@@ -106,10 +106,10 @@ arbitrary `--scope` values without a read-only allowlist, with two
 exceptions that are refused: audit scopes (`AuditLogsQuery*`), and the
 permissions of those six flags unless that flag is given, so that
 each of those is requested only through its own flag. `--scope` still
-accepts any other write permission of Microsoft Graph. Some of those are
-broader than the ones the flags request, such as `Directory.ReadWrite.All`,
+accepts any other write permission of Microsoft Graph. Some of those cover
+all or part of what the flags request, such as `Directory.ReadWrite.All`,
 `GroupMember.ReadWrite.All` or `.default`, and a sign-in that holds one can
-make changes with these commands without the flag. Do not request them if
+make those changes with these commands without the flag. Do not request them if
 you want `entra` to stay read-only, or pass `--no-write`. The setup script
 likewise accepts custom `SCOPES`. Every Graph request that `entra` sends uses
 HTTP `GET`, so its directory commands remain read-only, except two kinds:
@@ -158,7 +158,7 @@ permission, which is why they have a flag of their own, apart from
   they may do in the Entra admin centre.
 
 A sign-in made without one of these flags cannot make that kind of change,
-whatever command is run, unless `--scope` gave it a broader write permission.
+whatever command is run, unless `--scope` gave it another permission that covers it.
 `--no-write` refuses every one of these commands in
 any case.
 
