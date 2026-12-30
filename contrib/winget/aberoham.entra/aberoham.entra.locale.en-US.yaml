@@ -1,0 +1,22 @@
+PackageIdentifier: aberoham.entra
+PackageVersion: 0.10.0
+PackageLocale: en-US
+Publisher: aberoham
+PublisherUrl: https://github.com/aberoham
+PublisherSupportUrl: https://github.com/aberoham/ms-entra-cli/issues
+PackageName: entra
+PackageUrl: https://github.com/aberoham/ms-entra-cli
+License: MIT
+LicenseUrl: https://github.com/aberoham/ms-entra-cli/blob/main/LICENSE
+ShortDescription: Microsoft Entra ID lookups, security posture, audit logs and opt-in writes
+Description: Single-binary Rust CLI for Microsoft Entra ID through Microsoft Graph: directory lookups, reporting lines, MFA and Conditional Access posture, audit log queries, and opt-in routine administration, read-only by default.
+Tags:
+  - entra-id
+  - azure-ad
+  - microsoft-graph
+  - cli
+  - security
+  - identity
+ReleaseNotesUrl: https://github.com/aberoham/ms-entra-cli/releases/tag/v0.10.0
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

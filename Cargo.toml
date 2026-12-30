@@ -4,7 +4,7 @@ version = "0.10.1-rc.1"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
-description = "Small Microsoft Entra ID directory lookup CLI, read-only by default"
+description = "Microsoft Entra ID CLI for directory lookups, security reporting and opt-in administration, read-only by default"
 repository = "https://github.com/aberoham/ms-entra-cli"
 
 [[bin]]
@@ -63,3 +63,27 @@ wiremock = "0.6"
 lto = true
 codegen-units = 1
 strip = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/entra-v{ version }-{ target }.tar.gz"
+bin-dir = "entra-v{ version }-{ target }/bin/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/entra-v{ version }-x86_64-unknown-linux-musl.tar.gz"
+bin-dir = "entra-v{ version }-x86_64-unknown-linux-musl/bin/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/entra-v{ version }-aarch64-unknown-linux-musl.tar.gz"
+bin-dir = "entra-v{ version }-aarch64-unknown-linux-musl/bin/{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/entra-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
+# macOS releases ship inside a Developer ID-signed Entra.app bundle with a
+# provisioning profile for the Touch ID keychain; extracting the bare binary
+# breaks the bundle. Install via Homebrew (`brew install aberoham/tap/entra`)
+# or build from source instead.
+[package.metadata.binstall.overrides.'cfg(target_os = "macos")']
+disabled-strategies = ["crate-meta-data", "quick-install"]

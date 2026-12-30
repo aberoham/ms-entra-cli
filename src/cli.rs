@@ -173,10 +173,9 @@ impl AdminScopes {
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "entra",
-    about = "Microsoft Entra ID lookups: people, addresses, reporting lines, groups, \
-licences, usage reports, MFA registration and sign-in policy",
+    about = "Microsoft Entra ID CLI: directory lookups, security posture, audit logs and opt-in administration (read-only by default)",
     long_about = "\
-Microsoft Entra ID lookups through Microsoft Graph.
+Microsoft Entra ID lookups, reporting and opt-in administration through Microsoft Graph.
 
   People and addresses     entra user get, entra user search
   Reporting lines          entra user manager (one level up)

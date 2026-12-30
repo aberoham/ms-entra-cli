@@ -10,7 +10,7 @@ sign-in holds until you add it, and `--no-write` refuses all of them:
 `entra audit query create` adds an audit log query (see
 [Audit log queries](#audit-log-queries)), and the commands under
 [Changing the directory](#changing-the-directory) change groups, people,
-directory roles and sign-in methods. Where a human-resources system or
+directory roles, sign-in methods and applications. Where a human-resources system or
 on-premises Active Directory feeds the directory, a person's manager and
 attributes are changed there, not here.
 
@@ -66,9 +66,9 @@ See [auth.md](auth.md) for which fields fall on each side of that line.
 ## Auth
 
 ```text
-entra auth login [--client-id ID] [--browser] [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--roles] [--sign-in-methods] [--apps] [--devices] [--groups-write] [--users-write] [--roles-write] [--sign-in-methods-write] [--tenant-id ID] [--scope SCOPE]...
+entra auth login [--client-id ID] [--browser] [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--roles] [--sign-in-methods] [--apps] [--devices] [--groups-write] [--users-write] [--roles-write] [--sign-in-methods-write] [--apps-write] [--apps-consent] [--tenant-id ID] [--scope SCOPE]...
 entra auth login --audit [--audit-client-id ID] [--tenant-id ID] [--browser]
-entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--roles] [--sign-in-methods] [--apps] [--devices] [--groups-write] [--users-write] [--roles-write] [--sign-in-methods-write] [--scope SCOPE]...
+entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--roles] [--sign-in-methods] [--apps] [--devices] [--groups-write] [--users-write] [--roles-write] [--sign-in-methods-write] [--apps-write] [--apps-consent] [--scope SCOPE]...
 entra auth logout [ACCOUNT] [--audit]
 entra auth list
 entra auth status
@@ -135,7 +135,7 @@ remove stays in the keychain, to be removed in Keychain Access; with `--audit` i
 anything. `auth list` and `auth status` report whether an audit sign-in is
 configured from `config.json` alone, so they never raise a Touch ID prompt.
 
-Every `auth` command and `version` honour `--json`, returning the usual
+Every `auth` command (except the macOS verification-build `auth keychain-selftest`) and `version` honour `--json`, returning the usual
 `{"results": ..., "count": ...}` envelope; `count` is the number of stored
 accounts for `auth list` and 1 for the others. With `--wrap-untrusted`, the
 display name in `auth login` and `auth status` is marked as untrusted. With
@@ -1116,7 +1116,8 @@ A person is named by sign-in name, email address or object id, never by
 name. The properties are `--display-name`, `--given-name`, `--surname`,
 `--job-title`, `--department`, `--company`, `--office`, `--employee-id` and
 `--usage-location` (a two-letter country code); in `update` an empty value
-clears the property, and properties not named are left alone.
+clears the property (except `--display-name`, which cannot be empty), and
+properties not named are left alone.
 
 Where a human-resources system or on-premises Active Directory feeds the
 directory, make these changes there. `entra` refuses a person synchronised

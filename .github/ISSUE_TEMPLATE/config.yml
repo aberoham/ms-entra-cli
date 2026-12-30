@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions & Platform Feedback (GitHub Discussions)
+    url: https://github.com/aberoham/ms-entra-cli/discussions
+    about: Ask about setup, permissions, roles, or share Windows/Linux feedback.
+  - name: Security Vulnerability
+    url: https://github.com/aberoham/ms-entra-cli/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories instead of opening a public issue.

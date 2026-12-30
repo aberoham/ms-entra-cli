@@ -1,9 +1,10 @@
 # Authentication and permissions
 
 `entra` requires an app registration in your own Microsoft Entra ID directory.
-It uses delegated Microsoft Graph permissions to inspect users, email
-addresses, reporting lines, group memberships, licences and Copilot usage
-reports without modifying directory data.
+It uses delegated Microsoft Graph permissions for directory lookups, MFA and
+security posture reporting, licence and Copilot usage reporting, audit log
+queries and opt-in routine directory administration. With the permissions the
+setup script grants, it is read-only by default.
 
 Reading another person's manager requires delegated `User.Read.All`. That
 permission needs administrator consent and covers the whole directory. Keeping
@@ -40,7 +41,7 @@ Before setting up the registration, confirm you have:
 - A role permitted to grant tenant-wide administrator consent for delegated
   Microsoft Graph permissions, such as Cloud Application Administrator,
   Application Administrator or Privileged Role Administrator.
-- The `entra` binary. See the [README](../README.md#install).
+- The `entra` binary. See the [README](../README.md#1-install).
 
 ## Delegated permissions, and what each one allows
 
@@ -53,10 +54,10 @@ that account.
 | `User.Read` | No | Every sign-in | `entra whoami`; sign-in `/me` check | Read the signed-in user's profile |
 | `offline_access` | No | Every sign-in | Token renewal and `entra auth refresh` | Issue refresh tokens so you do not sign in again when the access token needs renewal |
 | `User.ReadBasic.All` | No | Every everyday sign-in | `entra user search`; basic `entra user get` | Read display name, given name, surname, mail, sign-in name, object ID and photo for all users |
-| `User.Read.All` | Yes | `--directory`, `--lifecycle`, `--groups`, `--licences`, `--reports`, `--roles`, `--sign-in-methods` and the four `-write` flags | `user manager`, `user reports`, `user chain`, `user groups`, `user list`, `user disabled-manager`, full `user get`, `--all`, `--group`, `group members` and `group owners` (to name people), `licences holders`, `reports copilot-usage` | Read all users' full profiles, manager relationships and direct reports |
-| `AuditLog.Read.All` | Yes | `--directory` | `--sign-in-activity` and `--group signinactivity` on `user get` and `user list`; `entra mfa registration`, `entra mfa coverage` | Read directory audit and sign-in logs, including `signInActivity` and the authentication methods registration report |
+| `User.Read.All` | Yes | `--directory`, `--lifecycle`, `--groups`, `--licences`, `--reports`, `--roles`, `--sign-in-methods`, `--groups-write`, `--users-write`, `--roles-write` and `--sign-in-methods-write` | `user manager`, `user reports`, `user chain`, `user groups`, `user list`, `user disabled-manager`, full `user get`, `--all`, `--group`, `group members` and `group owners` (to name people), `licences holders`, `reports copilot-usage` | Read all users' full profiles, manager relationships and direct reports |
+| `AuditLog.Read.All` | Yes | `--directory` | `--sign-in-activity` and `--group signinactivity` on `user get` and `user list`; `entra log audit`, `entra mfa registration`, `entra mfa coverage` | Read directory audit and sign-in logs, including `signInActivity` and the authentication methods registration report |
 | `User-LifeCycleInfo.Read.All` | Yes | `--lifecycle` | `employeeLeaveDateTime` in `--all` and `--group organisation` | Read users' lifecycle dates, including scheduled leave dates |
-| `GroupMember.Read.All` | Yes | `--groups` | `entra user groups`, `entra group`, group targets in `entra mfa coverage` | Read all groups' basic properties and memberships |
+| `GroupMember.Read.All` | Yes | `--groups`, `--groups-write` | `entra user groups`, `entra group`, group targets in `entra mfa coverage` | Read all groups' basic properties and memberships |
 | `LicenseAssignment.Read.All` | Yes | `--licences` | `entra licences list`; licence names in `licences holders --sku` | Read subscribed stock-keeping units (SKUs) and user licence assignments |
 | `Reports.Read.All` | Yes | `--reports` | `entra reports copilot-usage`, `copilot-summary`, `copilot-trend` | Read Microsoft 365 usage reports, including per-user activity |
 | `ReportSettings.Read.All` | Yes | `--reports` | `entra reports settings` | Read tenant report settings, such as whether user names are concealed |
@@ -70,10 +71,10 @@ requested only by their own flags, and the script leaves them out unless
 
 | Permission | Admin consent | Requested by | Needed by | Microsoft Graph access |
 |---|---|---|---|---|
-| `RoleManagement.Read.Directory` | Yes | `--roles` | `entra role list`, `entra role assignments`; `entra mfa coverage` for policies that target roles | Read directory roles and who holds them |
-| `UserAuthenticationMethod.Read.All` | Yes | `--sign-in-methods` | `entra mfa methods` | Read every user's registered sign-in methods, including phone numbers |
-| `Application.Read.All` | Yes | `--apps` | `entra app list`, `get`, `credentials`, `assignments`, `deleted` | Read app registrations and enterprise applications; never a secret's value |
-| `DelegatedPermissionGrant.Read.All` | Yes | `--apps` | `entra app grants` | Read which delegated permissions were consented to |
+| `RoleManagement.Read.Directory` | Yes | `--roles`, `--roles-write` | `entra role list`, `entra role assignments`; `entra mfa coverage` for policies that target roles | Read directory roles and who holds them |
+| `UserAuthenticationMethod.Read.All` | Yes | `--sign-in-methods`, `--sign-in-methods-write` | `entra mfa methods` | Read every user's registered sign-in methods, including phone numbers |
+| `Application.Read.All` | Yes | `--apps`, `--apps-write`, `--apps-consent` | `entra app list`, `get`, `credentials`, `assignments`, `deleted` | Read app registrations and enterprise applications; never a secret's value |
+| `DelegatedPermissionGrant.Read.All` | Yes | `--apps`, `--apps-write`, `--apps-consent` | `entra app grants` | Read which delegated permissions were consented to |
 | `Device.Read.All` | Yes | `--devices` | `entra device list` | Read the devices in the directory |
 
 For example, `SCOPES="Application.Read.All DelegatedPermissionGrant.Read.All"
@@ -93,10 +94,13 @@ and `AuditLog.Read.All`. The flags `--lifecycle`, `--groups`, `--licences` and
 scopes. `--domains` adds `Domain.Read.All` and
 `Domain-InternalFederation.Read.All`, and `--policies` adds `Policy.Read.All`;
 neither adds `User.Read.All`. `--roles` and `--sign-in-methods` each add
-`User.Read.All` plus the permission the table gives for them, and so do the
-four flags whose names end in `-write`, to read what they change. `--apps`
-and `--devices` add only the permissions the table gives for them. All of
-them combine with `--directory`.
+`User.Read.All` plus the permission the table gives for them, and so do
+`--groups-write`, `--users-write`, `--roles-write` and
+`--sign-in-methods-write`, to read what they change. `--apps` and `--devices`
+add only the permissions the table gives for them, and `--apps-write` and
+`--apps-consent` add the `--apps` read permissions (`Application.Read.All` and
+`DelegatedPermissionGrant.Read.All`) rather than `User.Read.All`. All of them
+combine with `--directory`.
 
 The built-in scope flags do not request `Directory.Read.All`, `Group.Read.All`
 or any write permission, except the six flags described below: the five
@@ -739,8 +743,9 @@ fallback follow these rules:
   `policy`, `role`, `app`, `device`, `log`, `audit`, `whoami`, `auth status`
   and `auth refresh` use one
   selected account (the default or `--account`) and never fall back. When a
-  `licences`, `reports`, `mfa`, `domains` or `policy` command is refused under the
-  default account, the error suggests `--account <email>`. `audit` commands
+  `licences`, `reports`, `mfa`, `domains`, `policy`, `role`, `app`, `device` or
+  `log` command is refused under the default account, the error suggests
+  `--account <email>`. `audit` commands
   match `--account` exactly against stored accounts with no `/me` alias lookup,
   and without `--account` refuse an unresolved default or several accounts with
   no default.
@@ -924,26 +929,29 @@ the directory inherits the profile's access control.
 Commands reuse the stored access token until 60 seconds before its recorded
 expiry (`expires_at`). When background refresh runs:
 
-- If background refresh fails for any reason, `entra` reuses the existing
-  access token while its recorded expiry has not passed (logged in
-  `--verbose` output). Once hard-expired, the command fails.
+- If background refresh fails, `entra` reuses the existing access token while
+  its recorded expiry has not passed (logged in `--verbose` output), except
+  when a refreshed token response carries an audit scope
+  (`AuditScopeInEverydayToken`), which is refused immediately. Once
+  hard-expired, the command fails.
 - If refresh succeeds on the network but saving to the credential store fails,
   the current command uses the newly issued token and reports the persistence
   failure only in `--verbose` output.
 - Explicit `entra auth refresh` requires both the network refresh and
   credential-store persistence to succeed.
-- If Microsoft Graph refuses the access token with HTTP 401 although its
-  recorded expiry has not passed, as after a revocation, with a wrong local
-  clock, or for a stored token with no expiry, `entra` redeems the refresh
-  token once and repeats the read. If that refresh fails, or Graph refuses
-  the new token too, the command fails and names `entra auth login`. A 401
-  that names a missing permission (`Authentication_MSGraphPermissionMissing`)
-  is a permission refusal and is not retried this way. The check `auth status`
-  makes does not do this: it reports on the stored token as it is. (Resolving
-  an `--account` alias reads each stored account's profile first, as for any
-  command, and that read can refresh.) Neither do the audit
-  commands, which never renew their token during a command, and the request
-  that creates an audit query is never sent twice.
+- On read commands, if Microsoft Graph refuses the access token with HTTP 401
+  although its recorded expiry has not passed, as after a revocation, with a
+  wrong local clock, or for a stored token with no expiry, `entra` redeems the
+  refresh token once and repeats the read. If that refresh fails, or Graph
+  refuses the new token too, the command fails and names `entra auth login`. A
+  401 that names a missing permission
+  (`Authentication_MSGraphPermissionMissing`) is a permission refusal and is
+  not retried this way. The check `auth status` makes does not do this: it
+  reports on the stored token as it is. (Resolving an `--account` alias reads
+  each stored account's profile first, as for any command, and that read can
+  refresh.) Neither do directory-write commands (which keep the token they
+  started with) or the audit commands, which never renew their token during a
+  command, and the request that creates an audit query is never sent twice.
 
 ## The audit sign-in
 
@@ -1163,7 +1171,7 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 | `AmbiguousUser` | A name or address matched more than one directory user (`status` 0) |
 | `AmbiguousGroup` | An address matched more than one group (`status` 0) |
 | `InexactNameMatch` | Under `--json` or `--plain`, a name key matched only as a prefix rather than an exact display name or surname (`status` 0) |
-| `Authorization_RequestDenied` | Missing-permission error; the message names the permission. `status` is the one Graph sent, or 403 when `entra` found the refusal itself, such as groups returned without names |
+| `Authorization_RequestDenied` | Missing-permission error (or `AccountNotAllowed` when the stored token already holds the scope, in which case the message says the account itself lacks the required role); the message names the permission or role. `status` is the one Graph sent, or 403 when `entra` found the refusal itself, such as groups returned without names |
 | `Authentication_MSGraphPermissionMissing` | Graph's other missing-permission code, kept with the status Graph sent; the message names the permission as for `Authorization_RequestDenied` |
 | `Authentication_RequestFromUnsupportedUserRole` | HTTP 403 unsupported Entra role for `signInActivity` |
 | `CredentialLockBusy` | Windows `credentials.lock` timed out after 10 seconds, or an audit credential's lock after 120 seconds (`status` 0) |
@@ -1207,9 +1215,9 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_RESULTS_ONLY` | `--results-only` | Omit the `{results, count}` JSON envelope |
 | `ENTRA_TIMEOUT` | `--timeout` | Per-request timeout in seconds for command Graph requests (`0` means `60`, max `600`); OAuth requests and the sign-in `/me` request use a fixed 30-second timeout |
 | `ENTRA_VERBOSE` | `--verbose` | Print request and authentication steps on standard error |
-| `ENTRA_NO_WRITE` | `--no-write` | Refuses `audit query create` and every command that changes the directory (under `group`, `user`, `role` and `mfa`), the commands that create or change anything in the tenant; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
+| `ENTRA_NO_WRITE` | `--no-write` | Refuses `audit query create` and every command that changes the directory (under `group`, `user`, `role`, `mfa` and `app`), the commands that create or change anything in the tenant; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
 | `ENTRA_NO_INPUT` | `--no-input` | Rejects `auth login` and the `audit` commands, which ask for Touch ID, before they start; `auth refresh` stays available; does not suppress OS credential-store dialogs |
-| `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output, `audit records --jsonl` and `user get --jsonl`; error messages mark the people they name and Graph's text; deep records, several `user list` exports, `auth list` and address fields are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
+| `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output, `audit records --jsonl` and `user get --jsonl`; error messages mark the people they name and Graph's text; outside audit output (`objectId`, `userPrincipalName` and `auditData` strings), address fields and object IDs are left unmarked, and deep records, several `user list` exports and `auth list` are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
 | `ENTRA_CONFIG_DIR` | none | Override directory for `config.json` and `accounts/`; does not move OS keyring items or lock files (Windows `credentials.lock` and macOS audit lock files) |
 
 ## Microsoft references
