@@ -211,6 +211,11 @@ pub(crate) fn days_until(now: Timestamp, when: &str) -> Option<i64> {
     Some((then.as_second() - now.as_second()).div_euclid(86_400))
 }
 
+/// The moment a credential ends, when Graph gave one that can be read.
+fn end_of(when: &str) -> Option<Timestamp> {
+    when.parse().ok()
+}
+
 /// One app registration.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -286,22 +291,22 @@ fn credential_rows(
                 })
             })
         })
-        .filter(|row| match (within, row.days_left) {
-            (Some(days), Some(left)) => left <= i64::from(days),
+        // To the second, not the whole day: `--within 30` at noon must not
+        // include a credential that ends in 30 days and 23 hours.
+        .filter(|row| match (within, end_of(&row.end_date_time)) {
+            (Some(days), Some(end)) => {
+                end.as_second() - now.as_second() <= i64::from(days) * 86_400
+            }
             // A credential with no readable end cannot be shown to be safe.
             (Some(_), None) => true,
             (None, _) => true,
         })
         .collect();
-    rows.sort_by(|a, b| {
+    rows.sort_by_cached_key(|row| {
         (
-            a.days_left.unwrap_or(i64::MIN),
-            a.app_display_name.to_lowercase(),
+            end_of(&row.end_date_time).map_or(i128::MIN, Timestamp::as_nanosecond),
+            row.app_display_name.to_lowercase(),
         )
-            .cmp(&(
-                b.days_left.unwrap_or(i64::MIN),
-                b.app_display_name.to_lowercase(),
-            ))
     });
     rows
 }
@@ -432,11 +437,12 @@ pub async fn run_app(
                         .password_credentials
                         .iter()
                         .chain(&app.key_credentials)
-                        .filter(|credential| {
-                            days_until(now, &credential.end_date_time).is_some_and(|left| left >= 0)
+                        .filter_map(|credential| {
+                            let end = end_of(&credential.end_date_time)?;
+                            (end > now).then_some((end, credential.end_date_time.clone()))
                         })
-                        .map(|credential| credential.end_date_time.clone())
-                        .min()
+                        .min_by_key(|(end, _)| *end)
+                        .map(|(_, text)| text)
                         .unwrap_or_default();
                     AppRow {
                         id: app.id.clone(),
@@ -830,5 +836,30 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn expiry_is_compared_to_the_second_and_ordered_by_the_moment() {
+        let app = |name: &str, end: &str| Application {
+            display_name: name.to_owned(),
+            password_credentials: vec![Credential {
+                end_date_time: end.to_owned(),
+                ..Credential::default()
+            }],
+            ..Application::default()
+        };
+        // `now` is noon on 30 December.
+        let apps = [
+            app("Later", "2027-01-29T18:00:00Z"),
+            app("Zulu", "2027-01-29T09:00:00Z"),
+            app("Alpha", "2027-01-29T11:00:00Z"),
+        ];
+        let within: Vec<String> = credential_rows(&apps, now(), Some(30))
+            .into_iter()
+            .map(|row| row.app_display_name)
+            .collect();
+        // 30 days and 6 hours away is outside 30 days; the two inside come
+        // in the order they end, not by name.
+        assert_eq!(within, ["Zulu", "Alpha"]);
     }
 }

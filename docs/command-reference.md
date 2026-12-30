@@ -937,8 +937,11 @@ owner, which `group list` reports as a finding. The mail nickname must be
 unlike any other group's: one you give is looked up first and refused when
 taken, and one left out is made from the name with a random ending. The
 report gives `groupId`, `mailNickname` and `kind` (`security` or
-`microsoft365`). If the answer is lost, the group is looked for once by its
-nickname. A `WriteOutcomeUnknown` after that means it was not found yet:
+`microsoft365`), and `description` when one was given; the confirmation
+shows the description too. If the answer is lost, the group is looked for
+once by its nickname, but only a nickname the run generated: a group found
+under a nickname you chose could be somebody else's. A
+`WriteOutcomeUnknown` after that means it was not found yet:
 search for it before running `create` again, because a second run creates a
 second group.
 
@@ -961,7 +964,8 @@ is deleted. `deleted` lists the groups still kept, newest first, with
 say whether a deleted group was a security group. Seen live: for a short
 while after a restore, `group get` finds the group while `group members`,
 `group owners` and `group list` do not yet. `restore` brings one back by object id,
-with its members, owners and settings.
+with its members, owners and settings, and refuses a deleted group that
+can be assigned to directory roles, as the other changes do.
 
 The group is named as for the other group commands, except for `restore`,
 which takes an object id. The member or owner is a
@@ -1026,7 +1030,12 @@ They share these rules:
    `--no-input` refuses it unless `--yes` or `--dry-run` is given. All of
    this comes before any account lookup or network call.
 2. The command runs under one account, the default or `--account`, and is
-   never retried with another.
+   never retried with another. The account must be one somebody chose: a
+   default that is no longer signed in, or several accounts with no
+   default, is refused rather than replaced by the next account, and
+   `--account` must be the account's name as `entra auth list` shows it,
+   not an alias. A token Graph refuses part-way is not replaced: run the
+   command again.
 3. It reads what it is about to change and refuses, with `NotWritable` and
    nothing sent, what it must not change: a person or group synchronised
    from on-premises Active Directory, the account it is signed in with
@@ -1042,10 +1051,14 @@ They share these rules:
    (client) id for `app delete`, `app grant` and `app grant-role`. Anything
    else sends
    nothing. When standard input is not a terminal, `--yes` is required.
+   When Graph returned no value for the word to type, the command refuses
+   to ask; `--yes` still confirms.
 6. It sends one request and never repeats it. A refusal changed nothing and
    keeps Graph's code and status. A lost answer is settled by reading the
    object once where a read can tell; otherwise the error is
-   `WriteOutcomeUnknown`, which says whether a second run is safe.
+   `WriteOutcomeUnknown`, which says whether a second run is safe. An
+   answer that Graph accepted but that lacks what the command must report,
+   such as the new object's id, is treated as lost.
 
 The table prints one sentence. JSON and `--plain` give a record with
 `action`, `outcome` and the ids of what was changed; `outcome` is `dry-run`
@@ -1100,16 +1113,16 @@ also writes is put back by that system's next run.
 
 | Command | What it does | Notes |
 |---|---|---|
-| `create` | Makes a member account with a random temporary password | The sign-in name must be free and on a domain of the tenant. The password is printed once (`temporaryPassword`) and must be changed at first sign-in |
-| `update` | Changes the named properties | `properties` in the report lists what was sent |
+| `create` | Makes a member account with a random temporary password | The sign-in name must be free and on a domain of the tenant. The password is printed once (`temporaryPassword`) and must be changed at first sign-in. The report and `--dry-run` show `mailNickname`, `accountEnabled` and the `properties` to be sent. After a lost answer the account counts as created only when it is found under exactly that sign-in name |
+| `update` | Changes the named properties | `properties` in the report lists what was sent and `values` gives each value, `null` for a property that is cleared; the confirmation says the same |
 | `disable`, `enable` | Stops, or again allows, sign-in | Nothing is sent when the account is already in that state. Sessions that exist last until their tokens expire: follow `disable` with `revoke-sessions`. Refuses your own account |
-| `revoke-sessions` | Makes every refresh token and session cookie invalid | Access tokens already issued last until they expire, usually within an hour |
+| `revoke-sessions` | Makes every refresh token and session cookie invalid | Access tokens already issued last until they expire, usually within an hour. Fails when Graph answers that it did not end them |
 | `reset-password` | Sets a random temporary password and prints it once | The person must change it at next sign-in. Refuses your own account |
 | `set-manager`, `remove-manager` | Sets or clears who the person reports to | |
 | `add-licence`, `remove-licence` | Assigns or removes one directly assigned licence | The licence is a name from `entra licences list` or a SKU id. Assigning needs a usage location on the person. A licence costs money |
 | `delete` | Deletes the account | Asks for the person's sign-in name. Microsoft Entra keeps it for 30 days. Refuses your own account |
 | `restore` | Restores a deleted account by object id | With its group memberships and licences |
-| `invite` | Invites a guest from another organisation | A guest account is created at once. The link that redeems the invitation is reported as `inviteRedeemUrl` |
+| `invite` | Invites a guest from another organisation | A guest account is created at once. The link that redeems the invitation is reported as `inviteRedeemUrl`. The confirmation and the report show the guest's name, where they are sent after accepting (`inviteRedirectUrl`) and whether an email goes out |
 
 The temporary password is written to standard output and nowhere else: not
 to `--verbose`, not to any file. Pass it to the person over a channel you
@@ -1119,7 +1132,8 @@ trust.
 a person is deleted, Graph returns their sign-in name with the object id in
 front; `entra` shows the name they had. `guests` lists every guest with its
 invitation state, `PendingAcceptance` until the guest redeems the
-invitation, and `--pending` keeps those, oldest first.
+invitation, and `--pending` keeps those, oldest first. Both listings run
+under one account, the default or `--account`, and do not try another.
 
 A typical leaver:
 
@@ -1176,9 +1190,16 @@ is not listed; the group is. Microsoft keeps some roles of its own services
 out of the list of role definitions: an assignment of one is shown as
 `(unlisted role)`, with the role's id in `--json`.
 
+`role list` counts each principal once, however many scopes it holds the
+role over; `builtIn` is `null` for an unlisted role, and its id works with
+`role assignments`.
+
 `assign` gives a person, a role-assignable group or a service principal a
 role over the whole tenant, active at once; it asks for the role's name.
-`remove` takes it away and refuses the account it is signed in with. Both
+`remove` takes the tenant-wide assignment away and refuses the account it
+is signed in with. An assignment over a narrower scope, such as an
+administrative unit, is not removed: the sentence says so, and the report
+counts them as `remainingScoped`. Both
 send nothing when the principal already is as asked (`unchanged`). They
 change the directory; see [Changing the directory](#changing-the-directory).
 
@@ -1203,7 +1224,8 @@ These only read. `list` shows the app registrations with how many client
 secrets and certificates each holds and when the next one expires.
 `credentials` lists every secret and certificate, soonest to expire first,
 with `DAYS LEFT`; a negative number is how long ago it expired, and
-`--within 30` keeps what has expired or expires within 30 days. Graph never
+`--within 30` keeps what has expired or expires within 30 days, to the
+second. Graph never
 returns a secret's value.
 
 `grants` lists the delegated permissions that were consented to: which

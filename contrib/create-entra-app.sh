@@ -633,9 +633,11 @@ fi
 consent_through_graph() {
   local graph_sp_id grant held merged scope
   graph_sp_id=$(az ad sp show --id "$GRAPH_SP" --query id -o tsv --only-show-errors) || return 1
+  # The filter names the one grant, so it is on the first page however many
+  # grants the tenant holds.
   grant=$(az rest --method GET \
-    --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$SP_ID'" \
-    --query "value[?consentType=='AllPrincipals' && resourceId=='$graph_sp_id'] | [0].[id, scope]" \
+    --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$SP_ID'%20and%20resourceId%20eq%20'$graph_sp_id'%20and%20consentType%20eq%20'AllPrincipals'" \
+    --query "value | [0].[id, scope]" \
     -o tsv --only-show-errors) || return 1
   if [ -z "$grant" ] || [ "$grant" = None ]; then
     az rest --method POST --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants" \

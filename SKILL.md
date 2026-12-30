@@ -111,6 +111,11 @@ every lookup privileged. An explicit `--account` is strict, but may be any
 primary email, sign-in name or proxy alias that Graph reports for that stored
 identity.
 
+A command that changes the directory is stricter: it runs under the default
+account or `--account` only, `--account` must be the account's name exactly
+as `entra auth list` shows it, and a default that is no longer signed in is
+refused, not replaced by another account.
+
 ## Commands
 
 ```

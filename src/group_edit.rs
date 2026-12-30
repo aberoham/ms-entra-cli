@@ -266,6 +266,8 @@ async fn with_nickname(graph: &GraphClient, nickname: &str) -> Result<Vec<Found>
 #[serde(rename_all = "camelCase")]
 struct Texts {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
     display_name: Option<String>,
     #[serde(default)]
     description: Option<String>,
@@ -318,6 +320,16 @@ pub async fn run_group_edit(
                 .text("displayName", name)
                 .field("mailNickname", nickname.clone())
                 .field("kind", if *m365 { "microsoft365" } else { "security" });
+            let described = body["description"].as_str().map(str::to_owned);
+            if let Some(description) = &described {
+                report = report.text("description", description);
+            }
+            // The owner's id reaches the request, so it is checked before
+            // the question and not after it.
+            let owner_id = match &owner {
+                Some(owner) => Some(owner.uuid()?),
+                None => None,
+            };
             if let Some(owner) = &owner {
                 report = report.field("ownerId", owner.id.clone());
             }
@@ -326,8 +338,12 @@ pub async fn run_group_edit(
                 None => " with no owner".to_owned(),
             };
             let plan = format!(
-                "create the {kind} group {:?} (mail nickname {nickname}){with_owner}",
-                sanitize(name)
+                "create the {kind} group {:?} (mail nickname {nickname}){}{with_owner}",
+                sanitize(name),
+                match &described {
+                    Some(description) => format!(", described as {:?}", sanitize(description)),
+                    None => String::new(),
+                }
             );
             if flags.dry_run {
                 return report.write(writer, output, &format!("Would {plan}. Nothing was sent."));
@@ -338,23 +354,40 @@ pub async fn run_group_edit(
                 ""
             };
             confirm(asker, *flags, &plan, note, "yes", "yes")?;
-            let owner_id = match &owner {
-                Some(owner) => Some(owner.uuid()?),
-                None => None,
-            };
-            let id = match sent(graph.create_group(&body, owner_id).await, NEEDS)? {
-                Sent::Done(answer) => answer["id"].as_str().unwrap_or_default().to_owned(),
-                // The nickname is this run's own, so finding it settles it.
-                Sent::Unknown(reason) => match with_nickname(graph, &nickname).await {
-                    Ok(found) if !found.is_empty() => found[0].id.clone(),
-                    _ => {
-                        return Err(unknown(
-                            "create a group".to_owned(),
-                            reason,
-                            "Look for it with 'entra group search' before running again: a second run would create a second group",
-                        ));
-                    }
+            let answered = match sent(graph.create_group(&body, owner_id).await, NEEDS)? {
+                Sent::Done(answer) => match answer["id"].as_str() {
+                    Some(id) if Uuid::parse_str(id).is_ok() => Ok(id.to_owned()),
+                    _ => Err(
+                        "Graph accepted the request and its answer held no object id".to_owned(),
+                    ),
                 },
+                Sent::Unknown(reason) => Err(reason),
+            };
+            let id = match answered {
+                Ok(id) => id,
+                Err(reason) => {
+                    // Only a nickname this run generated, with its random
+                    // ending, proves whose group it is: one the operator
+                    // chose could be somebody else's group by now. And
+                    // only one match with a usable id settles it.
+                    let found = match mail_nickname {
+                        Some(_) => Vec::new(),
+                        None => with_nickname(graph, &nickname).await.unwrap_or_default(),
+                    };
+                    match found.as_slice() {
+                        [one] if Uuid::parse_str(&one.id).is_ok() => {
+                            report.set("confirmedByReading", true);
+                            one.id.clone()
+                        }
+                        _ => {
+                            return Err(unknown(
+                                "create a group".to_owned(),
+                                reason,
+                                "Look for it with 'entra group search' before running again: a second run would create a second group",
+                            ));
+                        }
+                    }
+                }
             };
             report.set("outcome", "created");
             report.set("groupId", id.clone());
@@ -376,7 +409,7 @@ pub async fn run_group_edit(
             let group = graph.get_group(key).await?;
             let id = usable_id(&group)?;
             let guard: Guard = graph.get_group_properties(id, GUARD_FIELDS).await?;
-            if let Some(reason) = refusal(false, &group, &guard) {
+            if let Some(reason) = refusal(false, false, &group, &guard) {
                 return Err(EntraError::NotWritable {
                     name: group.group.display_name.clone(),
                     id: group.group.id.clone(),
@@ -436,6 +469,10 @@ pub async fn run_group_edit(
                     .get_group_properties(id, &["id", "displayName", "description"])
                     .await
                     .map_err(|_| settle_failed(id, &reason))?;
+                // An answer that is not this group proves nothing about it.
+                if !now.id.eq_ignore_ascii_case(&id.to_string()) {
+                    return Err(settle_failed(id, &reason));
+                }
                 let matches = properties.iter().all(|(property, wanted)| {
                     let have = match property.as_str() {
                         "displayName" => &now.display_name,
@@ -735,5 +772,93 @@ mod tests {
         let (outcome, _) = run(&synced, &update(Some("New"), None), &mut nobody()).await;
         assert_eq!(outcome.unwrap_err().metadata().0, "NotWritable");
         assert_eq!(changes(&synced).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_lost_create_is_settled_only_by_one_group_under_a_generated_nickname() {
+        // Two groups under the nickname, or one without an id, settle nothing.
+        for found in [
+            json!([{ "id": GROUP }, { "id": OWNER }]),
+            json!([{ "id": "" }]),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1.0/groups"))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/v1.0/groups"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": found })))
+                .mount(&server)
+                .await;
+            let (outcome, _) = run(&server, &create(None, false, None, true), &mut nobody()).await;
+            assert_eq!(outcome.unwrap_err().metadata().0, "WriteOutcomeUnknown");
+        }
+
+        // A nickname the operator chose is free before the request and is
+        // never searched for afterwards: a group found under it then could
+        // be somebody else's.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/groups"))
+            .and(query_param("$filter", "mailNickname eq 'falcon'"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1.0/groups"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (outcome, _) = run(
+            &server,
+            &create(Some("falcon"), false, None, true),
+            &mut nobody(),
+        )
+        .await;
+        assert_eq!(outcome.unwrap_err().metadata().0, "WriteOutcomeUnknown");
+
+        // An accepted request whose answer holds no id is settled the same
+        // way, by the nickname that was posted.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1.0/groups"))
+            .respond_with(ResponseTemplate::new(201).set_body_string("{"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/groups"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "value": [{ "id": GROUP }] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (outcome, written) =
+            run(&server, &create(None, false, None, true), &mut nobody()).await;
+        outcome.unwrap();
+        assert_eq!(written["results"]["groupId"], GROUP);
+        assert_eq!(written["results"]["confirmedByReading"], true);
+        let requests = server.received_requests().await.unwrap();
+        let posted: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        let searched = requests[1]
+            .url
+            .query_pairs()
+            .find(|(name, _)| name == "$filter")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(
+            searched,
+            format!(
+                "mailNickname eq '{}'",
+                posted["mailNickname"].as_str().unwrap()
+            )
+        );
     }
 }

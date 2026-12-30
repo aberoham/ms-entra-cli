@@ -84,6 +84,13 @@ pub fn confirm(
     if flags.yes {
         return Ok(());
     }
+    // An empty word would be matched by pressing Enter, or by the end of
+    // input, so a missing name must never be what is asked for.
+    if word.trim().is_empty() {
+        return Err(EntraError::message(format!(
+            "Graph returned no value for {word_is}, which this command asks you to type, so it cannot ask for confirmation. Nothing was sent; pass --yes to confirm without the question, or --dry-run to see what would be sent"
+        )));
+    }
     let note = if note.is_empty() {
         String::new()
     } else {
@@ -92,7 +99,7 @@ pub fn confirm(
     let typed = confirm.ask(&format!(
         "About to {plan}.\n{note}Type {word_is} to continue: "
     ))?;
-    if typed.eq_ignore_ascii_case(word) {
+    if typed.eq_ignore_ascii_case(word.trim()) {
         Ok(())
     } else {
         Err(EntraError::message("not confirmed, so nothing was sent"))
@@ -366,5 +373,24 @@ mod tests {
             sent(WriteOutcome::Done(Value::Null), needs),
             Ok(Sent::Done(Value::Null))
         ));
+    }
+
+    #[test]
+    fn an_empty_confirmation_word_is_refused_and_never_asked() {
+        let ask = WriteFlags::default();
+        for word in ["", "  "] {
+            let mut typed = Typed(vec![""], Vec::new());
+            let error = confirm(
+                &mut typed,
+                ask,
+                "delete X",
+                "",
+                word,
+                "the person's sign-in name",
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("Nothing was sent"), "{error}");
+            assert!(typed.1.is_empty());
+        }
     }
 }

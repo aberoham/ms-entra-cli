@@ -243,8 +243,9 @@ pub const RELATION_SAMPLE: usize = 100;
 struct CountedPage<T> {
     #[serde(rename = "@odata.count", default)]
     count: Option<usize>,
-    #[serde(default = "Vec::new")]
-    value: Vec<T>,
+    /// Absent in an answer that is not a list at all.
+    #[serde(default = "Option::default")]
+    value: Option<Vec<T>>,
     #[serde(rename = "@odata.nextLink", default)]
     next_link: Option<String>,
 }
@@ -382,7 +383,7 @@ impl Access {
 /// An id that Graph gave an object and that is not a UUID, such as a role
 /// assignment's. It may be one path segment of letters, digits and the
 /// characters of base64url, and nothing else.
-fn opaque_id(id: &str) -> Result<&str> {
+pub(crate) fn opaque_id(id: &str) -> Result<&str> {
     let fits = !id.is_empty()
         && id.len() <= 256
         && id
@@ -643,6 +644,14 @@ impl GraphClient {
 
     pub fn with_progress(mut self, sink: ProgressSink) -> Self {
         self.progress = Some(sink);
+        self
+    }
+
+    /// Removes the token replacement, for the commands that change the
+    /// directory: every read and the one request then use the token the
+    /// command started with.
+    pub fn without_token_refresher(mut self) -> Self {
+        self.refresher = None;
         self
     }
 
@@ -1076,17 +1085,27 @@ impl GraphClient {
             Err(error) if error.is_not_found() => return Ok(None),
             Err(error) => return Err(error.context(format!("reading a group's {relation}"))),
         };
+        // An answer with no list is not an empty list: reading it as one
+        // would report a group with no owner or no member.
+        let Some(listed) = page.value else {
+            return Err(EntraError::message(format!(
+                "Graph answered the read of a group's {relation} without a list"
+            )));
+        };
         let count = match (page.count, page.next_link) {
-            (Some(count), _) => count,
+            // A next link says more follow, whatever the count says, so
+            // the count is never left equal to what this page listed.
+            (Some(count), Some(_)) => count.max(listed.len() + 1),
+            (Some(count), None) => count,
             // Without a count, a single page is still the whole list.
-            (None, None) => page.value.len(),
+            (None, None) => listed.len(),
             (None, Some(_)) => {
                 return Err(EntraError::message(format!(
                     "Graph returned no count for a group's {relation}"
                 )));
             }
         };
-        Ok(Some((count, page.value)))
+        Ok(Some((count, listed)))
     }
 
     /// Finds groups whose display name, primary mail or any SMTP address
@@ -1600,6 +1619,17 @@ impl GraphClient {
             .map_err(|error| error.context("getting own profile"))
     }
 
+    /// The object id of the signed-in account, for the commands that must
+    /// not change it. An answer without a usable id is an error, because
+    /// treating it as "someone else" would let the change through.
+    pub async fn signed_in_id(&self) -> Result<Uuid> {
+        Uuid::parse_str(self.me().await?.id.trim()).map_err(|_| {
+            EntraError::message(
+                "Graph returned the signed-in account without an object id, so entra cannot tell whether this change is to that account. Nothing was sent",
+            )
+        })
+    }
+
     /// Reads `select` of one group by object id.
     pub async fn get_group_properties<T: DeserializeOwned>(
         &self,
@@ -1621,7 +1651,17 @@ impl GraphClient {
         let mut url = self.group_url(&group_id.to_string())?;
         url.query_pairs_mut().append_pair("$select", "id");
         match self.get_json::<Value>(url).await {
-            Ok(_) => Ok(true),
+            // Only an answer that names this group says it exists.
+            Ok(found)
+                if found["id"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&group_id.to_string())) =>
+            {
+                Ok(true)
+            }
+            Ok(_) => Err(EntraError::message(
+                "Graph answered the read of the group without its object id",
+            )),
             Err(error) if error.is_not_found() => Ok(false),
             Err(error) => Err(error.context("reading the group again")),
         }
@@ -2152,6 +2192,25 @@ impl GraphClient {
 
     /// Reads one deleted group by object id, from the 30 days Microsoft
     /// Entra keeps it.
+    /// Reads `select` of one deleted group by object id.
+    pub async fn get_deleted_group_properties<T: DeserializeOwned>(
+        &self,
+        group_id: Uuid,
+        select: &[&str],
+    ) -> Result<T> {
+        let id = group_id.to_string();
+        let mut url = self.route_url(&["directory", "deletedItems", &id])?;
+        url.query_pairs_mut()
+            .append_pair("$select", &select.join(","));
+        self.get_json(url).await.map_err(|error| {
+            if error.is_permission() {
+                group_read_permission(error, "read the deleted group")
+            } else {
+                error.context(format!("reading deleted object {id}"))
+            }
+        })
+    }
+
     pub async fn get_deleted_group(&self, group_id: Uuid) -> Result<GraphGroup> {
         let id = group_id.to_string();
         let mut url = self.route_url(&["directory", "deletedItems", &id])?;

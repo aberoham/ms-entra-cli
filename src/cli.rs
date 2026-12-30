@@ -21,7 +21,8 @@ use crate::audit_credential::{
     store_audit_sign_in, AuditCredential, ProtectedStore,
 };
 use crate::auth::{
-    refuse_audit_scopes, requested_scopes, AccountInfo, Authenticator, ScopeFlags, SignInFlow,
+    refuse_audit_scopes, refuse_write_scopes, requested_scopes, AccountInfo, Authenticator,
+    ScopeFlags, SignInFlow,
 };
 use crate::config::{ClientConfig, Config, DEFAULT_TENANT_ID};
 use crate::domains::{run_domains, DomainsArgs};
@@ -1568,7 +1569,7 @@ async fn run(mut cli: Cli) -> Result<()> {
             if let Some(gate) = change.gate() {
                 pass_gate(&cli, gate)?;
             }
-            let graph = graph_client(&cli, store).await?;
+            let graph = for_change(graph_client(&cli, store).await?, change.gate().is_some());
             let explicit_account = cli.account.is_some();
             crate::user_write::run_user_change(
                 io::stdout(),
@@ -1592,7 +1593,7 @@ async fn run(mut cli: Cli) -> Result<()> {
             }
             if let GroupCommand::Edit(edit) = &args.command {
                 pass_gate(&cli, edit.gate())?;
-                let graph = graph_client(&cli, store).await?;
+                let graph = for_change(graph_client(&cli, store).await?, true);
                 return crate::group_edit::run_group_edit(
                     io::stdout(),
                     &output,
@@ -1625,12 +1626,15 @@ async fn run(mut cli: Cli) -> Result<()> {
                 })
         }
         Command::Mfa(args) => {
+            let mut changes = false;
             if let crate::mfa::MfaCommand::Method(method) = &args.command {
                 if let Some(gate) = method.gate() {
                     pass_gate(&cli, gate)?;
+                    changes = true;
                 }
             }
             let (graph, granted_scope) = graph_client_and_scope(&cli, store).await?;
+            let graph = for_change(graph, changes);
             let explicit_account = cli.account.is_some();
             run_mfa(&output, &graph, args.command, &granted_scope)
                 .await
@@ -1660,7 +1664,10 @@ async fn run(mut cli: Cli) -> Result<()> {
             if let Some(gate) = args.command.gate() {
                 pass_gate(&cli, gate)?;
             }
-            let graph = graph_client(&cli, store).await?;
+            let graph = for_change(
+                graph_client(&cli, store).await?,
+                args.command.gate().is_some(),
+            );
             let explicit_account = cli.account.is_some();
             crate::role::run_role(
                 io::stdout(),
@@ -1678,7 +1685,10 @@ async fn run(mut cli: Cli) -> Result<()> {
             if let Some(gate) = args.command.gate() {
                 pass_gate(&cli, gate)?;
             }
-            let graph = graph_client(&cli, store).await?;
+            let graph = for_change(
+                graph_client(&cli, store).await?,
+                args.command.gate().is_some(),
+            );
             let explicit_account = cli.account.is_some();
             crate::app::run_app(
                 io::stdout(),
@@ -1817,15 +1827,15 @@ fn shell_word(value: &str) -> String {
 /// when its account is stored, or the one stored account when no default is
 /// configured. Anything else could run a query, which creates an object in
 /// the tenant, as someone the operator did not mean.
-fn refuse_unresolved_default(config: &Config, accounts: &[AccountInfo]) -> Result<()> {
+fn refuse_unresolved_default(config: &Config, accounts: &[AccountInfo], who: &str) -> Result<()> {
     // Compared exactly as `ordered_accounts` compares it, untrimmed, so the
     // account this check accepts is the one the resolver then picks.
     let default = config.default_account.as_str();
     if default.is_empty() {
         if accounts.len() > 1 {
-            return Err(EntraError::message(
-                "several accounts are signed in and none is the default, so the audit commands will not choose one; pass --account",
-            ));
+            return Err(EntraError::message(format!(
+                "several accounts are signed in and none is the default, so {who} will not choose one; pass --account"
+            )));
         }
         return Ok(());
     }
@@ -1834,7 +1844,7 @@ fn refuse_unresolved_default(config: &Config, accounts: &[AccountInfo]) -> Resul
         .any(|account| account.email.eq_ignore_ascii_case(default))
     {
         return Err(EntraError::message(format!(
-            "the default account {} has no stored sign-in that entra can read, so the audit commands will not choose another; pass --account",
+            "the default account {} has no stored sign-in that entra can read, so {who} will not choose another; pass --account",
             sanitize(default)
         )));
     }
@@ -1883,7 +1893,7 @@ async fn audit_graph_client(
     let config = Config::load().map_err(|error| error.context("loading config"))?;
     let accounts = crate::auth::list_accounts()?;
     if cli.account.is_none() {
-        refuse_unresolved_default(&config, &accounts)?;
+        refuse_unresolved_default(&config, &accounts, AUDIT_COMMANDS)?;
     }
     let account = audit_login_account(cli.account.as_deref(), &config, &accounts)?;
     if config.audit_client_for(&account.email).is_none() {
@@ -2100,10 +2110,6 @@ async fn run_auth(
         AuthCommand::Login(login) => run_login(cli, output, store, login).await,
         AuthCommand::Refresh(refresh) => {
             refuse_audit_scopes(&refresh.scope)?;
-            let config = Config::load().map_err(|error| error.context("loading config"))?;
-            let account = select_account(cli, store.clone(), &config, None).await?;
-            let email = account.email.clone();
-            let auth = authenticator_for_account(store, &config, &account)?;
             let flags = ScopeFlags {
                 directory: refresh.directory,
                 lifecycle: refresh.lifecycle,
@@ -2115,6 +2121,11 @@ async fn run_auth(
                 policies: refresh.policies,
                 ..refresh.admin.flags()
             };
+            refuse_write_scopes(flags, &refresh.scope)?;
+            let config = Config::load().map_err(|error| error.context("loading config"))?;
+            let account = select_account(cli, store.clone(), &config, None).await?;
+            let email = account.email.clone();
+            let auth = authenticator_for_account(store, &config, &account)?;
             let requested = (flags.any() || !refresh.scope.is_empty())
                 .then(|| requested_scopes(flags, &refresh.scope));
             let token = auth
@@ -2452,6 +2463,14 @@ async fn run_login(
         ));
     }
     if login.audit {
+        // Clap's conflict list covers the older flags; these are flattened
+        // from another struct, and a flag the audit sign-in would silently
+        // ignore must not look accepted.
+        if login.groups_write || login.admin.flags().any() {
+            return Err(EntraError::message(
+                "--audit signs in for the audit commands only and takes no everyday permission flag; run 'entra auth login' with that flag separately",
+            ));
+        }
         return run_audit_login(cli, output, store, &login).await;
     }
     if login.audit_client_id_on_command_line {
@@ -2460,6 +2479,18 @@ async fn run_login(
         ));
     }
     refuse_audit_scopes(&login.scope)?;
+    let flags = ScopeFlags {
+        directory: login.directory,
+        lifecycle: login.lifecycle,
+        groups: login.groups,
+        groups_write: login.groups_write,
+        licences: login.licences,
+        reports: login.reports,
+        domains: login.domains,
+        policies: login.policies,
+        ..login.admin.flags()
+    };
+    refuse_write_scopes(flags, &login.scope)?;
     let stored = Config::load().map_err(|error| error.context("loading config"))?;
     let registration = login_registration(
         login.client_id.as_deref(),
@@ -2475,20 +2506,7 @@ async fn run_login(
             ),
         });
     }
-    let scopes = requested_scopes(
-        ScopeFlags {
-            directory: login.directory,
-            lifecycle: login.lifecycle,
-            groups: login.groups,
-            groups_write: login.groups_write,
-            licences: login.licences,
-            reports: login.reports,
-            domains: login.domains,
-            policies: login.policies,
-            ..login.admin.flags()
-        },
-        &login.scope,
-    );
+    let scopes = requested_scopes(flags, &login.scope);
     let reused = registration
         .saved_with
         .as_deref()
@@ -3653,6 +3671,33 @@ fn sku_name_key(name: &str) -> String {
 /// account lookup, prompt or network call: `--no-write` refuses it, and
 /// `--no-input` refuses it unless `--yes` or `--dry-run` was given. The
 /// command's arguments were checked before this.
+const AUDIT_COMMANDS: &str = "the audit commands";
+const CHANGE_COMMANDS: &str = "a command that changes the directory";
+
+/// The account a change may run under: the configured default when it is
+/// stored, the one stored account when there is no default, or `--account`
+/// naming a stored account exactly. A change must never run under an
+/// account nobody chose, so a stale default is not replaced by the next
+/// account, and `--account` is not resolved through aliases, whose lookup
+/// can match on incomplete evidence. No request is made here.
+fn chosen_account_for_change(cli: &Cli) -> Result<()> {
+    let accounts = crate::auth::list_accounts()?;
+    let Some(requested) = cli.account.as_deref().map(str::trim) else {
+        let config = Config::load().map_err(|error| error.context("loading config"))?;
+        return refuse_unresolved_default(&config, &accounts, CHANGE_COMMANDS);
+    };
+    if accounts.is_empty()
+        || accounts
+            .iter()
+            .any(|account| account.email.eq_ignore_ascii_case(requested))
+    {
+        return Ok(());
+    }
+    Err(EntraError::message(
+        "a command that changes the directory takes --account as the name of a stored account, exactly as 'entra auth list' shows it, and not an alias",
+    ))
+}
+
 fn pass_gate(cli: &Cli, gate: crate::change::Gate) -> Result<()> {
     if cli.no_write {
         return Err(EntraError::WriteRefused {
@@ -3666,7 +3711,20 @@ fn pass_gate(cli: &Cli, gate: crate::change::Gate) -> Result<()> {
             gate.command
         )));
     }
-    Ok(())
+    chosen_account_for_change(cli)
+}
+
+/// The client of a command that changes the directory. It never replaces
+/// its access token: a replacement reads the stored credential again by
+/// name, and a credential another process stored in the meantime would
+/// make the checks and the change run as two identities. A 401 then stops
+/// the command, and running it again signs in afresh.
+fn for_change(graph: GraphClient, changes: bool) -> GraphClient {
+    if changes {
+        graph.without_token_refresher()
+    } else {
+        graph
+    }
 }
 
 /// Runs a command that changes a group, after the gate. It uses one
@@ -3679,7 +3737,7 @@ async fn run_group_change(
     write: &crate::group_write::GroupWrite,
 ) -> Result<()> {
     pass_gate(cli, write.gate())?;
-    let graph = graph_client(cli, store).await?;
+    let graph = for_change(graph_client(cli, store).await?, true);
     crate::group_write::run_group_write(
         io::stdout(),
         output,
@@ -3882,6 +3940,11 @@ async fn resolve_account_among<'a>(
     client_for: &(dyn Fn(&'a AccountInfo) -> ClientFuture<'a> + 'a),
 ) -> Result<AccountInfo> {
     let requested = requested.trim();
+    if requested.is_empty() {
+        return Err(EntraError::message(
+            "--account is empty; pass an account that 'entra auth list' shows",
+        ));
+    }
     if let Some(account) = accounts
         .iter()
         .find(|account| account.email.eq_ignore_ascii_case(requested))
@@ -4528,15 +4591,17 @@ mod tests {
     fn audit_commands_refuse_to_guess_among_several_accounts() {
         let accounts = [account("a@example.test"), account("b@example.test")];
         let mut config = Config::default();
-        assert!(refuse_unresolved_default(&config, &accounts).is_err());
+        assert!(refuse_unresolved_default(&config, &accounts, AUDIT_COMMANDS).is_err());
         config.default_account = "gone@example.test".into();
-        assert!(refuse_unresolved_default(&config, &accounts).is_err());
-        assert!(refuse_unresolved_default(&config, &accounts[..1]).is_err());
+        assert!(refuse_unresolved_default(&config, &accounts, AUDIT_COMMANDS).is_err());
+        assert!(refuse_unresolved_default(&config, &accounts[..1], AUDIT_COMMANDS).is_err());
         config.default_account = " b@example.test ".into();
-        assert!(refuse_unresolved_default(&config, &accounts).is_err());
+        assert!(refuse_unresolved_default(&config, &accounts, AUDIT_COMMANDS).is_err());
         config.default_account = "B@example.test".into();
-        assert!(refuse_unresolved_default(&config, &accounts).is_ok());
-        assert!(refuse_unresolved_default(&Config::default(), &accounts[..1]).is_ok());
+        assert!(refuse_unresolved_default(&config, &accounts, AUDIT_COMMANDS).is_ok());
+        assert!(
+            refuse_unresolved_default(&Config::default(), &accounts[..1], AUDIT_COMMANDS).is_ok()
+        );
     }
 
     #[test]

@@ -829,4 +829,38 @@ mod tests {
         write_reviews(&mut none, &options(OutputFormat::Table), &[]).unwrap();
         assert_eq!(String::from_utf8(none).unwrap(), "No groups match.\n");
     }
+
+    #[tokio::test]
+    async fn an_answer_without_a_list_is_an_error_and_a_next_link_is_never_all_disabled() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{}/owners", id(1))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        let error = graph_for(&server)
+            .group_relation_counted::<Related>(&id(1), "owners", RELATED_FIELDS)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("without a list"), "{error}");
+
+        // One disabled person, a count of one, and more to come.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{}/members", id(1))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "@odata.count": 1,
+                "value": [user(false, false)],
+                "@odata.nextLink": format!("{}/v1.0/groups/{}/members?$skiptoken=x", server.uri(), id(1))
+            })))
+            .mount(&server)
+            .await;
+        let (count, related) = graph_for(&server)
+            .group_relation_counted::<Related>(&id(1), "members", RELATED_FIELDS)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(!Tally::of(count, &related).all_disabled());
+    }
 }

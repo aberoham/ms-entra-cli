@@ -303,7 +303,8 @@ be confirmed and one whose sign-in cannot be opened are skipped with a
 `notice:`; a credential-lock error stops the command instead.
 `run_directory_with_fallback` in `cli.rs` is the one place this is decided.
 The JSON envelope names an account other than the default that answered as
-`account`. `user get --jsonl` is the exception and never falls back.
+`account`. `user get --jsonl` is the exception and never falls back, and neither do
+the listings `user deleted` and `user guests`.
 `licences`, `reports`, `mfa`, `domains` and `policy` commands run under one
 identity, the default or the explicit `--account`, and never fall back; a refusal under the
 default account names `--account`.
@@ -413,13 +414,27 @@ Preserve these rules:
   (`Application.ReadWrite.All`) and `--apps-consent` (`SCOPES_APPS_CONSENT`
   in `auth.rs`, kept apart because it can grant any application any
   permission). No other flag requests one of
-  them, and `contrib/create-entra-app.sh` grants none unless `SCOPES` names
-  it.
+  them, `--scope` refuses one whose flag is absent (`refuse_write_scopes`),
+  `auth login --audit` refuses all of the flags, and
+  `contrib/create-entra-app.sh` grants none unless `SCOPES` names it.
 - Check order: arguments, then `--no-write`, then `--no-input` (refused
   unless `--yes` or `--dry-run`), then the account, then the network.
 - They run under one identity, the default or `--account`, and never
   through `run_directory_with_fallback`: a write must not happen under an
-  account nobody chose.
+  account nobody chose. `chosen_account_for_change`, called by `pass_gate`,
+  therefore refuses a configured default that is not stored, several
+  accounts with no default, and an `--account` that is not the exact name
+  of a stored account: an alias is resolved by asking each stored sign-in
+  who it is, and one that cannot answer would leave the match unproven.
+  Their client comes from `for_change` and has no token refresher, so the
+  reads and the one request use the token the command started with.
+- A check that cannot be made refuses. `GraphClient::signed_in_id` is an
+  error when `/me` has no object id; `person` refuses an answer whose id is
+  not the one asked for; `confirm` refuses an empty confirmation word,
+  which Enter or the end of input would match; `refusal` refuses a group
+  whose kind Graph did not return, and reads `DynamicMembership` in
+  `groupTypes` as a rule; `role remove` acts only on a row that names the
+  principal and the role, whatever the filter returned.
 - A group is named by address or object id, and a person, member, owner or
   principal by sign-in name, address or object id. An application is named
   by its application (client) id or an object id. A name is refused before
@@ -469,7 +484,15 @@ Preserve these rules:
   object read by id after a delete, a restore, an enable or disable, a
   create or `group update`, a new group looked up by the mail nickname
   the run generated, and an application read by id after `app delete`,
-  `restore`, `enable`, `disable` or `require-assignment`. After an unknown add or removal of a member or owner
+  `restore`, `enable`, `disable` or `require-assignment`. The read settles
+  it only when it returns the object
+  asked for, by id: a new person only under exactly the sign-in name that
+  was sent (an address or alias match is somebody else), and a new group
+  only as the one group under a nickname the run generated, never under
+  one the operator chose. A 2xx answer that lacks what the command must
+  report (the new object's id, the invitation link) is unknown too, and
+  `revokeSignInSessions` answering `{"value": false}` is an error. After
+  an unknown add or removal of a member or owner
   nothing is read, because the member lists are advanced queries that lag.
   What is left is `WriteOutcomeUnknown`, whose advice says whether a second
   run is safe; a second `group create` is not.
@@ -479,6 +502,7 @@ Preserve these rules:
 - A temporary password comes from `temporary_password` (the operating
   system's randomness), is written to standard output once, as
   `temporaryPassword` in JSON, and never to `--verbose`, an error or a file.
+  `without_password` replaces Graph's text in a refusal that repeats it.
   A client secret is Graph's own `secretText` and is handled the same way;
   an answer without it is an unknown outcome. `app add-certificate` takes
   PEM only and refuses, while checking arguments, a file that holds a
