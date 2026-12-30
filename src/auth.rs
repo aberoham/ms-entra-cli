@@ -173,12 +173,18 @@ fn write_scope_refusal(flags: ScopeFlags, scope: &str) -> Option<String> {
             )
         }
         "group" | "groupmember" => (flags.groups_write, "--groups-write"),
-        "user" | "licenseassignment" => (flags.users_write, "--users-write"),
+        "user" | "licenseassignment" | "agentiduser" => (flags.users_write, "--users-write"),
         "userauthenticationmethod" | "userauthmethod" => {
             (flags.sign_in_methods_write, "--sign-in-methods-write")
         }
-        "rolemanagement" => (flags.roles_write, "--roles-write"),
-        "application" => (flags.apps_write, "--apps-write"),
+        "rolemanagement" | "roleassignmentschedule" => (flags.roles_write, "--roles-write"),
+        // An agent identity is a kind of enterprise application, and its
+        // blueprint a kind of registration.
+        "application"
+        | "serviceprincipal"
+        | "agentidentity"
+        | "agentidentityblueprint"
+        | "agentidentityblueprintprincipal" => (flags.apps_write, "--apps-write"),
         "delegatedpermissiongrant" | "approleassignment" => {
             (flags.apps_consent, "--apps-consent")
         }
@@ -3377,6 +3383,9 @@ mod tests {
             "User.DeleteRestore.All",
             "UserAuthMethod-Phone.ReadWrite.All",
             "Application.ReadUpdate.All",
+            "ServicePrincipal.DeleteRestore.All",
+            "AgentIdentityBlueprint.AddRemoveCreds.All",
+            "RoleAssignmentSchedule.ReadWrite.Directory",
         ] {
             let error = refuse_write_scopes(none, &[scope.to_owned()]).unwrap_err();
             assert!(error.to_string().contains("--"), "{error}");
