@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.21.1 - 2026-12-30
 
 - Fix `user remove-licence` reporting `unchanged` for a person who has the licence. Graph can list a licence as theirs and leave out how they got it. The command now refuses such a removal, and `user add-licence` warns that they had the licence already. Both refuse when Graph reports a working assignment of a licence it does not list as theirs.
 - Say in `user add-licence` and `remove-licence` when a group only tries to give the licence and that assignment does not work. The messages said that the person had it through the group.
