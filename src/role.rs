@@ -5,7 +5,7 @@
 //! are read. Assignments a person can activate through Privileged Identity
 //! Management need a Microsoft Entra ID P2 licence and are not shown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use clap::{Args, Subcommand};
@@ -300,7 +300,8 @@ pub struct RoleRow {
     pub display_name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
-    pub built_in: bool,
+    /// `None` for a held role the definitions leave out.
+    pub built_in: Option<bool>,
     pub holders: usize,
 }
 
@@ -348,32 +349,43 @@ pub async fn run_role(
         RoleCommand::List { all } => {
             let roles = definitions(graph).await?;
             let held = assignments(graph, None).await?;
-            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            // A principal that holds a role over several scopes is one
+            // holder, and Graph does not promise one spelling of an id.
+            let mut holders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for assignment in &held {
-                *counts
-                    .entry(assignment.role_definition_id.as_str())
-                    .or_default() += 1;
+                holders
+                    .entry(assignment.role_definition_id.to_lowercase())
+                    .or_default()
+                    .insert(assignment.principal_id.to_lowercase());
             }
+            let counts: BTreeMap<&str, usize> = holders
+                .iter()
+                .map(|(id, principals)| (id.as_str(), principals.len()))
+                .collect();
             let mut rows: Vec<RoleRow> = roles
                 .iter()
                 .map(|role| RoleRow {
                     id: role.id.clone(),
                     display_name: role.display_name.clone(),
                     description: role.description.clone(),
-                    built_in: role.is_built_in.unwrap_or(false),
-                    holders: counts.get(role.id.as_str()).copied().unwrap_or(0),
+                    built_in: Some(role.is_built_in.unwrap_or(false)),
+                    holders: counts
+                        .get(role.id.to_lowercase().as_str())
+                        .copied()
+                        .unwrap_or(0),
                 })
                 .filter(|row| *all || row.holders > 0)
                 .collect();
             // Microsoft keeps some roles of its own services out of the
             // list of definitions. One that is held is shown all the same.
             for (id, holders) in &counts {
-                if !roles.iter().any(|role| role.id == *id) {
+                if !roles.iter().any(|role| role.id.eq_ignore_ascii_case(id)) {
                     rows.push(RoleRow {
                         id: (*id).to_owned(),
                         display_name: String::new(),
                         description: String::new(),
-                        built_in: true,
+                        // Nothing says whose role this is.
+                        built_in: None,
                         holders: *holders,
                     });
                 }
@@ -399,7 +411,12 @@ pub async fn run_role(
                     vec![
                         role_cell(&row.display_name),
                         row.holders.to_string(),
-                        if row.built_in { "yes" } else { "no" }.to_owned(),
+                        match row.built_in {
+                            Some(true) => "yes",
+                            Some(false) => "no",
+                            None => "",
+                        }
+                        .to_owned(),
                         sanitize(&row.id),
                     ]
                 })
@@ -409,8 +426,14 @@ pub async fn run_role(
         RoleCommand::Assignments { role, user } => {
             let roles = definitions(graph).await?;
             let wanted = match role {
-                Some(role) => Some(find_role(&roles, role)?.id.clone()),
                 None => None,
+                Some(role) => match find_role(&roles, role) {
+                    Ok(found) => Some(found.id.clone()),
+                    // 'role list' shows held roles that the definitions
+                    // leave out, by id, so that id must work here.
+                    Err(_) if Uuid::parse_str(role.trim()).is_ok() => Some(role.trim().to_owned()),
+                    Err(error) => return Err(error),
+                },
             };
             let principal = match user {
                 Some(user) => Some(resolve_target(graph, user).await?.id),
@@ -418,9 +441,9 @@ pub async fn run_role(
             };
             let filter = principal.map(|id| format!("principalId eq '{id}'"));
             let held = assignments(graph, filter.as_deref()).await?;
-            let names: BTreeMap<&str, &str> = roles
+            let names: BTreeMap<String, &str> = roles
                 .iter()
-                .map(|role| (role.id.as_str(), role.display_name.as_str()))
+                .map(|role| (role.id.to_lowercase(), role.display_name.as_str()))
                 .collect();
             let mut rows: Vec<AssignmentRow> = held
                 .iter()
@@ -434,7 +457,7 @@ pub async fn run_role(
                     AssignmentRow {
                         role_id: assignment.role_definition_id.clone(),
                         role: names
-                            .get(assignment.role_definition_id.as_str())
+                            .get(assignment.role_definition_id.to_lowercase().as_str())
                             .copied()
                             .unwrap_or_default()
                             .to_owned(),
@@ -521,11 +544,18 @@ async fn change(
         "principalId eq '{}' and roleDefinitionId eq '{role_id}'",
         target.id
     );
-    let held: Vec<Assignment> = assignments(graph, Some(&filter))
+    // Only a row that names this principal and this role is acted on,
+    // whatever the filter returned: the id of one is what a removal deletes.
+    let (held, scoped): (Vec<Assignment>, Vec<Assignment>) = assignments(graph, Some(&filter))
         .await?
         .into_iter()
-        .filter(|assignment| assignment.directory_scope_id == "/")
-        .collect();
+        .filter(|assignment| {
+            assignment
+                .principal_id
+                .eq_ignore_ascii_case(&target.id.to_string())
+                && assignment.role_definition_id.eq_ignore_ascii_case(&role.id)
+        })
+        .partition(|assignment| assignment.directory_scope_id == "/");
     let action = if assign { "role-assign" } else { "role-remove" };
     let mut report = ChangeReport::new(action)
         .field("roleId", role.id.clone())
@@ -550,8 +580,9 @@ async fn change(
         );
     }
     if !assign {
-        let me = graph.me().await?;
-        if me.id.eq_ignore_ascii_case(&target.id.to_string()) {
+        // An id that could not reach a route is found before the question.
+        crate::graph::opaque_id(&held[0].id)?;
+        if graph.signed_in_id().await? == target.id {
             return Err(EntraError::NotWritable {
                 name: target.display_name.clone(),
                 id: target.id.to_string(),
@@ -614,14 +645,29 @@ async fn change(
     report.set("outcome", if assign { "assigned" } else { "removed" });
     let sentence = if assign {
         format!(
-            "{} now holds the directory role {role_name}.",
+            "{} now holds the directory role {role_name} over the whole tenant.",
             target.label()
         )
     } else {
-        format!(
-            "{} no longer holds the directory role {role_name}.",
+        let mut sentence = format!(
+            "{} no longer holds the directory role {role_name} over the whole tenant.",
             target.label()
-        )
+        );
+        if held.len() > 1 {
+            sentence.push_str(&format!(
+                " Graph listed {} assignments of it over the whole tenant and one was removed; run the command again for the next.",
+                held.len()
+            ));
+        }
+        if !scoped.is_empty() {
+            sentence.push_str(&format!(
+                " It still holds the role over {} narrower scope(s), which this command does not change; see 'entra role assignments --user'.",
+                scoped.len()
+            ));
+        }
+        report.set("remainingTenantWide", held.len() - 1);
+        report.set("remainingScoped", scoped.len());
+        sentence
     };
     report.write(writer, output, &sentence)
 }
@@ -757,7 +803,7 @@ mod tests {
         assert_eq!(
             written,
             format!(
-                "(unlisted role)\t1\tyes\t{UNLISTED_ROLE}\nGlobal Administrator\t1\tyes\t{ADMIN_ROLE}\n"
+                "(unlisted role)\t1\t\t{UNLISTED_ROLE}\nGlobal Administrator\t1\tyes\t{ADMIN_ROLE}\n"
             )
         );
         let all = RoleCommand::List { all: true };
@@ -926,5 +972,111 @@ mod tests {
             .contains("never a name"));
         assert_eq!(assign.gate().unwrap().command, "role assign");
         assert!(RoleCommand::List { all: false }.gate().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_removal_acts_only_on_the_assignment_of_this_person_and_role_and_says_what_stays() {
+        let server = MockServer::start().await;
+        mount_roles(&server).await;
+        mount_person(&server, PERSON).await;
+        let filter = format!("principalId eq '{PERSON}' and roleDefinitionId eq '{ADMIN_ROLE}'");
+        let mut scoped = assignment("scoped-1", ADMIN_ROLE, PERSON, "Alex");
+        scoped["directoryScopeId"] =
+            json!("/administrativeUnits/00000000-0000-4000-8000-0000000000d1");
+        mount_assignments(
+            &server,
+            Some(&filter),
+            vec![
+                // Rows the filter should never have returned: another
+                // person's, and another role's. Neither may be deleted.
+                assignment("other-person", ADMIN_ROLE, ME, "Sam"),
+                assignment("other-role", HELP_ROLE, PERSON, "Alex"),
+                scoped,
+                assignment("held-1", ADMIN_ROLE, &PERSON.to_uppercase(), "Alex"),
+            ],
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path(
+                "/v1.0/roleManagement/directory/roleAssignments/held-1",
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let remove = RoleCommand::Remove {
+            role: "Global Administrator".into(),
+            principal: PERSON.into(),
+            flags: WriteFlags {
+                yes: true,
+                dry_run: false,
+            },
+        };
+        let (outcome, written) = run(&server, &remove, &mut nobody(), OutputFormat::Table).await;
+        outcome.unwrap();
+        assert!(written.contains("over the whole tenant"), "{written}");
+        assert!(written.contains("1 narrower scope"), "{written}");
+        assert_eq!(changes(&server).await, 1);
+
+        // Only rows of other people: nothing is held, and nothing is sent.
+        let server = MockServer::start().await;
+        mount_roles(&server).await;
+        mount_person(&server, PERSON).await;
+        mount_assignments(
+            &server,
+            Some(&filter),
+            vec![assignment("other-person", ADMIN_ROLE, ME, "Sam")],
+        )
+        .await;
+        let (outcome, _) = run(&server, &remove, &mut nobody(), OutputFormat::Json).await;
+        outcome.unwrap();
+        assert_eq!(changes(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_holder_over_two_scopes_counts_once_and_an_unlisted_role_can_be_asked_for_by_id() {
+        let server = MockServer::start().await;
+        mount_roles(&server).await;
+        let mut scoped = assignment("a-2", &ADMIN_ROLE.to_uppercase(), PERSON, "Alex");
+        scoped["directoryScopeId"] =
+            json!("/administrativeUnits/00000000-0000-4000-8000-0000000000d1");
+        mount_assignments(
+            &server,
+            None,
+            vec![
+                assignment("a-1", ADMIN_ROLE, PERSON, "Alex"),
+                scoped,
+                assignment("a-3", UNLISTED_ROLE, PERSON, "Alex"),
+            ],
+        )
+        .await;
+        let list = RoleCommand::List { all: false };
+        let (outcome, written) = run(&server, &list, &mut nobody(), OutputFormat::Json).await;
+        outcome.unwrap();
+        let rows = serde_json::from_str::<Value>(&written).unwrap()["results"].clone();
+        let admin = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == ADMIN_ROLE)
+            .unwrap();
+        assert_eq!(admin["holders"], 1);
+        let unlisted = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == UNLISTED_ROLE)
+            .unwrap();
+        assert_eq!(unlisted["builtIn"], Value::Null);
+
+        let by_id = RoleCommand::Assignments {
+            role: Some(UNLISTED_ROLE.into()),
+            user: None,
+        };
+        let (outcome, written) = run(&server, &by_id, &mut nobody(), OutputFormat::Json).await;
+        outcome.unwrap();
+        let rows = serde_json::from_str::<Value>(&written).unwrap();
+        assert_eq!(rows["count"], 1);
+        assert_eq!(rows["results"][0]["roleId"], UNLISTED_ROLE);
     }
 }

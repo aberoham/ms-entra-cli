@@ -100,8 +100,12 @@ The built-in scope flags do not request `Directory.Read.All`, `Group.Read.All`
 or any write permission, except the four flags whose names end in `-write`,
 described below. However,
 `auth login` and `auth refresh` accept
-arbitrary `--scope` values without a read-only allowlist, except audit scopes
-(`AuditLogsQuery*`), which are refused. The setup script
+arbitrary `--scope` values without a read-only allowlist, with two
+exceptions that are refused: audit scopes (`AuditLogsQuery*`), and the
+permissions of the four `-write` flags unless that flag is given, so that
+each of those is requested only through its own flag. `--scope` still
+accepts any other write permission of Microsoft Graph, which no command of
+this tool uses. The setup script
 likewise accepts custom `SCOPES`. Every Graph request that `entra` sends uses
 HTTP `GET`, so its directory commands remain read-only, except two kinds:
 `entra audit query create` sends a `POST` that creates an audit log query, and

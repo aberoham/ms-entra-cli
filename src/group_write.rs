@@ -171,9 +171,17 @@ pub(crate) const GUARD_FIELDS: &[&str] = &["id", "membershipRule", "isAssignable
 /// Why this command must not change the group, if it must not.
 pub(crate) fn refusal(
     changes_members: bool,
+    deleted: bool,
     group: &GraphGroup,
     guard: &Guard,
 ) -> Option<&'static str> {
+    // Graph returns a deleted security group with `securityEnabled` false,
+    // so only a group that is not deleted must show what kind it is.
+    if !deleted && group.group.kind() == GroupKind::Other {
+        return Some(
+            "Graph did not say what kind of group it is, so it cannot be told from one that Exchange manages",
+        );
+    }
     if group.group.source() == GroupSource::OnPremises {
         return Some("it is synchronised from on-premises Active Directory and is changed there");
     }
@@ -193,7 +201,12 @@ pub(crate) fn refusal(
     let dynamic = guard
         .membership_rule
         .as_deref()
-        .is_some_and(|rule| !rule.trim().is_empty());
+        .is_some_and(|rule| !rule.trim().is_empty())
+        || group
+            .group
+            .group_types
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case("DynamicMembership"));
     if dynamic && changes_members {
         return Some("its membership follows a rule, so its members cannot be changed by hand");
     }
@@ -294,12 +307,15 @@ pub async fn run_group_write(
     confirm: &mut dyn Confirm,
 ) -> Result<()> {
     let action = write.action;
-    // A deleted group is read from the deleted items, and has no rule or
-    // role to check: Graph keeps those with the group and restores them.
+    // A deleted group is read from the deleted items. Graph keeps its
+    // rule and its role assignability there, as a live tenant showed, so a
+    // role-assignable group is refused deleted as well.
     let (group, guard) = if action == Action::Restore {
         let id = Uuid::parse_str(write.group.trim())
             .map_err(|_| EntraError::message("a deleted group is restored by its object id"))?;
-        (graph.get_deleted_group(id).await?, Guard::default())
+        let group = graph.get_deleted_group(id).await?;
+        let guard = graph.get_deleted_group_properties(id, GUARD_FIELDS).await?;
+        (group, guard)
     } else {
         let group = graph.get_group(&write.group).await?;
         let id = usable_id(&group)?;
@@ -307,7 +323,8 @@ pub async fn run_group_write(
         (group, guard)
     };
     let group_id = usable_id(&group)?;
-    if let Some(reason) = refusal(action.changes_members(), &group, &guard) {
+    let deleted = action == Action::Restore;
+    if let Some(reason) = refusal(action.changes_members(), deleted, &group, &guard) {
         return Err(EntraError::NotWritable {
             name: group.group.display_name.clone(),
             id: group.group.id.clone(),
@@ -1247,5 +1264,60 @@ mod tests {
             .unwrap()
             .starts_with("[UNTRUSTED:"));
         assert_eq!(results["targetUserPrincipalName"], "morgan@example.test");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_group_that_can_hold_roles_is_not_restored() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/directory/deletedItems/{GROUP}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "@odata.type": "#microsoft.graph.group",
+                "id": GROUP,
+                "displayName": "Old Project",
+                "mailEnabled": false,
+                "securityEnabled": false,
+                "groupTypes": [],
+                "isAssignableToRole": true,
+                "membershipRule": null
+            })))
+            .mount(&server)
+            .await;
+        let request = write(Action::Restore, None, YES);
+        let (outcome, _) = run(&server, &request, &mut nobody(), OutputFormat::Table).await;
+        let error = outcome.unwrap_err();
+        assert_eq!(error.metadata().0, "NotWritable");
+        assert!(error.to_string().contains("directory roles"), "{error}");
+        assert_eq!(deletes_sent(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_group_of_unknown_kind_or_with_a_dynamic_type_is_not_changed() {
+        // Graph did not say whether it is mail-enabled or a security group.
+        let server = MockServer::start().await;
+        mount_group(&server, |group| {
+            group["mailEnabled"] = Value::Null;
+            group["securityEnabled"] = Value::Null;
+        })
+        .await;
+        mount_person(&server).await;
+        let request = write(Action::RemoveMember, Some(PERSON), YES);
+        let (outcome, _) = run(&server, &request, &mut nobody(), OutputFormat::Table).await;
+        let error = outcome.unwrap_err();
+        assert_eq!(error.metadata().0, "NotWritable");
+        assert!(error.to_string().contains("what kind of group"), "{error}");
+
+        // The type says dynamic although no rule came back.
+        let server = MockServer::start().await;
+        mount_group(&server, |group| {
+            group["groupTypes"] = json!(["DynamicMembership"]);
+        })
+        .await;
+        mount_person(&server).await;
+        let (outcome, _) = run(&server, &request, &mut nobody(), OutputFormat::Table).await;
+        let error = outcome.unwrap_err();
+        assert_eq!(error.metadata().0, "NotWritable");
+        assert!(error.to_string().contains("follows a rule"), "{error}");
+        assert_eq!(deletes_sent(&server).await, 0);
     }
 }

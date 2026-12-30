@@ -414,6 +414,15 @@ refused. Nothing was sent. The message gives the reason:
 | Membership follows a rule (`add-member` and `remove-member` only) | Change the rule, or the property of the person that the rule reads |
 | The account the command is signed in with (`user disable`, `delete`, `reset-password`, `role remove`, `mfa remove-method`) | With another administrator's account, so that a slip cannot lock you out. Your own sign-in methods are at <https://mysignins.microsoft.com/security-info> |
 | A password named to `mfa remove-method` | `entra user reset-password` |
+| A group whose kind Graph did not return | Run the command again. `entra` will not change a group it cannot tell from one that Exchange manages |
+
+A change is also refused, with a plain message and nothing sent, when a
+check could not be made: Graph returned the signed-in account without an
+object id, answered the read of a person with another object, or returned
+no value for the word the confirmation asks you to type. And a change is
+refused before sign-in when the default account is no longer signed in, or
+`--account` is not the exact name `entra auth list` shows: a change never
+runs under an account nobody chose.
 
 ## `WriteOutcomeUnknown`
 

@@ -1373,3 +1373,85 @@ fn a_group_change_under_no_input_needs_yes_or_dry_run_before_sign_in() {
             .stderr(predicate::str::contains("--no-input").not());
     }
 }
+
+#[test]
+fn a_change_never_runs_under_an_account_nobody_chose() {
+    // The default names an account that is no longer stored. A read would
+    // go on to the next account; a change must not.
+    let stale = config_with_account(
+        "amy@example.test",
+        serde_json::json!({"default_account": "gone@example.test"}),
+    );
+    for arguments in [
+        vec!["user", "disable", SOME_USER, "--yes"],
+        vec!["group", "delete", SOME_GROUP, "--dry-run"],
+        vec!["role", "assign", "Global Reader", SOME_USER, "--yes"],
+        vec!["mfa", "remove-method", SOME_USER, "method-1", "--yes"],
+        vec!["group", "create", "--name", "Project Falcon", "--yes"],
+    ] {
+        entra(stale.path())
+            .args(&arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("will not choose another"))
+            .stderr(predicate::str::contains("--account"));
+    }
+
+    // --account must be the stored name for a change: an alias would be
+    // resolved by asking each stored sign-in who it is.
+    let stored = config_with_account(
+        "amy@example.test",
+        serde_json::json!({"default_account": "amy@example.test"}),
+    );
+    entra(stored.path())
+        .args(["--account", "amy.alias@example.test"])
+        .args(["user", "disable", SOME_USER, "--yes"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "exactly as 'entra auth list' shows it",
+        ));
+    // An empty --account names nobody, for a read as well.
+    entra(stored.path())
+        .args(["--account", "", "user", "get", SOME_USER])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--account is empty"));
+}
+
+#[test]
+fn a_write_permission_is_requested_only_through_its_own_flag() {
+    let temporary = tempfile::tempdir().unwrap();
+    for arguments in [
+        vec!["auth", "login", "--scope", "Group.ReadWrite.All"],
+        vec![
+            "auth",
+            "refresh",
+            "--scope",
+            "RoleManagement.ReadWrite.Directory",
+        ],
+        vec![
+            "auth",
+            "login",
+            "--groups-write",
+            "--scope",
+            "User.ReadWrite.All",
+        ],
+    ] {
+        entra(temporary.path())
+            .args(&arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "--scope does not take a permission that changes the directory",
+            ));
+    }
+    // The audit sign-in takes none of the everyday flags.
+    entra(temporary.path())
+        .args(["auth", "login", "--audit", "--roles-write"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "takes no everyday permission flag",
+        ));
+}

@@ -132,6 +132,25 @@ pub struct CreateUser {
     pub flags: WriteFlags,
 }
 
+impl CreateUser {
+    /// The mail alias the request carries: the one given, else the part
+    /// of the sign-in name before `@` without what an alias cannot hold.
+    fn alias(&self) -> String {
+        match &self.mail_nickname {
+            Some(alias) => alias.clone(),
+            None => self
+                .upn
+                .trim()
+                .split('@')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Subcommand)]
 pub enum UserChange {
     #[command(
@@ -475,10 +494,7 @@ impl UserChange {
                 if !properties.contains_key("displayName") {
                     return Err(EntraError::message("a new person needs --display-name"));
                 }
-                if let Some(alias) = &create.mail_nickname {
-                    check_alias(alias)?;
-                }
-                Ok(())
+                check_alias(&create.alias())
             }
             Self::Restore { key, .. } => {
                 if Uuid::parse_str(key.trim()).is_err() {
@@ -592,7 +608,7 @@ fn check_alias(alias: &str) -> Result<()> {
         Ok(())
     } else {
         Err(EntraError::message(
-            "--mail-nickname takes up to 64 letters, digits, dots, hyphens and underscores",
+            "the mail alias takes up to 64 letters, digits, dots, hyphens and underscores; when the part of --upn before @ does not fit, pass --mail-nickname",
         ))
     }
 }
@@ -689,7 +705,15 @@ pub(crate) async fn person(graph: &GraphClient, key: &str) -> Result<Person> {
             })?
         }
     };
-    graph.get_user_properties(id, PERSON_FIELDS).await
+    let mut found: Person = graph.get_user_properties(id, PERSON_FIELDS).await?;
+    // Every later check, the confirmation and the request rest on this id.
+    if !found.id.eq_ignore_ascii_case(&id.to_string()) {
+        return Err(EntraError::message(
+            "Graph answered the read of this person with another object, or with one that has no object id. Nothing was sent",
+        ));
+    }
+    found.id = id.to_string();
+    Ok(found)
 }
 
 /// Refuses a change to the account the command itself is signed in with.
@@ -698,8 +722,7 @@ pub(crate) async fn not_self(
     person: &Person,
     reason: &'static str,
 ) -> Result<()> {
-    let me = graph.me().await?;
-    if me.id.eq_ignore_ascii_case(&person.id) {
+    if graph.signed_in_id().await? == person.uuid()? {
         return Err(person.refuse(reason));
     }
     Ok(())
@@ -775,6 +798,13 @@ pub async fn run_user_change(
                 remedy: REMEDY,
             };
             match sent(graph.revoke_sign_in_sessions(id).await, needs)? {
+                // Graph answers `{"value": true}`; false is its own word
+                // that the sessions were not ended.
+                Sent::Done(answer) if answer.get("value") == Some(&Value::Bool(false)) => {
+                    return Err(EntraError::message(format!(
+                        "Graph answered that it did not end the sessions of user {id}. Running the same command again is safe"
+                    )));
+                }
                 Sent::Done(_) => {}
                 Sent::Unknown(reason) => {
                     return Err(unknown(
@@ -818,7 +848,8 @@ pub async fn run_user_change(
                 scope: "User-PasswordProfile.ReadWrite.All",
                 remedy: REMEDY,
             };
-            match sent(graph.set_temporary_password(id, &password).await, needs)? {
+            let outcome = graph.set_temporary_password(id, &password).await;
+            match sent(without_password(outcome, &password), needs)? {
                 Sent::Done(_) => {}
                 Sent::Unknown(reason) => {
                     return Err(unknown(
@@ -910,8 +941,13 @@ pub async fn run_user_change(
             let names: Vec<&str> = properties.keys().map(String::as_str).collect();
             let mut report = who
                 .report("update")
-                .field("properties", Value::from(names.clone()));
-            let plan = format!("change {} of {}", names.join(", "), who.label());
+                .field("properties", Value::from(names.clone()))
+                .field("values", Value::Object(properties.clone()));
+            let plan = format!(
+                "change {}{}",
+                who.label(),
+                described(&properties, &[]).replacen(", with ", ": ", 1)
+            );
             if flags.dry_run {
                 return report.write(writer, output, &format!("Would {plan}. Nothing was sent."));
             }
@@ -1010,7 +1046,7 @@ pub async fn run_user_change(
                 let back = graph
                     .get_user_properties::<Person>(id, &["id"])
                     .await
-                    .is_ok();
+                    .is_ok_and(|found| found.id.eq_ignore_ascii_case(&id.to_string()));
                 if !back {
                     return Err(unknown(
                         format!("restore user {id}"),
@@ -1031,15 +1067,27 @@ pub async fn run_user_change(
             flags,
         } => {
             let email = email.trim();
-            let mut report = ChangeReport::new("invite").field("invitedUserEmailAddress", email);
+            let redirect = redirect_url.as_deref().unwrap_or(DEFAULT_REDIRECT);
+            let mut report = ChangeReport::new("invite")
+                .field("invitedUserEmailAddress", email)
+                .field("inviteRedirectUrl", redirect)
+                .field("sendInvitationMessage", !no_email);
+            if let Some(name) = display_name {
+                report = report.field("invitedUserDisplayName", name.trim());
+            }
             let shown = sanitize(email);
             let plan = format!(
-                "invite {shown} as a guest{}",
+                "invite {shown} as a guest{}{}, sending them to {} once they accept",
+                match display_name {
+                    Some(name) => format!(" named {:?}", sanitize(name.trim())),
+                    None => String::new(),
+                },
                 if *no_email {
                     ", without an invitation email"
                 } else {
                     ", and have Microsoft Entra email the invitation"
-                }
+                },
+                sanitize(redirect)
             );
             if flags.dry_run {
                 return report.write(writer, output, &format!("Would {plan}. Nothing was sent."));
@@ -1054,10 +1102,7 @@ pub async fn run_user_change(
             )?;
             let mut body = Map::new();
             body.insert("invitedUserEmailAddress".into(), Value::from(email));
-            body.insert(
-                "inviteRedirectUrl".into(),
-                Value::from(redirect_url.as_deref().unwrap_or(DEFAULT_REDIRECT)),
-            );
+            body.insert("inviteRedirectUrl".into(), Value::from(redirect));
             body.insert("sendInvitationMessage".into(), Value::from(!no_email));
             if let Some(name) = display_name {
                 body.insert("invitedUserDisplayName".into(), Value::from(name.trim()));
@@ -1098,6 +1143,15 @@ pub async fn run_user_change(
                     .to_owned()
             };
             let (guest, link) = (text("/invitedUser/id"), text("/inviteRedeemUrl"));
+            // The link is the only way in when no email is sent, so an
+            // answer without it, or without the guest, is not a success.
+            if Uuid::parse_str(&guest).is_err() || (*no_email && link.is_empty()) {
+                return Err(unknown(
+                    "invite a guest".into(),
+                    "Graph accepted the request and its answer did not hold the guest or the invitation link".into(),
+                    "Look for the guest with 'entra user guests --pending' before inviting them again",
+                ));
+            }
             report.set("outcome", "invited");
             report.set("userId", guest.clone());
             report.set("inviteRedeemUrl", link.clone());
@@ -1190,7 +1244,11 @@ async fn set_enabled(
         let now: Result<Person> = graph
             .get_user_properties(id, &["id", "accountEnabled"])
             .await;
-        if now.ok().and_then(|person| person.account_enabled) != Some(enabled) {
+        let settled = now.is_ok_and(|person| {
+            person.id.eq_ignore_ascii_case(&id.to_string())
+                && person.account_enabled == Some(enabled)
+        });
+        if !settled {
             return Err(unknown(
                 format!("{verb} user {id}"),
                 reason,
@@ -1316,45 +1374,33 @@ async fn create_user(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let alias = match &create.mail_nickname {
-        Some(alias) => alias.clone(),
-        None => upn
-            .split('@')
-            .next()
-            .unwrap_or_default()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c))
-            .collect(),
-    };
+    let alias = create.alias();
     check_alias(&alias)?;
-    // The sign-in name must be free: that is also what lets a lost answer
-    // be settled by reading it afterwards.
-    match graph.get_user(upn).await {
-        Ok(_) => {
-            return Err(EntraError::message(format!(
-                "the sign-in name or address {:?} is already in use; nothing was sent",
-                sanitize(upn)
-            )))
-        }
-        Err(EntraError::UserNotFound { .. }) => {}
-        Err(error) => return Err(error),
-    }
+    name_is_free(graph, upn).await?;
     let mut report = ChangeReport::new("create")
         .field("userPrincipalName", upn)
-        .text("displayName", &name);
+        .text("displayName", &name)
+        .field("mailNickname", alias.clone())
+        .field("accountEnabled", !create.disabled)
+        .field("properties", Value::Object(properties.clone()));
     let shown = format!("{} <{}>", sanitize(&name), sanitize(upn));
     let plan = format!(
-        "create the person {shown}{}",
+        "create the person {shown}{}{}",
         if create.disabled {
             ", with the account disabled"
         } else {
             ""
-        }
+        },
+        described(&properties, &["displayName"])
     );
     if create.flags.dry_run {
         return report.write(writer, output, &format!("Would {plan}. Nothing was sent."));
     }
     confirm(asker, create.flags, &plan, "", "yes", "yes")?;
+    if !create.flags.yes {
+        // Somebody may have taken the name while the question waited.
+        name_is_free(graph, upn).await?;
+    }
     let password = temporary_password()?;
     properties.insert("userPrincipalName".into(), Value::from(upn));
     properties.insert("mailNickname".into(), Value::from(alias));
@@ -1370,28 +1416,33 @@ async fn create_user(
         scope: "User.ReadWrite.All",
         remedy: REMEDY,
     };
-    let id = match sent(graph.create_user(&Value::Object(properties)).await, needs)? {
-        Sent::Done(answer) => answer
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        Sent::Unknown(reason) => {
-            // The name was free before the request, so finding it now means
-            // this request created it.
-            match graph.get_user(upn).await {
-                Ok(found) => {
-                    report.set("confirmedByReading", true);
-                    found.id
-                }
-                Err(_) => {
-                    return Err(unknown(
-                        "create a person".into(),
-                        reason,
-                        "Look for the sign-in name with 'entra user get' before creating the person again",
-                    ))
-                }
-            }
+    let outcome = graph.create_user(&Value::Object(properties)).await;
+    let answered = match sent(without_password(outcome, &password), needs)? {
+        Sent::Done(answer) => match answer.get("id").and_then(Value::as_str) {
+            Some(id) if Uuid::parse_str(id).is_ok() => Ok(id.to_owned()),
+            _ => Err("Graph accepted the request and its answer held no object id".to_owned()),
+        },
+        Sent::Unknown(reason) => Err(reason),
+    };
+    let id = match answered {
+        Ok(id) => id,
+        Err(reason) => {
+            // The name was free just before the request, so an account
+            // that now has exactly this sign-in name is the one this
+            // request created. An address or alias match is not proof.
+            let found = graph.get_user(upn).await.ok().filter(|found| {
+                found.user_principal_name.eq_ignore_ascii_case(upn)
+                    && Uuid::parse_str(&found.id).is_ok()
+            });
+            let Some(found) = found else {
+                return Err(unknown(
+                    "create a person".into(),
+                    reason,
+                    "Look for the sign-in name with 'entra user get' before creating the person again. The temporary password is not shown; if the person exists, set one with 'entra user reset-password'",
+                ));
+            };
+            report.set("confirmedByReading", true);
+            found.id
         }
     };
     report.set("outcome", "created");
@@ -1405,6 +1456,57 @@ async fn create_user(
             sanitize(&id)
         ),
     )
+}
+
+/// Refuses a new sign-in name that a person already has. It must be free:
+/// that is also what lets a lost answer be settled by reading afterwards.
+async fn name_is_free(graph: &GraphClient, upn: &str) -> Result<()> {
+    match graph.get_user(upn).await {
+        Ok(_) => Err(EntraError::message(format!(
+            "the sign-in name or address {:?} is already in use; nothing was sent",
+            sanitize(upn)
+        ))),
+        Err(EntraError::UserNotFound { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// A refusal of a request that carried a password, without Graph's own
+/// text when that text repeats the password. The status and code stay.
+fn without_password(outcome: WriteOutcome, password: &str) -> WriteOutcome {
+    match outcome {
+        WriteOutcome::Refused(error)
+            if error.to_string().contains(password) || format!("{error:?}").contains(password) =>
+        {
+            let (code, status) = error.metadata();
+            WriteOutcome::Refused(EntraError::Graph {
+                status,
+                code: code.to_owned(),
+                message: "Graph's message withheld, because it repeated the password".into(),
+            })
+        }
+        other => other,
+    }
+}
+
+/// The properties a request sets, as the confirmation shows them: each
+/// value, or that the property is cleared. `skip` names those the plan
+/// already says.
+fn described(properties: &Map<String, Value>, skip: &[&str]) -> String {
+    let parts: Vec<String> = properties
+        .iter()
+        .filter(|(name, _)| !skip.contains(&name.as_str()))
+        .map(|(name, value)| match value {
+            Value::Null => format!("{name} cleared"),
+            Value::String(text) => format!("{name} {:?}", sanitize(text)),
+            other => format!("{name} {}", sanitize(&other.to_string())),
+        })
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(", with {}", parts.join(", "))
+    }
 }
 
 /// The sign-in name a deleted person had. While a person is deleted, Graph
@@ -2222,7 +2324,9 @@ mod tests {
         mount_no_such_user(&server, 1).await;
         Mock::given(method("GET"))
             .and(path("/v1.0/users/new.person@example.test"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": PERSON })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({ "id": PERSON, "userPrincipalName": "New.Person@example.test" }),
+            ))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -2462,5 +2566,203 @@ mod tests {
             written,
             format!("Alex Example\talex@example.test\tMember\t2026-12-30T12:00:00Z\t{PERSON}\n")
         );
+    }
+
+    #[tokio::test]
+    async fn a_lost_create_is_not_settled_by_another_account_or_an_answer_without_an_id() {
+        // Found afterwards, but under another sign-in name: an address or
+        // alias match is not the account this request asked for.
+        for (post, found) in [
+            (
+                ResponseTemplate::new(504),
+                json!({ "id": PERSON, "userPrincipalName": "guest_example.com#EXT#@example.test" }),
+            ),
+            (
+                ResponseTemplate::new(504),
+                json!({ "id": "", "userPrincipalName": "new.person@example.test" }),
+            ),
+            // Accepted, with an answer that holds no id, and nothing found.
+            (
+                ResponseTemplate::new(201).set_body_string("not json"),
+                json!({ "id": PERSON, "userPrincipalName": "other@example.test" }),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_no_such_user(&server, 1).await;
+            Mock::given(method("GET"))
+                .and(path("/v1.0/users/new.person@example.test"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(found))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1.0/users"))
+                .respond_with(post)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (outcome, written) =
+                run(&server, &new_person(YES), &mut nobody(), OutputFormat::Json).await;
+            let error = outcome.unwrap_err();
+            assert_eq!(error.metadata().0, "WriteOutcomeUnknown");
+            assert!(!written.contains("temporaryPassword"), "{written}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_repeats_the_password_is_shown_without_it() {
+        struct Echo;
+        impl wiremock::Respond for Echo {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let password = body["passwordProfile"]["password"].as_str().unwrap();
+                ResponseTemplate::new(400).set_body_json(json!({ "error": {
+                    "code": "Request_BadRequest",
+                    "message": format!("The password {password} does not comply")
+                }}))
+            }
+        }
+        let server = MockServer::start().await;
+        mount_no_such_user(&server, 1).await;
+        Mock::given(method("POST"))
+            .and(path("/v1.0/users"))
+            .respond_with(Echo)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (outcome, _) = run(&server, &new_person(YES), &mut nobody(), OutputFormat::Json).await;
+        let error = outcome.unwrap_err();
+        let password = sent_changes(&server).await[0].2["passwordProfile"]["password"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(password.len(), 20);
+        assert!(!error.to_string().contains(&password), "{error}");
+        assert!(!format!("{error:?}").contains(&password));
+        assert_eq!(error.metadata(), ("Request_BadRequest", 400));
+    }
+
+    #[tokio::test]
+    async fn the_self_check_fails_closed_and_a_read_of_another_object_stops_the_change() {
+        // /me without an id cannot show that the person is somebody else.
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |_| {}).await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": null })))
+            .mount(&server)
+            .await;
+        let disable = UserChange::Disable {
+            key: PERSON.into(),
+            flags: YES,
+        };
+        let (outcome, _) = run(&server, &disable, &mut nobody(), OutputFormat::Json).await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("without an object id"), "{message}");
+        assert!(sent_changes(&server).await.is_empty());
+
+        // The read of the person answered with another object.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/users/{PERSON}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(person_json(
+                BOSS,
+                "Sam Boss",
+                |_| {},
+            )))
+            .mount(&server)
+            .await;
+        mount_me(&server, ME).await;
+        let (outcome, _) = run(&server, &disable, &mut nobody(), OutputFormat::Json).await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("another object"), "{message}");
+        assert!(sent_changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_delete_without_a_sign_in_name_to_type_asks_nothing_and_sends_nothing() {
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |person| {
+            person["userPrincipalName"] = Value::Null;
+        })
+        .await;
+        mount_me(&server, ME).await;
+        let delete = UserChange::Delete {
+            key: PERSON.into(),
+            flags: ASK,
+        };
+        // An empty line is what Enter or the end of input gives.
+        let mut typed = Typed(vec![""], Vec::new());
+        let (outcome, _) = run(&server, &delete, &mut typed, OutputFormat::Table).await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("cannot ask for confirmation"), "{message}");
+        assert!(typed.1.is_empty());
+        assert!(sent_changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_preview_says_which_values_are_set_and_which_are_cleared() {
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |_| {}).await;
+        let update = |department: &str| UserChange::Update {
+            key: PERSON.into(),
+            properties: Properties {
+                department: Some(department.into()),
+                ..Properties::default()
+            },
+            flags: DRY,
+        };
+        let (outcome, set) = run(
+            &server,
+            &update("Finance"),
+            &mut nobody(),
+            OutputFormat::Table,
+        )
+        .await;
+        outcome.unwrap();
+        assert!(set.contains("department \"Finance\""), "{set}");
+        let (outcome, cleared) =
+            run(&server, &update(""), &mut nobody(), OutputFormat::Table).await;
+        outcome.unwrap();
+        assert!(cleared.contains("department cleared"), "{cleared}");
+        let (outcome, written) = run(&server, &update(""), &mut nobody(), OutputFormat::Json).await;
+        outcome.unwrap();
+        assert_eq!(results(&written)["values"], json!({ "department": null }));
+        assert!(sent_changes(&server).await.is_empty());
+    }
+
+    #[test]
+    fn a_sign_in_name_too_long_for_an_alias_is_refused_before_sign_in() {
+        let long = format!("{}@example.test", "a".repeat(65));
+        let create = UserChange::Create(CreateUser {
+            upn: long,
+            properties: Properties {
+                display_name: Some("New Person".into()),
+                ..Properties::default()
+            },
+            mail_nickname: None,
+            disabled: false,
+            flags: YES,
+        });
+        let message = create.validate().unwrap_err().to_string();
+        assert!(message.contains("--mail-nickname"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn sessions_graph_says_it_did_not_end_are_not_reported_as_ended() {
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |_| {}).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1.0/users/{PERSON}/revokeSignInSessions")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": false })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let revoke = UserChange::RevokeSessions {
+            key: PERSON.into(),
+            flags: YES,
+        };
+        let (outcome, written) = run(&server, &revoke, &mut nobody(), OutputFormat::Json).await;
+        assert!(outcome.unwrap_err().to_string().contains("did not end"));
+        assert!(written.is_empty());
     }
 }

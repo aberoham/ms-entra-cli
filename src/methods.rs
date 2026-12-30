@@ -314,10 +314,13 @@ pub async fn run_method(
             let rows = methods(graph, &who.id).await?;
             let method_id = method_id.trim();
             let Some(method) = rows.iter().find(|row| row.id == method_id) else {
-                return Err(EntraError::message(format!(
-                    "{} has no sign-in method with that id; see them with 'entra mfa methods'",
-                    who.label()
-                )));
+                // The person's name is directory text, so it is quoted
+                // and can be marked, and is not part of the message.
+                return Err(EntraError::quoted(
+                    "",
+                    who.label(),
+                    " has no sign-in method with that id; see them with 'entra mfa methods'",
+                ));
             };
             let known = kind(method.raw["@odata.type"].as_str().unwrap_or_default());
             if known.name == "password" {

@@ -295,6 +295,20 @@ fn directory_changes_are_sent_once_by_one_method_with_reviewed_callers() {
     assert!(change.contains("self.send_once(verb, request)"));
     assert!(change.contains("self.route_url(route)"));
     assert!(change.contains("route: &[&str]"));
+    // Nor does `change` repeat the one call it makes, and every reviewed
+    // method calls `change` exactly once. What this cannot show is a
+    // command calling such a method twice: the unit tests of each command
+    // count the requests a mock server received.
+    for repeat in ["for ", "loop", "while ", "sleep("] {
+        assert!(!change.contains(repeat), "change holds {repeat:?}");
+    }
+    for (name, _, _) in REVIEWED_CHANGES {
+        let method = method_text(&source, &format!("pub async fn {name}("));
+        assert_eq!(method.matches("self.change(").count(), 1, "{name}");
+        for repeat in ["for ", "loop", "while "] {
+            assert!(!method.contains(repeat), "{name} holds {repeat:?}");
+        }
+    }
 
     assert_eq!(calls("self.change"), REVIEWED_CHANGES.len());
     for (name, verb, route) in REVIEWED_CHANGES {
