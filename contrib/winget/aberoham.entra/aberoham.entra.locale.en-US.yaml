@@ -1,5 +1,5 @@
 PackageIdentifier: aberoham.entra
-PackageVersion: 0.10.0
+PackageVersion: 0.20.0
 PackageLocale: en-US
 Publisher: aberoham
 PublisherUrl: https://github.com/aberoham
@@ -17,6 +17,6 @@ Tags:
   - cli
   - security
   - identity
-ReleaseNotesUrl: https://github.com/aberoham/ms-entra-cli/releases/tag/v0.10.0
+ReleaseNotesUrl: https://github.com/aberoham/ms-entra-cli/releases/tag/v0.20.0
 ManifestType: defaultLocale
 ManifestVersion: 1.10.0
