@@ -493,9 +493,13 @@ Preserve these rules:
   (client) id for `app delete`, `app grant` and `app grant-role`, and `yes`
   for everything else. `--dry-run` makes every read and check and sends nothing.
 - A command sends nothing when the directory already is as asked, where one
-  read can tell (`disable`, `enable`, `role assign`, `role remove`,
-  `group update` and every `app` change but `create`, `add-secret`,
+  read can tell (`disable`, `enable`, `add-licence`, `remove-licence`,
+  `role assign`, `role remove`, `group update` and every `app` change but `create`, `add-secret`,
   `delete` and `restore`), and reports `unchanged`.
+- `held` in `user_write.rs` reads `licenseAssignmentStates`, where a null
+  `assignedByGroup` means a direct assignment. An answer that lacks the list,
+  or a row of the licence that lacks that property, refuses: it is not "not
+  held". A licence held only through a group is never removed from the person.
 - The request is sent once through its own HTTP client with no idle
   connections, and never goes through the retrying GET loop or the 401
   token replacement. Outcomes: a failed connection sent nothing; a 4xx, 429
