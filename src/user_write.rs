@@ -3339,6 +3339,19 @@ mod tests {
         let error = outcome.unwrap_err();
         assert_eq!(error.metadata().0, "NotWritable");
         assert!(error.to_string().contains("did not say"), "{error}");
+        // Not even the one property a synchronised person can be given.
+        let location = UserChange::Update {
+            key: PERSON.into(),
+            properties: Properties {
+                usage_location: Some("GB".into()),
+                ..Properties::default()
+            },
+            flags: YES,
+        };
+        let (outcome, _) = run(&server, &location, &mut nobody(), OutputFormat::Json).await;
+        let error = outcome.unwrap_err();
+        assert!(error.to_string().contains("did not say"), "{error}");
+        assert!(sent_changes(&server).await.is_empty());
 
         // Whether the sessions were ended: only `true` says so.
         for answer in [json!({}), json!({ "value": null }), json!("cut")] {
