@@ -138,11 +138,13 @@ finding, because Exchange keeps their owners.
 After listing the groups, the command reads the owners and the direct \
 members of each cloud group, up to two requests a group, and prints no row \
 until the last one is read. Allow roughly ten minutes for 10,000 cloud \
-groups. --kind shortens the run. --source cloud, --flagged and --finding do \
-not: groups managed on premises are never read one by one, and findings are \
-known only after the reads. The counts are exact. Enabled and disabled people are told apart among the first 100 \
-owners and members, so a larger group gets no no-enabled finding. A group \
-nested inside counts as one member. Counts that were not read show '-'.
+groups. --kind shortens the run. So does --finding when it names only owner \
+findings, or only member findings: the other is then not read, and neither \
+its count nor its findings are shown. --source cloud and --flagged save \
+nothing, because groups managed on premises are never read one by one and \
+--flagged needs both. The counts are exact. Enabled and disabled people are \
+told apart among the first 100 owners and members, so a larger group gets \
+no no-enabled finding. A group nested inside counts as one member. Counts that were not read show '-'.
 
 Needs GroupMember.Read.All and User.Read.All: sign in with 'entra auth login \
 --directory --groups'.",

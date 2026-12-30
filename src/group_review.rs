@@ -61,7 +61,7 @@ pub struct GroupList {
         long,
         value_enum,
         value_name = "FINDING",
-        help = "Show only groups with this finding (repeatable; a group with any of them is shown)"
+        help = "Show only groups with this finding (repeatable; a group with any of them is shown). Reads only the owners or only the members when no finding named needs the other"
     )]
     pub finding: Vec<Finding>,
 }
@@ -300,6 +300,19 @@ impl GroupList {
                 .is_none_or(|source| group.group.source() == source)
     }
 
+    /// Which of a group's owners and members the output needs. Naming only
+    /// findings about one of them leaves the other unread, which halves the
+    /// requests or better.
+    fn needs(&self) -> Needed {
+        let about_owners =
+            |finding: &Finding| matches!(finding, Finding::NoOwner | Finding::NoEnabledOwner);
+        Needed {
+            owners: self.finding.is_empty() || self.finding.iter().any(about_owners),
+            members: self.finding.is_empty()
+                || self.finding.iter().any(|finding| !about_owners(finding)),
+        }
+    }
+
     fn keeps(&self, row: &GroupReview) -> bool {
         (!self.flagged || !row.findings.is_empty())
             && (self.finding.is_empty()
@@ -308,6 +321,12 @@ impl GroupList {
                     .iter()
                     .any(|finding| row.findings.contains(finding)))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Needed {
+    owners: bool,
+    members: bool,
 }
 
 async fn tally(graph: &GraphClient, id: &str, relation: &str) -> Result<Option<Tally>> {
@@ -325,18 +344,18 @@ struct Reviewed {
     refusal: Option<EntraError>,
 }
 
-async fn review_one(graph: GraphClient, group: ListedGroup) -> Result<Reviewed> {
+async fn review_one(graph: GraphClient, group: ListedGroup, needed: Needed) -> Result<Reviewed> {
     let mut refusal = None;
     let mut owners = None;
     let mut members = None;
-    if group.reads_owners() {
+    if needed.owners && group.reads_owners() {
         match tally(&graph, &group.group.id, "owners").await {
             Ok(read) => owners = read,
             Err(error) if error.is_permission() => refusal = Some(error),
             Err(error) => return Err(error),
         }
     }
-    if group.reads_members() {
+    if needed.members && group.reads_members() {
         match tally(&graph, &group.group.id, "members").await {
             Ok(read) => members = read,
             Err(error) if error.is_permission() => refusal = Some(error),
@@ -366,6 +385,7 @@ async fn review_one(graph: GraphClient, group: ListedGroup) -> Result<Reviewed> 
 pub async fn review(
     graph: &GraphClient,
     groups: Vec<ListedGroup>,
+    needed: Needed,
 ) -> Result<(Vec<GroupReview>, Vec<String>)> {
     if groups.iter().any(|group| group.group.id.is_empty()) {
         return Err(EntraError::message(
@@ -381,7 +401,7 @@ pub async fn review(
     loop {
         while running.len() < CONCURRENT_GROUPS {
             let Some(group) = pending.next() else { break };
-            running.spawn(review_one(graph.clone(), group));
+            running.spawn(review_one(graph.clone(), group, needed));
         }
         let Some(joined) = running.join_next().await else {
             break;
@@ -440,7 +460,7 @@ pub async fn run_group_list(
 ) -> Result<()> {
     let mut groups: Vec<ListedGroup> = graph.list_groups(LIST_FIELDS).await?;
     groups.retain(|group| list.selects(group));
-    let (mut rows, refused) = review(graph, groups).await?;
+    let (mut rows, refused) = review(graph, groups, list.needs()).await?;
     if !refused.is_empty() {
         eprintln!("{}", refused_notice(&refused));
     }
@@ -787,6 +807,42 @@ mod tests {
         let value = listed(&server, &only).await;
         assert_eq!(value["count"], 1);
         assert_eq!(value["results"][0]["displayName"], "team");
+    }
+
+    #[tokio::test]
+    async fn a_finding_reads_only_what_it_needs() {
+        for (finding, read, unread) in [
+            (Finding::NoOwner, "owners", "members"),
+            (Finding::NoMembers, "members", "owners"),
+        ] {
+            let server = MockServer::start().await;
+            let mut list = security(2, "list");
+            list["mailEnabled"] = json!(true);
+            mount_list(&server, json!([security(1, "sec"), list])).await;
+            // Only what the finding needs is mounted.
+            mount_related(&server, 1, read, json!([])).await;
+            if read == "members" {
+                mount_related(&server, 2, read, json!([user(true, false)])).await;
+            }
+            let only = GroupList {
+                finding: vec![finding],
+                ..all()
+            };
+            let value = listed(&server, &only).await;
+            assert_eq!(value["count"], 1);
+            assert_eq!(value["results"][0][read]["count"], 0);
+            assert_eq!(value["results"][0][unread], Value::Null);
+            assert_eq!(value["results"][0]["findings"], json!([finding.label()]));
+            let requests = server.received_requests().await.unwrap();
+            assert!(requests
+                .iter()
+                .all(|request| !request.url.path().ends_with(unread)));
+        }
+        // Findings of both kinds, or none named, read both.
+        for finding in [vec![], vec![Finding::NoEnabledOwner, Finding::NoMembers]] {
+            let needed = GroupList { finding, ..all() }.needs();
+            assert!(needed.owners && needed.members);
+        }
     }
 
     #[tokio::test]

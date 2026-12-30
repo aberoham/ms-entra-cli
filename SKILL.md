@@ -148,6 +148,8 @@ entra group list [--kind KIND] [--source cloud|on-premises] [--flagged]
                                       counts and pruning findings; two reads
                                       per cloud group, so narrow a large
                                       directory with --kind and --source
+                                      `--finding` for owners or members alone
+                                      reads only those (the other is null)
 entra group deleted                   groups deleted in the last 30 days,
                                       which 'group restore' can bring back
 entra group create --name NAME [--description TEXT] [--m365] [--owner USER]

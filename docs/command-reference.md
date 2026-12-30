@@ -884,9 +884,12 @@ After listing the groups, the command reads the owners and the direct
 members of each cloud group, up to two requests a group and eight groups at a
 time, and prints no row until the last one is read. Allow roughly ten minutes
 for 10,000 cloud groups. `--kind` is applied before those reads and shortens
-the run. `--source cloud`, `--flagged` and `--finding` do not: groups managed
-on premises are never read one by one, and findings are known only after the
-reads. Owners are read only for security and Microsoft 365
+the run. So does `--finding` when it names only owner findings, or only member
+findings: the other is then not read, its count shows `-` (`null` in JSON), and
+`FINDINGS` leaves out what was not looked at. `--finding no-owner` also reads
+nothing of a distribution list or mail-enabled security group. `--source cloud`
+and `--flagged` save nothing: groups managed on premises are never read one by
+one, and `--flagged` needs both. Owners are read only for security and Microsoft 365
 groups, and nothing more is read of a group managed on premises; a count that
 was not read shows `-`. When Graph refuses to show the owners or members of
 some groups, as for a group with hidden membership, those groups keep their
