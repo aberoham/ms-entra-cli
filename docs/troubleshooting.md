@@ -414,6 +414,8 @@ refused. Nothing was sent. The message gives the reason:
 | Membership follows a rule (`add-member` and `remove-member` only) | Change the rule, or the property of the person that the rule reads |
 | The account the command is signed in with (`user disable`, `delete`, `reset-password`, `role remove`, `mfa remove-method`) | With another administrator's account, so that a slip cannot lock you out. Your own sign-in methods are at <https://mysignins.microsoft.com/security-info> |
 | A password named to `mfa remove-method` | `entra user reset-password` |
+| The application the command is signed in through (`app delete`, `app disable`, and `app revoke` of its last scope) | In the Entra admin centre, so that a slip cannot cut `entra` off from the tenant |
+| An enterprise application whose registration belongs to another organisation (the commands that change a registration) | With the organisation that registered it. Here you can still `enable`, `disable`, `assign` and change its consent |
 | A group whose kind Graph did not return | Run the command again. `entra` will not change a group it cannot tell from one that Exchange manages |
 
 A change is also refused, with a plain message and nothing sent, when a
@@ -446,6 +448,12 @@ run is safe:
 | `user add-licence`, `remove-licence` | `entra licences holders --sku <licence>` | Safe |
 | `role assign`, `role remove` | `entra role assignments --user <user>` | Safe: nothing is sent when the principal already is as asked |
 | `mfa remove-method` | `entra mfa methods <user>` | Safe: a method that is gone is not found |
+| `app create` | `entra app list` | **Not safe** until you have looked: a second run creates a second registration |
+| `app add-secret` | `entra app get <app>`: a secret may exist whose value nobody has; remove it with `entra app remove-secret` | Safe, but it adds another secret |
+| `app update`, `add-certificate`, `remove-certificate`, `remove-secret`, `add-owner`, `remove-owner`, `add-permission`, `remove-permission`, `create-principal` | `entra app get <app>` | Safe: they set a state, and a second enterprise application for the same application is refused |
+| `app delete`, `restore`, `enable`, `disable`, `require-assignment` | Settled by one read where it can be; otherwise `entra app get <app>` or `entra app deleted` | Safe |
+| `app grant`, `revoke` | `entra app grants` | Safe: nothing is sent when the grant already is as asked |
+| `app grant-role`, `revoke-role`, `assign`, `unassign` | `entra app get <app>` or `entra app assignments <app>` | Safe |
 
 ## A change is refused with status 400, 403 or 404
 

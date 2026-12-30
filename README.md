@@ -31,6 +31,13 @@ them:
 - `entra role assign` and `remove` change who holds a directory role
   (`--roles-write`), and `entra mfa remove-method` removes one of a person's
   sign-in methods (`--sign-in-methods-write`).
+- `entra app create`, `update`, `add-secret`, `add-certificate`,
+  `add-owner`, `add-permission`, `delete`, `restore`, `create-principal`,
+  `enable`, `disable` and `require-assignment`, with their `remove-`
+  counterparts, change app registrations and enterprise applications
+  (`--apps-write`). `entra app grant`, `revoke`, `grant-role`,
+  `revoke-role`, `assign` and `unassign` give and take consent and
+  assignments (`--apps-consent`).
 
 Each of them reads what it is about to change, shows what it will do, asks
 for confirmation and sends one request that is never repeated; `--dry-run`
@@ -78,6 +85,8 @@ accounts and groups synchronised from on-premises.
   `entra mfa methods alex@example.com`, `entra mfa remove-method`
 - Client secrets and certificates about to expire, and what applications
   were consented to: `entra app credentials --within 30`, `entra app grants`
+- One application in full, and a secret rotated: `entra app get <app>`,
+  `entra app add-secret <app> --days 90`, `entra app remove-secret`
 - Devices that have gone quiet: `entra device list --stale-days 90`
 - Who changed what in the directory: `entra log audit --days 7`
 - Guests who never accepted, and deleted people who can still be restored:

@@ -1,6 +1,7 @@
 //! The `entra app` commands: app registrations, the secrets and
 //! certificates that are about to expire, who consented to what, and who is
-//! assigned to an enterprise application. They only read.
+//! assigned to an enterprise application. These only read; the commands
+//! that change an application are in `app_write.rs`.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -10,6 +11,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::app_write::AppChange;
+use crate::change::{Confirm, Gate};
 use crate::error::{EntraError, Result};
 use crate::graph::{Access, GraphClient};
 use crate::model::{null_to_default, wrap_text};
@@ -17,13 +20,13 @@ use crate::output::{
     columns, sanitize, write_pretty_json, write_rows, OutputFormat, OutputOptions,
 };
 
-const READ: Access = Access {
+pub(crate) const READ: Access = Access {
     action: "read applications",
     scope: "Application.Read.All",
     remedy: "Have an administrator grant it, then run 'entra auth refresh --apps' (or sign in again with 'entra auth login --directory --apps')",
 };
 
-const GRANTS: Access = Access {
+pub(crate) const GRANTS: Access = Access {
     action: "read consent grants",
     scope: "DelegatedPermissionGrant.Read.All",
     remedy: READ.remedy,
@@ -101,27 +104,71 @@ Examples:
         )]
         app: String,
     },
+    #[command(
+        about = "Show one application in full",
+        long_about = "\
+Show one application: its registration with redirect addresses, secrets and \
+certificates (never their values), owners and declared permissions, and \
+whether it has an enterprise application in this tenant, is enabled and \
+requires assignment. Name it by application (client) id or object id.",
+        after_help = "\
+Examples:
+  entra app get 00000000-0000-4000-8000-000000000000
+  entra app get 00000000-0000-4000-8000-000000000000 --json"
+    )]
+    Get {
+        #[arg(
+            value_name = "APP",
+            help = "The application (client) id or the object id"
+        )]
+        app: String,
+    },
+    #[command(
+        about = "List the deleted applications that can still be restored",
+        long_about = "\
+List the app registrations and enterprise applications deleted within the \
+last 30 days, which 'entra app restore' can bring back by object id. \
+Deleting a registration deletes its enterprise application too, and each \
+is restored by itself."
+    )]
+    Deleted,
+    #[command(flatten)]
+    Change(AppChange),
 }
 
 impl AppCommand {
     pub fn validate(&self) -> Result<()> {
-        if let Self::Assignments { app } = self {
-            if Uuid::parse_str(app.trim()).is_err() {
-                return Err(EntraError::message(
-                    "an application is named by its application (client) id or its service principal's object id; find it with 'entra app list' or 'entra app grants'",
-                ));
+        match self {
+            Self::Assignments { app } => {
+                if Uuid::parse_str(app.trim()).is_err() {
+                    return Err(EntraError::message(
+                        "an application is named by its application (client) id or its service principal's object id; find it with 'entra app list' or 'entra app grants'",
+                    ));
+                }
+                Ok(())
             }
+            Self::Get { app } => crate::app_write::check_app(app).map(|_| ()),
+            Self::Change(change) => change.validate(),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    pub fn gate(&self) -> Option<Gate> {
+        match self {
+            Self::Change(change) => Some(change.gate()),
+            _ => None,
+        }
     }
 
     pub fn columns(&self) -> Option<&'static [&'static str]> {
-        Some(match self {
-            Self::List => columns::APPS,
-            Self::Credentials { .. } => columns::APP_CREDENTIALS,
-            Self::Grants => columns::APP_GRANTS,
-            Self::Assignments { .. } => columns::APP_ASSIGNMENTS,
-        })
+        match self {
+            Self::List => Some(columns::APPS),
+            Self::Credentials { .. } => Some(columns::APP_CREDENTIALS),
+            Self::Grants => Some(columns::APP_GRANTS),
+            Self::Assignments { .. } => Some(columns::APP_ASSIGNMENTS),
+            Self::Deleted => Some(columns::APPS_DELETED),
+            Self::Get { .. } | Self::Change(_) => None,
+        }
     }
 }
 
@@ -373,8 +420,14 @@ pub async fn run_app(
     graph: &GraphClient,
     command: &AppCommand,
     now: Timestamp,
+    asker: &mut dyn Confirm,
 ) -> Result<()> {
     match command {
+        AppCommand::Get { app } => crate::app_write::show(writer, output, graph, app, now).await,
+        AppCommand::Deleted => crate::app_write::show_deleted(writer, output, graph).await,
+        AppCommand::Change(change) => {
+            crate::app_write::run_app_change(writer, output, graph, change, now, asker).await
+        }
         AppCommand::List => {
             let apps = applications(graph).await?;
             let mut rows: Vec<AppRow> = apps
@@ -643,6 +696,7 @@ mod tests {
             &graph_for(server),
             command,
             now(),
+            &mut crate::change::testing::nobody(),
         )
         .await
         .unwrap();
@@ -760,6 +814,7 @@ mod tests {
             &graph_for(&server),
             &AppCommand::Grants,
             now(),
+            &mut crate::change::testing::nobody(),
         )
         .await
         .unwrap();

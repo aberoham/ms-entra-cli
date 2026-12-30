@@ -406,6 +406,15 @@ fn role_hint(scope: &str) -> &'static str {
         "licenseassignment.readwrite.all" => {
             "To assign licences, the account needs a role such as License Administrator or User Administrator. "
         }
+        "application.readwrite.all" => {
+            "To change an application, the account must own it or hold a role such as Application Administrator or Cloud Application Administrator. "
+        }
+        "delegatedpermissiongrant.readwrite.all" => {
+            "To grant delegated permissions for the whole tenant, the account needs a role such as Cloud Application Administrator. "
+        }
+        "approleassignment.readwrite.all" => {
+            "To assign people to an application, the account needs a role such as Cloud Application Administrator; to grant an application permission of Microsoft Graph, Privileged Role Administrator. "
+        }
         "rolemanagement.readwrite.directory" => {
             "To change who holds a directory role, the account must be a Privileged Role Administrator or Global Administrator. "
         }

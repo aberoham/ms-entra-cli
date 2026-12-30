@@ -242,6 +242,7 @@ pub mod columns {
         "NEXT EXPIRY",
         "APP ID",
     ];
+    pub const APPS_DELETED: &[&str] = &["NAME", "KIND", "DELETED", "APP ID", "ID"];
     pub const APP_CREDENTIALS: &[&str] = &["APP", "KIND", "NAME", "EXPIRES", "DAYS LEFT", "APP ID"];
     pub const APP_GRANTS: &[&str] = &["APP", "API", "CONSENT", "PRINCIPAL ID", "SCOPES"];
     pub const APP_ASSIGNMENTS: &[&str] = &["NAME", "TYPE", "ASSIGNED", "PRINCIPAL ID"];

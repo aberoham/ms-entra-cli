@@ -246,6 +246,24 @@ const REVIEWED_CHANGES: &[(&str, &str, &str)] = &[
     ("remove_sign_in_method", "Delete", "users"),
     ("create_group", "Post", "groups"),
     ("update_group", "Patch", "groups"),
+    ("create_application", "Post", "applications"),
+    ("update_application", "Patch", "applications"),
+    ("add_application_secret", "Post", "applications"),
+    ("remove_application_secret", "Post", "applications"),
+    ("add_application_owner", "Post", "applications"),
+    ("remove_application_owner", "Delete", "applications"),
+    ("delete_application", "Delete", "applications"),
+    ("create_service_principal", "Post", "servicePrincipals"),
+    ("update_service_principal", "Patch", "servicePrincipals"),
+    ("add_app_role_assignment", "Post", "servicePrincipals"),
+    ("remove_app_role_assignment", "Delete", "servicePrincipals"),
+    ("create_permission_grant", "Post", "oauth2PermissionGrants"),
+    ("update_permission_grant", "Patch", "oauth2PermissionGrants"),
+    (
+        "delete_permission_grant",
+        "Delete",
+        "oauth2PermissionGrants",
+    ),
 ];
 
 /// One method of `GraphClient`, from its `fn` line to its closing brace.

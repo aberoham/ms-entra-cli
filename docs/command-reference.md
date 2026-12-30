@@ -39,8 +39,11 @@ attributes are changed there, not here.
 | `entra mfa remove-method` | `UserAuthenticationMethod.ReadWrite.All` from `--sign-in-methods-write`, and a role such as Authentication Administrator |
 | `entra role list`, `assignments` | `RoleManagement.Read.Directory` from `--roles` |
 | `entra role assign`, `remove` | `RoleManagement.ReadWrite.Directory` from `--roles-write`, and the Privileged Role Administrator or Global Administrator role |
-| `entra app list`, `credentials`, `assignments` | `Application.Read.All` from `--apps` |
+| `entra app list`, `get`, `credentials`, `assignments`, `deleted` | `Application.Read.All` from `--apps` |
 | `entra app grants` | `DelegatedPermissionGrant.Read.All` and `Application.Read.All` from `--apps` |
+| `entra app create`, `update`, `add-secret`, `remove-secret`, `add-certificate`, `remove-certificate`, `add-owner`, `remove-owner`, `delete`, `restore`, `create-principal`, `enable`, `disable`, `require-assignment`, `add-permission`, `remove-permission` | `Application.ReadWrite.All` from `--apps-write`, and ownership of the application or a role such as Application Administrator or Cloud Application Administrator |
+| `entra app grant`, `revoke` | `DelegatedPermissionGrant.ReadWrite.All` from `--apps-consent`, and a role such as Cloud Application Administrator |
+| `entra app grant-role`, `revoke-role`, `assign`, `unassign` | `AppRoleAssignment.ReadWrite.All` from `--apps-consent`, and a role such as Cloud Application Administrator; Privileged Role Administrator for an application permission of Microsoft Graph |
 | `entra device list` | `Device.Read.All` from `--devices` |
 | `entra log audit` | `AuditLog.Read.All` from `--directory`, and a role such as Reports Reader or Security Reader |
 | `entra user list` | `User.Read.All`; with `--sign-in-activity`, as for `user get --sign-in-activity` |
@@ -1019,6 +1022,8 @@ These commands change the directory. Every other command only reads, except
 | People | `user create`, `update`, `disable`, `enable`, `delete`, `restore`, `invite`, `reset-password`, `revoke-sessions`, `set-manager`, `remove-manager`, `add-licence`, `remove-licence` | `--users-write` |
 | Directory roles | `role assign`, `remove` | `--roles-write` |
 | Sign-in methods | `mfa remove-method` | `--sign-in-methods-write` |
+| Applications | `app create`, `update`, `add-secret`, `remove-secret`, `add-certificate`, `remove-certificate`, `add-owner`, `remove-owner`, `delete`, `restore`, `create-principal`, `enable`, `disable`, `require-assignment`, `add-permission`, `remove-permission` | `--apps-write` |
+| Consent and assignment | `app grant`, `revoke`, `grant-role`, `revoke-role`, `assign`, `unassign` | `--apps-consent` |
 
 In `entra <area> --help` each of them is marked "(changes the directory)".
 They share these rules:
@@ -1036,14 +1041,17 @@ They share these rules:
 3. It reads what it is about to change and refuses, with `NotWritable` and
    nothing sent, what it must not change: a person or group synchronised
    from on-premises Active Directory, the account it is signed in with
-   where that could lock you out, and the groups listed under
-   [Changing groups](#changing-groups).
+   where that could lock you out, the application it is signed in through
+   (see [Changing applications](#changing-applications)), and the groups
+   listed under [Changing groups](#changing-groups).
 4. It shows what it is about to do. `--dry-run` stops here and sends
    nothing.
 5. Without `--yes` it asks on standard error for `yes`, or for something
    nobody types by habit where the change is hard to undo: the group's
    object id for `group delete`, the person's sign-in name for
-   `user delete`, the role's name for `role assign`. Anything else sends
+   `user delete`, the role's name for `role assign`, the application
+   (client) id for `app delete`, `app grant` and `app grant-role`. Anything
+   else sends
    nothing. When standard input is not a terminal, `--yes` is required.
    When Graph returned no value for the word to type, the command refuses
    to ask; `--yes` still confirms.
@@ -1209,9 +1217,11 @@ entra role assign "Groups Administrator" alex@example.com --dry-run
 
 ```text
 entra app list
+entra app get <app>
 entra app credentials [--within DAYS]
 entra app grants
 entra app assignments <app>
+entra app deleted
 ```
 
 These only read. `list` shows the app registrations with how many client
@@ -1229,9 +1239,169 @@ person's object id. `assignments` lists who is assigned to an enterprise
 application, named by its application (client) id or its service
 principal's object id.
 
+`get` shows one application in full, named by its application (client) id
+or an object id: the registration's redirect addresses, secrets and
+certificates with their key ids and days left, owners and declared
+permissions, the application permissions its enterprise application holds
+(`applicationPermissions`, what `grant-role` gave it), and whether it has
+an enterprise application in this tenant, is enabled and requires
+assignment. Declaring a permission grants nothing, so the two lists can
+differ. An application registered in another
+organisation shows its enterprise application only. `deleted` lists the
+registrations and enterprise applications deleted within the last 30 days,
+each with the object id `app restore` takes.
+
 ```bash
 entra app credentials --within 30
 entra app grants --json
+entra app get <application-client-id>
+```
+
+### Changing applications
+
+```text
+entra app create --name NAME [--redirect-uri URI]... [--platform web|spa|public] [--multi-tenant]
+entra app update <app> [--name NAME] [--add-redirect-uri URI]... [--remove-redirect-uri URI]... [--platform web|spa|public]
+entra app add-secret <app> [--name NAME] [--days DAYS]
+entra app remove-secret <app> <key-id>
+entra app add-certificate <app> --file PATH [--name NAME]
+entra app remove-certificate <app> <key-id>
+entra app add-owner <app> <owner>
+entra app remove-owner <app> <owner>
+entra app add-permission <app> [--api API] [--scope NAME]... [--role NAME]...
+entra app remove-permission <app> [--api API] [--scope NAME]... [--role NAME]...
+entra app delete <app>
+entra app restore <object-id>
+entra app create-principal <application-client-id>
+entra app enable <app>
+entra app disable <app>
+entra app require-assignment <app> --on|--off
+```
+
+Each takes `--yes` and `--dry-run` and follows the rules under
+[Changing the directory](#changing-the-directory). They need
+`Application.ReadWrite.All`, from `entra auth login --directory
+--apps-write`, and an account that owns the application or holds a role
+such as Application Administrator or Cloud Application Administrator.
+
+An application has two objects. The **app registration** holds the name,
+redirect addresses, secrets, certificates, owners and the permissions the
+application declares; it exists only in the organisation that registered
+it. The **enterprise application** (service principal) is what people sign
+in to in one tenant: it is enabled or disabled, may require assignment, and
+is what consent and assignments are given to. `<app>` is the application
+(client) id or the object id of either; a name is refused before sign-in.
+A command that changes a registration refuses, with `NotWritable`, an
+application registered in another organisation.
+
+- `create` makes a registration with no secret, permission or enterprise
+  application; `create-principal` makes the enterprise application, also
+  for an application registered elsewhere. `--platform` says what kind of
+  client the redirect addresses are for and defaults to `web`.
+- `update` sends only what differs. Microsoft Graph replaces a platform's
+  whole list of redirect addresses, so the command reads the list and sends
+  it back with the additions and removals. The confirmation names each
+  address added and removed, and the report lists them as `added` and
+  `removed`. An address to remove that the platform does not hold is
+  reported as `notFound` and said in the sentence, so a mistyped address is
+  not taken for one that was removed.
+- `add-secret` asks Microsoft Graph for a new client secret, valid for
+  `--days` (180 unless given, at most 730), and writes it to standard
+  output once, as `secretText` in JSON. It never appears in `--verbose`, an
+  error or a file, and Graph never returns it again. If the answer is lost,
+  a secret may exist whose value nobody has: the error says so, `entra app
+  get` shows it and `remove-secret` removes it.
+- `add-certificate` takes a PEM file that holds the certificate only. A
+  file with a private key in it is refused before sign-in, so the key never
+  leaves the computer. The certificates already held are read and sent back
+  with the new one, because Graph replaces the whole list; if Graph returns
+  one of them without its public key, or without the list at all, nothing is
+  sent; the same holds for declared permissions, redirect addresses and
+  the scopes of a consent grant. The confirmation and
+  the report give the new certificate's SHA-256 fingerprint
+  (`sha256Fingerprint`), which `openssl x509 -noout -fingerprint -sha256`
+  prints with colons. Sending the same certificate again reports
+  `unchanged`.
+- `add-permission` and `remove-permission` change the permissions the
+  registration declares: `--scope` names a delegated permission and `--role`
+  an application permission of `--api`, which is Microsoft Graph unless an
+  application (client) id is given. Declaring grants nothing.
+- `delete` asks for the application (client) id and deletes the
+  registration with its enterprise application. Microsoft Entra keeps both
+  for 30 days. `restore` takes either object id from `entra app deleted`.
+  Restoring a registration leaves its enterprise application deleted: the
+  command names its id, and a second `restore` brings it back.
+- `disable` stops sign-ins and new tokens and keeps assignments and
+  consent; `enable` undoes it. `require-assignment --on` lets only assigned
+  people sign in.
+
+`delete` and `disable` refuse the application `entra` is itself signed in
+through, and `require-assignment --on` warns before it restricts that
+application.
+
+```bash
+entra app create --name "Payroll export" --dry-run
+entra app add-secret <application-client-id> --name "CI pipeline" --days 90 --json
+entra app add-certificate <application-client-id> --file ./payroll-cert.pem
+entra app update <application-client-id> --platform spa --add-redirect-uri https://app.example.com/callback
+```
+
+### Consent and assignment
+
+```text
+entra app grant <app> [--api API] --scope NAME... [--user USER]
+entra app revoke <app> [--api API] (--scope NAME... | --all) [--user USER]
+entra app grant-role <app> <permission> [--api API]
+entra app revoke-role <app> <permission> [--api API]
+entra app assign <app> <principal> [--role ROLE]
+entra app unassign <app> <principal> [--role ROLE]
+```
+
+These need the permissions of `--apps-consent`:
+`DelegatedPermissionGrant.ReadWrite.All` for `grant` and `revoke`, and
+`AppRoleAssignment.ReadWrite.All` for the other four. The account needs a
+role such as Cloud Application Administrator, and Privileged Role
+Administrator or Global Administrator to grant an application permission
+of Microsoft Graph. The application must have an enterprise application in
+the tenant; `create-principal` makes one.
+
+- `grant` gives delegated permissions of an API: administrator consent for
+  everyone in the tenant, or for one person with `--user`. Nobody is asked
+  to consent afterwards. The scopes are added to the ones already held, and
+  a name the API does not offer is refused before anything is sent. The
+  command asks for the application (client) id.
+- `revoke` takes scopes away, or the whole grant with `--all`. Consent for
+  everyone and consent for one person are two grants: without `--user` the
+  one for everyone is changed, with it that person's, and the confirmation
+  says which, what goes and what stays. A scope named that the grant does
+  not hold is reported as `notHeld`. It refuses
+  to take the last scope from the application `entra` is signed in through.
+  Tokens already issued keep a revoked scope until they expire.
+- `grant-role` gives one application permission, which the application
+  uses as itself with no person signed in, and asks for the application
+  (client) id. `revoke-role` takes it away.
+- `assign` assigns a person or a group to the enterprise
+  application, with one of the application's own roles when `--role` names
+  it, and with default access otherwise. `unassign` removes the assignment;
+  when the principal holds several roles, `--role` says which. The
+  confirmation names the role given or taken away. `--role` takes the
+  role's id or value, or a display name that only one role has. Both refuse
+  an application as the principal, with `NotWritable`: assigning an
+  application to an API's role gives it an application permission, which is
+  what `grant-role` does and asks the application (client) id for.
+
+Without `--yes`, each `app` command that changes something reads everything
+again after the question is answered, and sends nothing if the request
+would no longer be the one that was confirmed: several of them send a
+whole list back as it was read, and the question may have waited.
+
+Each sends nothing and reports `unchanged` when the tenant already is as
+asked.
+
+```bash
+entra app grant <application-client-id> --scope User.Read --scope Mail.Send --dry-run
+entra app assign <application-client-id> alex@example.com
+entra app revoke <application-client-id> --scope Mail.Send
 ```
 
 ## Devices

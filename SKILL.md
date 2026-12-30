@@ -12,9 +12,10 @@ tool from https://github.com/aberoham/ms-entra-cli.
 It reads the directory, and most commands do nothing else. Some commands
 create or change something in the tenant, and `--no-write` refuses all of
 them: `entra audit query create`, and the commands marked CHANGE below,
-which change groups, people, directory roles and sign-in methods. Each kind
-works only for a sign-in made with its own flag (`--groups-write`,
-`--users-write`, `--roles-write`, `--sign-in-methods-write`). Pass
+which change groups, people, directory roles, sign-in methods and
+applications. Each kind works only for a sign-in made with its own flag
+(`--groups-write`, `--users-write`, `--roles-write`,
+`--sign-in-methods-write`, `--apps-write`, `--apps-consent`). Pass
 `--no-write` whenever you were asked only to look something up. Where a
 human-resources system or on-premises Active Directory feeds the directory,
 a manager or an attribute is changed there, not here.
@@ -241,6 +242,27 @@ entra app credentials [--within DAYS] Secrets and certificates, soonest to
                                       expire first (sign-in with --apps)
 entra app grants                      Delegated permissions consented to
 entra app assignments <app-id>        Who is assigned to an enterprise app
+entra app get <app-id>                One application in full: redirect
+                                      addresses, secrets and certificates
+                                      (never their values), owners, declared
+                                      permissions, application permissions
+                                      held, enterprise application
+entra app deleted                     Deleted registrations and enterprise
+                                      applications, with the id to restore
+entra app create|update|delete|restore|add-secret|remove-secret|
+  add-certificate|remove-certificate|add-owner|remove-owner|
+  add-permission|remove-permission|create-principal|enable|disable|
+  require-assignment <app> ... [--yes] [--dry-run]
+                                      CHANGE an app registration or its
+                                      enterprise application (--apps-write).
+                                      add-secret prints secretText once:
+                                      hand it to the person and never log it
+entra app grant|revoke <app> --scope NAME... [--user USER]
+entra app grant-role|revoke-role <app> <permission>
+entra app assign|unassign <app> <principal> [--role ROLE]
+                                      CHANGE consent and who is assigned
+                                      (--apps-consent). grant is
+                                      administrator consent: nobody is asked
 entra device list [--stale-days N] [--disabled]
                                       Devices and when each last signed in
                                       (sign-in with --devices)

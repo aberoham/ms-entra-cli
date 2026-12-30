@@ -13,7 +13,7 @@ The safety boundary is intentional: every command reads, except the reviewed
 writes. `entra audit query create` creates a unified audit log query object
 in the tenant and changes no directory data (see "The audit query write"
 below). The commands that change the directory, under `group`, `user`,
-`role` and `mfa`, each need a permission that only their own sign-in flag
+`role`, `mfa` and `app`, each need a permission that only their own sign-in flag
 requests, and all follow one design (see "The directory writes" below). A
 new write must follow that design, be marked "(changes the directory)" in
 its help, and be listed in `tests/write_paths.rs` and `tests/cli.rs`.
@@ -72,11 +72,16 @@ cargo build --release
   `user guests`.
 - `src/role.rs` implements `role list`, `assignments`, `assign` and
   `remove`; `src/methods.rs` implements `mfa methods` and
-  `mfa remove-method`; `src/app.rs` implements the `app` commands,
-  `src/device.rs` `device list` and `src/dirlog.rs` `log audit`, the
-  directory audit log read with the everyday sign-in. The last three only
-  read. They read through `GraphClient::read_list` and `read_one`, whose
-  `Access` names the permission a refusal needs.
+  `mfa remove-method`; `src/app.rs` implements the `app` commands that
+  list (`list`, `credentials`, `grants`, `assignments`), `src/device.rs`
+  `device list` and `src/dirlog.rs` `log audit`, the directory audit log
+  read with the everyday sign-in. These three only read. They read through
+  `GraphClient::read_list` and `read_one`, whose `Access` names the
+  permission a refusal needs.
+- `src/app_write.rs` implements `app get` and `app deleted` and every `app`
+  command that changes an application: its registration, its enterprise
+  application, the consent it holds and who is assigned to it. One `match`
+  in `plan` turns a command into a `Step`, as in `group_write.rs`.
 - `src/mfa.rs` implements `mfa registration`, the MFA registration report;
   `src/coverage.rs` implements `mfa coverage`, which joins that report,
   domain federation, Security Defaults and Conditional Access policies per
@@ -396,15 +401,19 @@ fallback. Preserve these rules:
 The commands that change the directory are `group create`, `update`,
 `add-member`, `add-owner`, `remove-member`, `remove-owner`, `delete` and
 `restore`; the `user` commands in `src/user_write.rs`; `role assign` and
-`remove`; and `mfa remove-method`. Each sends one request through a method
+`remove`; `mfa remove-method`; and the `app` commands in
+`src/app_write.rs`. Each sends one request through a method
 of `GraphClient` that calls `change`, the only caller of `send_once`.
 Preserve these rules:
 
 - Each kind of change has its own permission and its own sign-in flag on
   `auth login` and `auth refresh`: `--groups-write` (`Group.ReadWrite.All`),
   `--users-write` (`SCOPES_USERS_WRITE` in `auth.rs`), `--roles-write`
-  (`RoleManagement.ReadWrite.Directory`) and `--sign-in-methods-write`
-  (`UserAuthenticationMethod.ReadWrite.All`). No other flag requests one of
+  (`RoleManagement.ReadWrite.Directory`), `--sign-in-methods-write`
+  (`UserAuthenticationMethod.ReadWrite.All`), `--apps-write`
+  (`Application.ReadWrite.All`) and `--apps-consent` (`SCOPES_APPS_CONSENT`
+  in `auth.rs`, kept apart because it can grant any application any
+  permission). No other flag requests one of
   them, `--scope` refuses one whose flag is absent (`refuse_write_scopes`),
   `auth login --audit` refuses all of the flags, and
   `contrib/create-entra-app.sh` grants none unless `SCOPES` names it.
@@ -427,7 +436,9 @@ Preserve these rules:
 - A check that cannot be made refuses. `GraphClient::signed_in_id` is an
   error when `/me` has no object id; a read by object id (`person`,
   `get_group`, `get_deleted_group`, `get_directory_object`, a deleted
-  person) refuses an answer whose id is not the one asked for, because the
+  person, and an application or enterprise application live or deleted;
+  `only_this_app` does the same for a lookup by application id and picks
+  none of two) refuses an answer whose id is not the one asked for, because the
   confirmation shows that answer and the request goes to the id; `confirm`
   refuses an empty confirmation word, which Enter or the end of input
   would match; `refusal` refuses a group whose kind Graph did not return,
@@ -439,7 +450,8 @@ Preserve these rules:
   on a row that names the principal and the role, whatever the filter
   returned, and stop at a row without its scope.
 - A group is named by address or object id, and a person, member, owner or
-  principal by sign-in name, address or object id. A name is refused before
+  principal by sign-in name, address or object id. An application is named
+  by its application (client) id or an object id. A name is refused before
   sign-in.
 - What is changed is read first, and a refusal is `NotWritable` before
   anything is sent. For a group, `refusal` in `group_write.rs` refuses one
@@ -450,7 +462,15 @@ Preserve these rules:
   the property is mastered there, and `not_self` refuses the signed-in
   account for `disable`, `delete`, `reset-password` and `mfa remove-method`;
   `role remove` refuses it too. `mfa remove-method` refuses the password and
-  any kind of method it does not know.
+  any kind of method it does not know. `app delete` and `app disable`
+  refuse the application the command is signed in through, which
+  `GraphClient::is_own_application` knows from `with_client_id` and, when
+  the access token is a readable JWT, from the application the token names
+  (`token_application`): the credential store is shared, so the token may
+  have come through another registration than this configuration names.
+  `app revoke` refuses to take its last scope. A command that changes a
+  registration refuses an enterprise application whose registration
+  belongs to another organisation.
 - `group restore` reads the group from the deleted items, by object id
   only, and refuses a deleted object that is not a group. Graph returns a
   deleted security group with `securityEnabled` false, so `group deleted`
@@ -465,11 +485,13 @@ Preserve these rules:
   through to a delete.
 - Without `--yes` the command shows what it will do and asks a person:
   the group's object id for `group delete`, the person's sign-in name for
-  `user delete`, the role's name for `role assign`, and `yes` for everything
-  else. `--dry-run` makes every read and check and sends nothing.
+  `user delete`, the role's name for `role assign`, the application
+  (client) id for `app delete`, `app grant` and `app grant-role`, and `yes`
+  for everything else. `--dry-run` makes every read and check and sends nothing.
 - A command sends nothing when the directory already is as asked, where one
   read can tell (`disable`, `enable`, `role assign`, `role remove`,
-  `group update`), and reports `unchanged`.
+  `group update` and every `app` change but `create`, `add-secret`,
+  `delete` and `restore`), and reports `unchanged`.
 - The request is sent once through its own HTTP client with no idle
   connections, and never goes through the retrying GET loop or the 401
   token replacement. Outcomes: a failed connection sent nothing; a 4xx, 429
@@ -477,8 +499,10 @@ Preserve these rules:
   timeout or a 5xx is unknown.
 - An unknown outcome is settled by one read where a read does not lag: an
   object read by id after a delete, a restore, an enable or disable or a
-  `group update`, and a new group looked up by the mail nickname
-  the run generated. The read settles it only when it returns the object
+  `group update`, a new group looked up by the mail nickname
+  the run generated, and an application read by id after `app delete`,
+  `restore`, `enable`, `disable` or `require-assignment`. The read settles
+  it only when it returns the object
   asked for, by id, with the property in question present in the answer.
   A new group is settled only as the one group whose own `mailNickname`
   is the one the run generated, never under one the operator chose. A new
@@ -499,10 +523,50 @@ Preserve these rules:
   system's randomness), is written to standard output once, as
   `temporaryPassword` in JSON, and never to `--verbose`, an error or a file.
   `without_password` replaces Graph's text in a refusal that repeats it.
+  A client secret is Graph's own `secretText` and is handled the same way;
+  an answer without it is an unknown outcome. `app add-certificate` takes
+  PEM only and refuses, while checking arguments, a file that holds a
+  private key.
+- Graph replaces the whole list on a `PATCH` of `keyCredentials`,
+  `requiredResourceAccess` or a platform's `redirectUris`, so those
+  commands read the list and send it back changed. Certificates are read
+  with `$select=keyCredentials` alone, the read that returns their keys.
+  A held certificate that comes back without its key stops the command
+  (`with_keys`). A list Graph left out of its answer is not an empty list:
+  `Registration::was_read`, `certificates` and `GrantRecord::scopes` refuse
+  (`not_read`) instead of sending back a list nobody read, and so does a
+  missing `accountEnabled` or `appRoleAssignmentRequired`. A grant or a
+  role assignment is changed only when its row names this application
+  (`clientId`, `principalId` or `resourceId`), and `grant_of` picks none
+  of two. `find_permission` takes an id first and never one of two names
+  that differ in case. Because the confirmation can wait, `run_app_change`
+  plans again after an interactive confirmation and sends only when the
+  `Request`, the plan shown and its note equal the ones confirmed, since
+  deleting a grant is the same request whatever scopes it holds by then;
+  the window left is the one between
+  that second read and the request. `--yes` has no such wait and plans
+  once.
+- `app assign` and `unassign` take a person or a group and refuse an
+  application: an application assigned to an API's role holds an
+  application permission, which only `grant-role` gives, with its own
+  confirmation. A role is found by id, then value, then a display name
+  only one role has (`find_role`).
+- The redirect addresses an application holds and the names of an API's
+  permissions are text someone else chose, possibly another organisation.
+  A report adds them with `ChangeReport::texts`, which `--wrap-untrusted`
+  marks one by one, and `app get` marks them too.
+- A confirmation and a `--dry-run` name what changes, not only how much:
+  each redirect address, the role, whose consent, the certificate's
+  SHA-256 fingerprint, and only the permissions that differ. What was
+  asked for and is not there is reported (`notFound`, `notHeld`,
+  `notDeclared`).
+- Restoring a deleted registration leaves its enterprise application
+  deleted, as a live tenant showed. `app restore` takes either object id
+  and names the other, and `app deleted` lists both.
 - An id of Graph's own making that is not a UUID, such as a role assignment
   or a sign-in method, goes through `opaque_id` before it reaches a route.
 - The tool does not change Conditional Access, Security Defaults, consent
-  settings, app registrations or devices, and does not add sign-in methods.
+  settings or devices, and does not add sign-in methods.
 
 ## The audit query write
 
