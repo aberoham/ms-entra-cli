@@ -4,7 +4,7 @@ version = "0.9.4"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
-description = "Small read-only Microsoft Entra ID directory lookup CLI"
+description = "Small Microsoft Entra ID directory lookup CLI, read-only by default"
 repository = "https://github.com/aberoham/ms-entra-cli"
 
 [[bin]]

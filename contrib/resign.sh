@@ -96,5 +96,6 @@ done
 
 echo
 echo "Done ($signed signed) with identity '$IDENTITY'."
-echo "When entra next asks for its stored sign-in, click 'Always Allow': that"
-echo "prompt is the last one. docs/macos-signing.md says what the grant trusts."
+echo "When entra next asks for its stored sign-in, click 'Always Allow'. A"
+echo "self-signed certificate has no team ID, so macOS asks once more after each"
+echo "rebuild. docs/macos-signing.md says what the grant trusts."

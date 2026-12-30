@@ -34,8 +34,10 @@ set -f
 #                    User-LifeCycleInfo.Read.All, GroupMember.Read.All,
 #                    LicenseAssignment.Read.All, Reports.Read.All,
 #                    ReportSettings.Read.All, Domain.Read.All,
-#                    Domain-InternalFederation.Read.All and Policy.Read.All;
-#                    see docs/auth.md)
+#                    Domain-InternalFederation.Read.All and Policy.Read.All.
+#                    Name others to add them to a registration, such as
+#                    Application.Read.All or the permissions that let
+#                    entra change the directory; see docs/auth.md)
 #   GROUP_OBJECT_ID  group object ID to assign
 #   ASSIGN_USERS     space-separated user UPNs (or object IDs) to assign
 #   ALLOW_ALL_TENANT_USERS=1 to intentionally allow any tenant user to sign in
@@ -622,6 +624,37 @@ if [ "$restrict" = true ]; then
   az ad sp update --id "$APP_ID" --set appRoleAssignmentRequired=true
 fi
 
+# consent_through_graph grants tenant-wide consent for $SCOPES by writing the
+# delegated permission grant itself, keeping any scope the grant already
+# holds. `az ad app permission admin-consent` asks for a token for another
+# service, and a tenant with Security Defaults can refuse that renewal with
+# AADSTS530035 while az's Microsoft Graph token still works; seen live.
+consent_through_graph() {
+  local graph_sp_id grant held merged scope
+  graph_sp_id=$(az ad sp show --id "$GRAPH_SP" --query id -o tsv --only-show-errors) || return 1
+  grant=$(az rest --method GET \
+    --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$SP_ID'" \
+    --query "value[?consentType=='AllPrincipals' && resourceId=='$graph_sp_id'] | [0].[id, scope]" \
+    -o tsv --only-show-errors) || return 1
+  if [ -z "$grant" ] || [ "$grant" = None ]; then
+    az rest --method POST --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants" \
+      --body "{\"clientId\":\"$SP_ID\",\"consentType\":\"AllPrincipals\",\"resourceId\":\"$graph_sp_id\",\"scope\":\"$SCOPES\"}" \
+      --only-show-errors >/dev/null || return 1
+    return 0
+  fi
+  # az prints the id on one line and the scope list on the next.
+  held=$(sed -n 2p <<<"$grant")
+  merged=$held
+  for scope in $SCOPES; do
+    case " $merged " in
+      *" $scope "*) ;;
+      *) merged="$merged $scope" ;;
+    esac
+  done
+  az rest --method PATCH --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants/$(sed -n 1p <<<"$grant")" \
+    --body "{\"scope\":\"$merged\"}" --only-show-errors >/dev/null
+}
+
 echo "==> Granting admin consent (requires Cloud Application Administrator or higher)"
 # Directory writes propagate asynchronously; retry briefly before failing.
 for attempt in 1 2 3 4 5; do
@@ -629,7 +662,11 @@ for attempt in 1 2 3 4 5; do
     break
   fi
   if [ "$attempt" = 5 ]; then
-    echo "error: admin consent failed after $attempt attempts." >&2
+    echo "    az could not grant consent after $attempt attempts; granting it through Microsoft Graph"
+    if consent_through_graph; then
+      break
+    fi
+    echo "error: admin consent failed, through az and through Microsoft Graph." >&2
     echo "Retry manually: az ad app permission admin-consent --id $APP_ID" >&2
     exit 1
   fi

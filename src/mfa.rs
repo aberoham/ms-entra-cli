@@ -53,6 +53,8 @@ Examples:
   entra mfa registration --not-registered --json"
     )]
     Registration(RegistrationArgs),
+    #[command(flatten)]
+    Method(crate::methods::MethodCommand),
     #[command(
         about = "Classify each enabled user: can they sign in without MFA, and why",
         long_about = "\
@@ -93,8 +95,8 @@ anyone else; the federated classes say who performs MFA once one requires it. Us
 
 Policies that target groups or directory roles are resolved through their \
 members: groups need GroupMember.Read.All ('entra auth refresh --groups'), \
-and roles need RoleManagement.Read.Directory ('entra auth refresh --scope \
-RoleManagement.Read.Directory'). Without them those users are \
+and roles need RoleManagement.Read.Directory ('entra auth refresh \
+--roles'). Without them those users are \
 coverage-unknown. Only active role assignments scoped to the whole tenant \
 count, as in Conditional Access.
 
@@ -150,8 +152,10 @@ impl MfaCommand {
     /// Checks the arguments before sign-in. Filters narrow a tenant-wide
     /// listing, so they cannot be combined with one person.
     pub fn validate(&self) -> Result<()> {
-        let Self::Registration(args) = self else {
-            return Ok(());
+        let args = match self {
+            Self::Registration(args) => args,
+            Self::Method(method) => return method.validate(),
+            Self::Coverage(_) => return Ok(()),
         };
         if let Some(key) = &args.key {
             if key.trim().is_empty() {
@@ -173,6 +177,7 @@ impl MfaCommand {
         match self {
             Self::Registration(_) => Some(columns::MFA_REGISTRATION),
             Self::Coverage(_) => Some(columns::MFA_COVERAGE),
+            Self::Method(method) => method.columns(),
         }
     }
 }
@@ -260,6 +265,16 @@ pub async fn run_mfa(
         MfaCommand::Registration(args) => args,
         MfaCommand::Coverage(args) => {
             return run_coverage(output, graph, &args, granted_scope).await;
+        }
+        MfaCommand::Method(method) => {
+            return crate::methods::run_method(
+                std::io::stdout(),
+                output,
+                graph,
+                &method,
+                &mut crate::change::TerminalConfirm,
+            )
+            .await;
         }
     };
     match &args.key {

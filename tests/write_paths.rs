@@ -1,6 +1,9 @@
 //! Keeps the tool's write paths where they are reviewed. Every Graph request
-//! is a GET except one: the POST in `GraphClient::create_audit_query`. The
-//! identity platform requests in `src/auth.rs` are POSTs by design. Only
+//! is a GET except those sent by two methods: `GraphClient::send_once`,
+//! which sends every change to the directory for the reviewed callers
+//! listed below, and the POST in `GraphClient::create_audit_query`. The
+//! identity platform requests in
+//! `src/auth.rs` are POSTs by design. Only
 //! `src/graph.rs` and `src/auth.rs` may hold an HTTP client, and each must
 //! hold exactly its reviewed calls that send a body or another method, so a
 //! new write path cannot arrive without changing this test.
@@ -9,8 +12,17 @@ use std::fs;
 use std::path::Path;
 
 /// The calls in `src/graph.rs` that send a body or a method other than GET,
-/// in file order: the audit query POST.
-const REVIEWED_GRAPH: &[&str] = &[".post(url)", ".body(bytes)"];
+/// in file order: the four methods of a directory change with their
+/// optional body, then the audit query POST.
+const REVIEWED_GRAPH: &[&str] = &[
+    "Verb::Delete => http.delete(url),",
+    "Verb::Post => http.post(url),",
+    "Verb::Patch => http.patch(url),",
+    "Verb::Put => http.put(url),",
+    ".body(bytes),",
+    ".post(url)",
+    ".body(bytes)",
+];
 
 /// The same for `src/auth.rs`: the device-code request and three token
 /// requests to the identity platform.
@@ -208,4 +220,115 @@ fn the_audit_query_post_lives_in_its_own_method() {
     assert!(method.contains(".post(url)"));
     assert!(method.contains(".body(bytes)"));
     assert!(method.contains(".pool_max_idle_per_host(0)"));
+}
+
+/// The methods of `GraphClient` that change the directory, each with the
+/// method it sends and the first word of its route. Each builds its route
+/// from fixed words and object ids and hands it to `change`, the only
+/// caller of `send_once`. Adding a change means adding a line here.
+const REVIEWED_CHANGES: &[(&str, &str, &str)] = &[
+    ("remove_group_reference", "Delete", "groups"),
+    ("add_group_reference", "Post", "groups"),
+    ("delete_group", "Delete", "groups"),
+    ("restore_deleted", "Post", "directory"),
+    ("set_account_enabled", "Patch", "users"),
+    ("revoke_sign_in_sessions", "Post", "users"),
+    ("set_temporary_password", "Patch", "users"),
+    ("update_user", "Patch", "users"),
+    ("set_manager", "Put", "users"),
+    ("remove_manager", "Delete", "users"),
+    ("delete_user", "Delete", "users"),
+    ("create_user", "Post", "users"),
+    ("assign_licences", "Post", "users"),
+    ("invite_guest", "Post", "invitations"),
+    ("assign_role", "Post", "roleManagement"),
+    ("remove_role_assignment", "Delete", "roleManagement"),
+    ("remove_sign_in_method", "Delete", "users"),
+    ("create_group", "Post", "groups"),
+    ("update_group", "Patch", "groups"),
+];
+
+/// One method of `GraphClient`, from its `fn` line to its closing brace.
+fn method_text<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("{signature} exists"));
+    let end = start + source[start..].find("\n    }\n").expect("method ends");
+    &source[start..end]
+}
+
+/// Every change to the directory is sent by one method, once, and only for
+/// the reviewed callers. Nothing else in the transport may call it.
+#[test]
+fn directory_changes_are_sent_once_by_one_method_with_reviewed_callers() {
+    let source = source("graph.rs");
+    let send = method_text(&source, "async fn send_once(");
+    for verb in ["delete", "post", "patch", "put"] {
+        assert!(send.contains(&format!("http.{verb}(url)")), "{verb}");
+    }
+    assert!(send.contains(".pool_max_idle_per_host(0)"));
+    // Sent once: no loop, no retry and no token replacement inside it.
+    for repeat in [
+        "for ",
+        "loop",
+        "while ",
+        "sleep(",
+        "replacement_token",
+        "get_bytes",
+    ] {
+        assert!(!send.contains(repeat), "send_once holds {repeat:?}");
+    }
+    assert_eq!(send.matches(".send()").count(), 1);
+
+    let calls = |name: &str| {
+        source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| line.contains(&format!("{name}(")))
+            .filter(|line| !line.contains(&format!("async fn {name}(")))
+            .count()
+    };
+    // `change` is the only caller of `send_once`, and builds the route
+    // with `route_url`, which refuses a segment that is not one segment.
+    assert_eq!(calls("self.send_once"), 1);
+    let change = method_text(&source, "async fn change(");
+    assert!(change.contains("self.send_once(verb, request)"));
+    assert!(change.contains("self.route_url(route)"));
+    assert!(change.contains("route: &[&str]"));
+
+    assert_eq!(calls("self.change"), REVIEWED_CHANGES.len());
+    for (name, verb, route) in REVIEWED_CHANGES {
+        // Without white space, so that line breaks do not matter.
+        let method: String = method_text(&source, &format!("pub async fn {name}("))
+            .split_whitespace()
+            .collect();
+        assert_eq!(method.matches("self.change(").count(), 1, "{name}");
+        assert!(
+            method.contains(&format!("self.change(Verb::{verb},")),
+            "{name} sends {verb}"
+        );
+        assert!(
+            method.contains(&format!("[\"{route}\"")),
+            "{name} starts at {route}"
+        );
+        // Whatever names an object in the route is an object id, or an id
+        // of Graph's own making that `opaque_id` has checked.
+        assert!(
+            method.contains("_id:Uuid")
+                || method.contains("body:&Value")
+                || method.contains("opaque_id("),
+            "{name}"
+        );
+        // An id that is not a UUID is checked before it reaches the route.
+        if method.contains("_id:&str") {
+            assert!(method.contains("opaque_id("), "{name} checks its id");
+        }
+    }
+    // The methods a change may be sent with.
+    let start = source.find("enum Verb {").expect("Verb exists");
+    let end = start + source[start..].find("\n}\n").expect("enum ends");
+    assert_eq!(
+        source[start..end].split_whitespace().collect::<Vec<_>>(),
+        ["enum", "Verb", "{", "Delete,", "Post,", "Patch,", "Put,"]
+    );
 }

@@ -64,6 +64,25 @@ that account.
 | `Domain-InternalFederation.Read.All` | Yes | `--domains` | `entra domains federation`, `entra mfa coverage` | Read the federation settings of the tenant's federated domains |
 | `Policy.Read.All` | Yes | `--policies` | `entra policy conditional-access`, `entra policy security-defaults`, `entra mfa coverage` | Read the tenant's policies, including Conditional Access and Security Defaults |
 
+The setup script grants those thirteen. Five more read permissions are
+requested only by their own flags, and the script leaves them out unless
+`SCOPES` names them:
+
+| Permission | Admin consent | Requested by | Needed by | Microsoft Graph access |
+|---|---|---|---|---|
+| `RoleManagement.Read.Directory` | Yes | `--roles` | `entra role list`, `entra role assignments`; `entra mfa coverage` for policies that target roles | Read directory roles and who holds them |
+| `UserAuthenticationMethod.Read.All` | Yes | `--sign-in-methods` | `entra mfa methods` | Read every user's registered sign-in methods, including phone numbers |
+| `Application.Read.All` | Yes | `--apps` | `entra app list`, `credentials`, `assignments` | Read app registrations and enterprise applications; never a secret's value |
+| `DelegatedPermissionGrant.Read.All` | Yes | `--apps` | `entra app grants` | Read which delegated permissions were consented to |
+| `Device.Read.All` | Yes | `--devices` | `entra device list` | Read the devices in the directory |
+
+For example, `SCOPES="Application.Read.All DelegatedPermissionGrant.Read.All"
+./contrib/create-entra-app.sh` adds the two that `--apps` requests to an
+existing registration and keeps what it already has; then run
+`entra auth refresh --apps`. The permissions that can change the directory
+are listed under
+[Permissions that change the directory](#permissions-that-change-the-directory).
+
 Note: Microsoft defines which permissions require administrator consent and
 what each scope allows. Tenant policies can also restrict user consent.
 
@@ -73,16 +92,63 @@ and `AuditLog.Read.All`. The flags `--lifecycle`, `--groups`, `--licences` and
 `--reports` each add `User.Read.All` plus their feature-specific scope or
 scopes. `--domains` adds `Domain.Read.All` and
 `Domain-InternalFederation.Read.All`, and `--policies` adds `Policy.Read.All`;
-neither adds `User.Read.All`. All of them combine with `--directory`.
+neither adds `User.Read.All`. `--roles`, `--sign-in-methods`, `--apps` and
+`--devices` each add the permissions the table gives for them. All of them
+combine with `--directory`.
 
 The built-in scope flags do not request `Directory.Read.All`, `Group.Read.All`
-or any write permission. However, `auth login` and `auth refresh` accept
+or any write permission, except the four flags whose names end in `-write`,
+described below. However,
+`auth login` and `auth refresh` accept
 arbitrary `--scope` values without a read-only allowlist, except audit scopes
 (`AuditLogsQuery*`), which are refused. The setup script
 likewise accepts custom `SCOPES`. Every Graph request that `entra` sends uses
-HTTP `GET`, so its directory commands remain read-only, except one:
+HTTP `GET`, so its directory commands remain read-only, except two kinds:
 `entra audit query create` sends a `POST` that creates an audit log query, and
-only with the separate audit sign-in (see [The audit sign-in](#the-audit-sign-in)).
+only with the separate audit sign-in (see [The audit sign-in](#the-audit-sign-in));
+and the commands that change the directory each send one `POST`, `PATCH`,
+`PUT` or `DELETE`, once.
+
+### Permissions that change the directory
+
+Four sign-in flags ask for permissions that can change the directory. No
+other flag requests any of them, and nothing grants them by default.
+
+| Flag | Delegated permissions | Commands | The account also needs |
+|---|---|---|---|
+| `--groups-write` | `Group.ReadWrite.All` | `entra group create`, `update`, `add-member`, `add-owner`, `remove-member`, `remove-owner`, `delete`, `restore` | To own the group, or a role such as Groups Administrator |
+| `--users-write` | `User.ReadWrite.All`, `User.EnableDisableAccount.All`, `User.RevokeSessions.All`, `User-PasswordProfile.ReadWrite.All`, `LicenseAssignment.ReadWrite.All`, `User.Invite.All` | `entra user create`, `update`, `disable`, `enable`, `delete`, `restore`, `invite`, `reset-password`, `revoke-sessions`, `set-manager`, `remove-manager`, `add-licence`, `remove-licence` | A role such as User Administrator; License Administrator for licences; for an administrator's account, Privileged Authentication Administrator or Global Administrator |
+| `--roles-write` | `RoleManagement.ReadWrite.Directory` | `entra role assign`, `remove` | Privileged Role Administrator or Global Administrator |
+| `--sign-in-methods-write` | `UserAuthenticationMethod.ReadWrite.All` | `entra mfa remove-method` | A role such as Authentication Administrator; Privileged Authentication Administrator for an administrator's methods |
+
+These permissions are broad. `Group.ReadWrite.All` also lets the signed-in
+person read and write the content of Microsoft 365 groups they can reach,
+`User.ReadWrite.All` covers every property of every user, and
+`RoleManagement.ReadWrite.Directory` can make anyone a Global Administrator.
+Add only the ones you will use:
+
+- The setup script leaves them out. Add one set to an existing registration
+  by naming it in `SCOPES`, for example
+  `SCOPES="Group.ReadWrite.All" ./contrib/create-entra-app.sh`, which adds
+  the permission and extends the consent.
+- Then run `entra auth refresh` with the flag, such as
+  `entra auth refresh --groups-write`, or sign in with
+  `entra auth login --directory --groups-write`.
+- The signed-in account must also be allowed to make the change, as the last
+  column says. A permission in the sign-in never lets a person do more than
+  they may do in the Entra admin centre.
+
+A sign-in made without one of these flags cannot make that kind of change,
+whatever command is run. `--no-write` refuses every one of these commands in
+any case.
+
+When Graph refuses a command and the sign-in already holds the permission
+the command needs, `entra` says that the permission is in place and that the
+account itself was refused, and names the kind of role it lacks. Consenting
+again does not help then: an administrator gives the account the role, or
+you choose another account with `--account`. `entra` tells the two cases
+apart by the scopes stored with the token, so the wording falls back to the
+consent advice when the token response did not report its scopes.
 
 `AuditLog.Read.All` grants read access to all tenant sign-in and audit logs,
 not only one user property. If you do not want that grant, omit
@@ -230,7 +296,7 @@ Conditional Access Administrator among the roles that may read policies.
 which needs `RoleManagement.Read.Directory` and a role such as Directory
 Readers or Global Reader. Neither is required: without them, the users those
 policies target are reported as `coverage-unknown`. Add the second with
-`entra auth refresh --scope RoleManagement.Read.Directory`; it needs
+`entra auth refresh --roles`; it needs
 administrator consent, and the setup script does not request it.
 
 These routes refuse a missing permission and a missing role alike, with HTTP
@@ -344,6 +410,11 @@ How assignment settings behave:
   all-zero `appRoleId`) for the supplied principals. Existing user or group
   assignments on the service principal remain in place; the supplied variables
   add principals rather than replacing the current access list.
+- If `az ad app permission admin-consent` keeps failing, which Security
+  Defaults can cause with `AADSTS530035`, the script grants the same
+  tenant-wide consent through Microsoft Graph instead, by creating the
+  delegated permission grant or adding the requested scopes to the one that
+  exists.
 - Unassigned regular users receive `AADSTS50105` when they try to sign in.
   Microsoft documents that the assignment requirement does not apply to
   Global Administrators; see Microsoft's
@@ -361,7 +432,7 @@ How assignment settings behave:
 | `TENANT_ID` | Target directory (tenant) UUID. Falls back to `ENTRA_TENANT_ID`, then to the tenant saved in `config.json` (`common` is rejected). |
 | `CLIENT_ID` | Existing application (client) ID to update. Falls back to `ENTRA_CLIENT_ID`, then to the client ID saved in `config.json`. When unset, the script creates a new app registration even if another registration already has `APP_NAME`. |
 | `APP_NAME` | Display name for a newly created registration. Defaults to `Entra CLI (read-only directory lookups)`. |
-| `SCOPES` | Space-separated Microsoft Graph delegated permission names to resolve and add. Defaults to all thirteen permissions in the table above. |
+| `SCOPES` | Space-separated Microsoft Graph delegated permission names to resolve and add. Defaults to the thirteen permissions in the first table above. Permissions the registration already has are kept. |
 | `GROUP_OBJECT_ID` | Group object UUID to assign, and enable `appRoleAssignmentRequired=true`. |
 | `ASSIGN_USERS` | Space-separated UPNs or user object IDs to assign, and enable `appRoleAssignmentRequired=true`. |
 | `ALLOW_ALL_TENANT_USERS=1` | Permit running without `ASSIGN_USERS` or `GROUP_OBJECT_ID` when the app is not already restricted; leaves `appRoleAssignmentRequired` unchanged. |
@@ -660,8 +731,10 @@ available when `--no-input` is set):
 entra auth refresh --directory
 ```
 
-`auth refresh` accepts `--directory`, `--lifecycle`, `--groups`, `--licences`,
-`--reports`, `--domains`, `--policies` and repeatable `--scope <SCOPE>`:
+`auth refresh` accepts every scope flag of `auth login` (`--directory`,
+`--lifecycle`, `--groups`, `--licences`, `--reports`, `--domains`,
+`--policies`, `--roles`, `--sign-in-methods`, `--apps`, `--devices` and the
+four `-write` flags) and repeatable `--scope <SCOPE>`:
 
 ```bash
 entra auth refresh --scope User.Read.All
@@ -1057,7 +1130,9 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 | `ProtectedCredentialMissingEntitlement` | The keychain refused this copy of `entra` (`OSStatus` -34018) |
 | `ProtectedCredentialBiometryUnavailable` | Touch ID is unavailable, not enrolled or locked out |
 | `ProtectedCredentialRefused` | Any other keychain refusal; the message keeps the `OSStatus` |
-| `WriteRefused` | `--no-write` refused `audit query create` before sign-in |
+| `WriteRefused` | `--no-write` refused `audit query create` or a command that changes the directory (under `group`, `user`, `role` or `mfa`) before sign-in |
+| `NotWritable` | A command that changes the directory refused what it was asked to change, before sending anything: a person or group synchronised from on-premises, a group managed by Exchange, a role-assignable group, a group with a membership rule (`add-member` and `remove-member`), the account the command is signed in with, or a password named to `mfa remove-method` |
+| `WriteOutcomeUnknown` | The answer to a change was lost and reading the object did not settle it; the change was not sent again |
 | `AuditQueryOutcomeUnknown` | The answer to `audit query create` was lost and the query was not found by its name; it was not sent again |
 | `AuditQueryFailed`, `AuditQueryCancelled` | `audit query get --wait` or `audit records` read that final status; the query has no records |
 | `AuditQueryStatusUnknown` | `audit query get --wait` or `audit records` read a status this build does not know; the query may still be running, so read it again before creating another |
@@ -1083,7 +1158,7 @@ Every global flag and login ID flag has an environment variable equivalent:
 | `ENTRA_RESULTS_ONLY` | `--results-only` | Omit the `{results, count}` JSON envelope |
 | `ENTRA_TIMEOUT` | `--timeout` | Per-request timeout in seconds for command Graph requests (`0` means `60`, max `600`); OAuth requests and the sign-in `/me` request use a fixed 30-second timeout |
 | `ENTRA_VERBOSE` | `--verbose` | Print request and authentication steps on standard error |
-| `ENTRA_NO_WRITE` | `--no-write` | Refuses `audit query create`, the one command that creates anything in the tenant; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
+| `ENTRA_NO_WRITE` | `--no-write` | Refuses `audit query create` and every command that changes the directory (under `group`, `user`, `role` and `mfa`), the commands that create or change anything in the tenant; does not stop `auth login`, `auth refresh` or `auth logout` from updating local credentials and metadata |
 | `ENTRA_NO_INPUT` | `--no-input` | Rejects `auth login` and the `audit` commands, which ask for Touch ID, before they start; `auth refresh` stays available; does not suppress OS credential-store dialogs |
 | `ENTRA_WRAP_UNTRUSTED` | `--wrap-untrusted` | Mark directory free text with `[UNTRUSTED:<id>]` wrappers in JSON output, `audit records --jsonl` and `user get --jsonl`; error messages mark the people they name and Graph's text; deep records, several `user list` exports, `auth list` and address fields are not wrapped, as `entra --help` lists under `--wrap-untrusted` |
 | `ENTRA_CONFIG_DIR` | none | Override directory for `config.json` and `accounts/`; does not move OS keyring items or lock files (Windows `credentials.lock` and macOS audit lock files) |

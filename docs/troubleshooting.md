@@ -51,10 +51,36 @@ Global Reader, and the tenant a Microsoft Entra ID P1 or P2 licence. For the
 before it reads any report, domain or policy. Rows marked `coverage-unknown` say why in `NOTE`, usually a missing
 `GroupMember.Read.All` (`--groups`) or `RoleManagement.Read.Directory`.
 
+When the tenant has no Microsoft Entra ID P1 or P2 licence, Graph refuses the
+MFA registration report and sign-in activity with
+`Authentication_RequestFromNonPremiumTenantOrB2CTenant`. The error then names
+the licence, and no permission, role or other account changes the answer.
+`mfa coverage` reads the report, so it fails the same way.
+
 If login succeeds and the error persists, consent was never granted, except
 for the licence, report, MFA registration, domain and policy reads, where a
 missing role gives the same refusal. See
 [auth.md](auth.md#check-that-consent-was-granted).
+
+## "the sign-in already holds delegated ..."
+
+Graph refused the request, and the permission the command needs is already in
+the sign-in. What is missing is the right of the signed-in account itself:
+delegated access never lets a person do more through `entra` than they may do
+in the Entra admin centre. Consenting again, or signing in again with the same
+account, changes nothing.
+
+The message names the kind of role the account lacks, such as Groups
+Administrator for a group it does not own, User Administrator for another
+person's account, or Privileged Role Administrator for a role assignment. Ask
+an administrator for the role, or pass `--account` to use a stored account
+that has it. A role given a moment ago can take a few minutes, and a new
+sign-in, to take effect.
+
+Graph answers both cases with the same 403, so `entra` tells them apart by the
+scopes stored with the token. When the token response did not report its
+scopes, the message is the consent advice of the section above even though the
+account may be the cause.
 
 ## Sign-in fails with an `AADSTS` code
 
@@ -68,6 +94,7 @@ common ones for this tool:
 | `AADSTS700016` | The client ID was not found in the directory you signed in to. | Check `--client-id`, and pass the `--tenant-id` of the directory where the app is registered. |
 | `AADSTS50194` | A single-tenant app was used with the `common` endpoint. | Pass `--tenant-id <tenant-id>`. The tool uses `common` only when no tenant is given. |
 | `AADSTS7000218` | Public client flows are turned off, so device code sign-in fails. | Set **Authentication > Allow public client flows** to **Yes**. |
+| `AADSTS530035` | Security Defaults blocked the sign-in or a silent renewal. Seen on a renewal of a sign-in made earlier, and on `az ad app permission admin-consent` while the same `az` session still read Microsoft Graph. | Sign in again in the browser: `entra auth login --browser`, or `az login --tenant <tenant-id>` for the setup script. |
 | `AADSTS50011` | The redirect Uniform Resource Identifier (URI) does not match, so `--browser` sign-in fails. | Add the **Public client/native** redirect URI `http://localhost/callback`. |
 
 ## `"..." matches more than one directory user`
@@ -304,8 +331,9 @@ with it. It looks for a certificate named `entra-cli-signer`, or the name in
 ```
 
 When `codesign` asks to use the certificate's key, click "Allow". When `entra`
-then asks for its stored sign-in, click "Always Allow"; that prompt is the last
-one. [macos-signing.md](macos-signing.md#local-builds-signed-with-your-own-certificate)
+then asks for its stored sign-in, click "Always Allow". With a self-signed
+certificate macOS asks once more after each rebuild.
+[macos-signing.md](macos-signing.md#local-builds-signed-with-your-own-certificate)
 explains the difference.
 
 Silent refresh updates the existing keychain item in place, preserving its
@@ -372,6 +400,72 @@ deleted.
 Wait a few minutes, then run `entra audit query list` and look for the name
 in the error. If it is there, use its id with `entra audit query get`. Create
 another query only once you are sure the first does not exist.
+
+## `NotWritable`
+
+A command that changes the directory read what it was asked to change and
+refused. Nothing was sent. The message gives the reason:
+
+| Reason | Where to make the change instead |
+|---|---|
+| A person or group synchronised from on-premises Active Directory | In Active Directory; the change arrives with the next synchronisation |
+| A distribution list or mail-enabled security group | In Exchange Online, through the Exchange admin centre or Exchange Online PowerShell. Microsoft Graph cannot change these groups |
+| A group that can be assigned to directory roles | In the Entra admin centre, by a Privileged Role Administrator. `entra` leaves these groups alone because their members hold directory roles |
+| Membership follows a rule (`add-member` and `remove-member` only) | Change the rule, or the property of the person that the rule reads |
+| The account the command is signed in with (`user disable`, `delete`, `reset-password`, `role remove`, `mfa remove-method`) | With another administrator's account, so that a slip cannot lock you out. Your own sign-in methods are at <https://mysignins.microsoft.com/security-info> |
+| A password named to `mfa remove-method` | `entra user reset-password` |
+
+## `WriteOutcomeUnknown`
+
+A change was sent, but the answer was lost: no answer came, it timed out, or
+Graph answered with a 5xx status. `entra` did not send it again.
+
+Where a read can tell, `entra` reads the object once more and reports
+success with `confirmedByReading`; this error means that read failed or did
+not show the change. The message says what to look at and whether a second
+run is safe:
+
+| Change | How to check | Running it again |
+|---|---|---|
+| `group delete`, `group restore`, `user delete`, `user restore` | `entra group get <id>` or `entra user get <id>`: a deleted object is not found | Safe |
+| `group add-member`, `add-owner`, `remove-member`, `remove-owner` | `entra group members <id>` or `owners <id>`, after a few minutes: these lists can lag | Safe: status 400 on an add means it was already there, 404 on a removal that it was already gone |
+| `group create` | `entra group search <name>` | **Not safe** until you have looked: a second run creates a second group |
+| `user create` | `entra user get <sign-in-name>` | Safe: the second run stops because the sign-in name is taken |
+| `user invite` | `entra user guests --pending` | Look first: a second invitation to a guest who exists is refused or sent again, depending on the tenant |
+| `user reset-password` | Nothing to read: the password may or may not have changed, and the new one is not shown | Safe: it sets another one and shows it |
+| `user update`, `disable`, `enable`, `set-manager`, `remove-manager`, `revoke-sessions`, `group update` | `entra user get`, `entra user manager` or `entra group get` | Safe: they set a state and do not add to it |
+| `user add-licence`, `remove-licence` | `entra licences holders --sku <licence>` | Safe |
+| `role assign`, `role remove` | `entra role assignments --user <user>` | Safe: nothing is sent when the principal already is as asked |
+| `mfa remove-method` | `entra mfa methods <user>` | Safe: a method that is gone is not found |
+
+## A change is refused with status 400, 403 or 404
+
+Nothing was changed, and the request was not sent again.
+
+| Status | Cause |
+|---|---|
+| 403 `Authorization_RequestDenied` | The sign-in lacks the permission the message names: add it to the app registration and run `entra auth refresh` with the flag it gives (see [auth.md](auth.md#permissions-that-change-the-directory)). When the message says the sign-in already holds it, see ["the sign-in already holds delegated ..."](#the-sign-in-already-holds-delegated-) |
+| 403 `Forbidden` on `user invite` | The tenant does not let this account invite guests, or not from that domain. The rule is in the Entra admin centre under External Identities, External collaboration settings |
+| 404 `Request_ResourceNotFound` on a removal | The object is not a direct member or owner. Someone who belongs through a nested group is removed from that group |
+| 400 `Request_BadRequest` on `add-member` or `add-owner` | The object is already a member or owner; Graph's message says the reference already exists |
+| 400 `Request_BadRequest` on `remove-owner` | Graph refuses to remove a group's last owner. Add another owner first with `entra group add-owner`, or delete the group |
+| 400 on `user add-licence` | Usually no unit of the licence is free, or the person has no usage location; Graph's message says which. See `entra licences list` and `entra user update --usage-location` |
+| 400 on `user create` | Usually the sign-in name is on a domain the tenant does not own, or the password policy refused something; Graph's message says which |
+
+## A role shows as `(unlisted role)`
+
+Microsoft keeps some roles of its own services out of the list of role
+definitions that Graph returns, while their assignments are listed. `entra
+role list` and `entra role assignments` show such a role as `(unlisted
+role)`; `--json` gives its id as `roleId`. They belong to Microsoft's own
+service principals and are not ones you assign.
+
+## A deleted person's sign-in name starts with a long number
+
+While a person is deleted, Graph returns their sign-in name with the object
+id, without its hyphens, in front. `entra user deleted` and `entra user
+restore` show the name the person had, and a restore puts it back. Other
+tools and the raw Graph answer show the long form.
 
 ## `AuditQueryNotFinished`
 

@@ -166,7 +166,7 @@ impl GroupKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum GroupSource {
     OnPremises,
@@ -187,7 +187,9 @@ impl GroupSource {
 pub enum Membership {
     Direct,
     Nested,
-    /// Graph's v1.0 direct-member list omits service principals, so one
+    /// Graph's default direct-member list omits service principals. The
+    /// lists are now read as advanced queries, which return them, so this
+    /// remains only for a list that still disagrees: one
     /// found only among the transitive members may be direct or nested.
     Unknown,
 }
@@ -298,7 +300,7 @@ impl GroupMembership {
     }
 }
 
-fn wrap_text(text: &str, id: &str) -> String {
+pub(crate) fn wrap_text(text: &str, id: &str) -> String {
     if text.is_empty() {
         String::new()
     } else {
@@ -326,6 +328,45 @@ pub struct GroupRecord {
     pub created_date_time: String,
 }
 
+/// One deleted group as `group deleted` shows it. It has no kind: Graph
+/// returns a deleted security group with `securityEnabled` false, so the
+/// kind cannot be told until the group is restored.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedGroupRecord {
+    pub id: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mail: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub created_date_time: String,
+    pub deleted_date_time: String,
+}
+
+impl From<GraphGroup> for DeletedGroupRecord {
+    fn from(graph: GraphGroup) -> Self {
+        Self {
+            id: graph.group.id,
+            display_name: graph.group.display_name,
+            description: graph.description,
+            mail: graph.group.mail,
+            created_date_time: graph.created_date_time,
+            deleted_date_time: graph.deleted_date_time,
+        }
+    }
+}
+
+impl DeletedGroupRecord {
+    pub fn wrap_untrusted(&self, id: &str) -> Self {
+        let mut out = self.clone();
+        out.display_name = wrap_text(&out.display_name, id);
+        out.description = wrap_text(&out.description, id);
+        out
+    }
+}
+
 /// The properties Graph returns for `group get` and `group search`, before
 /// the group is classified.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -341,6 +382,8 @@ pub struct GraphGroup {
     pub on_premises_sam_account_name: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub created_date_time: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub deleted_date_time: String,
 }
 
 impl From<GraphGroup> for GroupRecord {
@@ -421,6 +464,11 @@ pub struct DirectoryObject {
     pub mail: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub user_principal_name: String,
+    /// Graph fills these two for people only.
+    #[serde(default)]
+    pub account_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub user_type: String,
 }
 
 impl DirectoryObject {
@@ -444,6 +492,12 @@ pub struct GroupMember {
     pub member_type: MemberType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub membership: Option<Membership>,
+    /// Whether a person's account is enabled; absent for other objects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_enabled: Option<bool>,
+    /// `Member` or `Guest` for a person; absent for other objects.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user_type: String,
 }
 
 impl GroupMember {
@@ -455,6 +509,8 @@ impl GroupMember {
             mail: object.mail,
             user_principal_name: object.user_principal_name,
             membership,
+            account_enabled: object.account_enabled,
+            user_type: object.user_type,
         }
     }
 

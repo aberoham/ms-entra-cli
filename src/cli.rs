@@ -87,31 +87,113 @@ Groups: identity, addresses, organisation, location, account, credentials, \
 onpremises, signinactivity. signinactivity needs AuditLog.Read.All, a \
 supported Entra role and a P1 or P2 licence.";
 
+/// The sign-in flags for the administration commands, shared by
+/// `auth login` and `auth refresh`. Each needs administrator consent.
+#[derive(Debug, Clone, Copy, Default, Args)]
+struct AdminScopes {
+    #[arg(
+        long,
+        help = "Add the permissions that change a person, for 'user disable', 'enable', \
+'revoke-sessions', 'reset-password', 'set-manager', 'update', 'add-licence', 'create', 'delete', \
+'restore' and 'invite': User.ReadWrite.All, User.EnableDisableAccount.All, \
+User.RevokeSessions.All, User-PasswordProfile.ReadWrite.All, LicenseAssignment.ReadWrite.All \
+and User.Invite.All"
+    )]
+    users_write: bool,
+    #[arg(
+        long,
+        help = "Add UserAuthenticationMethod.Read.All, so 'mfa methods' can list a person's \
+sign-in methods"
+    )]
+    sign_in_methods: bool,
+    #[arg(
+        long,
+        help = "Add UserAuthenticationMethod.ReadWrite.All, with what --sign-in-methods adds, so \
+'mfa remove-method' can remove one"
+    )]
+    sign_in_methods_write: bool,
+    #[arg(
+        long,
+        help = "Add RoleManagement.Read.Directory, so the 'role' commands can read directory \
+roles and who holds them"
+    )]
+    roles: bool,
+    #[arg(
+        long,
+        help = "Add RoleManagement.ReadWrite.Directory, with what --roles adds, so 'role assign' \
+and 'role remove' can change who holds a directory role"
+    )]
+    roles_write: bool,
+    #[arg(
+        long,
+        help = "Add Application.Read.All and DelegatedPermissionGrant.Read.All, so the 'app' \
+commands can read applications, their credentials and consent grants"
+    )]
+    apps: bool,
+    #[arg(
+        long,
+        help = "Add Device.Read.All, so the 'device' commands can read devices"
+    )]
+    devices: bool,
+}
+
+impl AdminScopes {
+    fn flags(self) -> ScopeFlags {
+        ScopeFlags {
+            users_write: self.users_write,
+            sign_in_methods: self.sign_in_methods,
+            sign_in_methods_write: self.sign_in_methods_write,
+            roles: self.roles,
+            roles_write: self.roles_write,
+            apps: self.apps,
+            devices: self.devices,
+            ..ScopeFlags::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "entra",
-    about = "Read-only Microsoft Entra ID lookups: people, addresses, reporting lines, \
-groups, licences, usage reports, MFA registration and sign-in policy",
+    about = "Microsoft Entra ID lookups: people, addresses, reporting lines, groups, \
+licences, usage reports, MFA registration and sign-in policy",
     long_about = "\
-Read-only Microsoft Entra ID lookups through Microsoft Graph.
+Microsoft Entra ID lookups through Microsoft Graph.
 
   People and addresses     entra user get, entra user search
   Reporting lines          entra user manager (one level up)
                            entra user reports (direct reports, one level down)
                            entra user chain (the management line upwards)
   Group memberships        entra user groups
-  Groups and lists         entra group get, members, owners, search
+  Groups and lists         entra group get, members, owners, search, list
   Disabled managers        entra user disabled-manager
-  Whole directory          entra user list
+  Whole directory          entra user list, guests, deleted
   Tenant licences          entra licences
   Copilot usage            entra reports
-  MFA registration         entra mfa registration
+  MFA and sign-in methods  entra mfa registration, coverage, methods
   Domains and federation   entra domains list, entra domains federation
   Conditional Access       entra policy conditional-access, security-defaults
+  Directory roles          entra role list, assignments
+  Applications             entra app list, credentials, grants, assignments
+  Devices                  entra device list
+  Directory audit log      entra log audit
   Unified audit log        entra audit query, entra audit records
 
-Sign in first with 'entra auth login'. Nothing in this tool changes the \
-directory.",
+Commands that change the directory:
+
+  Cloud groups             entra group create, update, add-member, add-owner,
+                           remove-member, remove-owner, delete, restore
+  People                   entra user create, update, disable, enable, delete,
+                           restore, invite, reset-password, revoke-sessions,
+                           set-manager, remove-manager, add-licence,
+                           remove-licence
+  Directory roles          entra role assign, remove
+  Sign-in methods          entra mfa remove-method
+
+Sign in first with 'entra auth login'. Every other command only reads, \
+except 'audit query create'. Each kind of change needs its own sign-in \
+permission, asked for by its own flag of 'entra auth login', shows what it \
+will do and asks before sending anything. --no-write refuses all of them.",
     after_help = "\
 Examples:
   entra auth login --directory
@@ -218,7 +300,7 @@ or on any single record's --plain lines. It does apply to the 'user get --sign-i
         global = true,
         env = "ENTRA_NO_WRITE",
         hide_short_help = true,
-        help = "Refuse any command that would create or change anything in the tenant; today that is only 'audit query create'"
+        help = "Refuse any command that would create or change anything in the tenant: 'audit query create', and every command whose help says it changes the directory, under 'group', 'user', 'role' and 'mfa'"
     )]
     no_write: bool,
     #[arg(
@@ -297,6 +379,7 @@ and Microsoft 365 groups.
   members  Its members, direct or nested through another group
   owners   The owners recorded on it in Entra ID
   search   Groups whose name or address starts with some text
+  list     Every group, with owner and member counts and pruning findings
 
 get, members and owners take an email address, alias or object id. Group \
 names are not unique, so find a group by name with 'search'.
@@ -394,6 +477,71 @@ Examples:
     )]
     Policy(PolicyArgs),
     #[command(
+        about = "Directory roles: who holds them, and giving or taking one away",
+        long_about = "\
+Read the directory roles and who holds them, and give a role or take one \
+away. Only active assignments are read; assignments a person can activate \
+through Privileged Identity Management need a Microsoft Entra ID P2 licence.
+
+Reading needs RoleManagement.Read.Directory ('entra auth login --directory \
+--roles'); 'assign' and 'remove' change the directory and need \
+RoleManagement.ReadWrite.Directory ('--roles-write'). These commands use one \
+account: the default, or the one named by --account.",
+        after_help = "\
+Examples:
+  entra role list
+  entra role assignments \"Global Administrator\"
+  entra role assignments --user alex@example.com"
+    )]
+    Role(crate::role::RoleArgs),
+    #[command(
+        about = "App registrations: expiring secrets, consent grants and assignments",
+        long_about = "\
+Read the tenant's app registrations and enterprise applications: which \
+client secrets and certificates are about to expire, which delegated \
+permissions were consented to, and who is assigned to an application. \
+Nothing here changes an application.
+
+Needs Application.Read.All and, for 'grants', \
+DelegatedPermissionGrant.Read.All: sign in with 'entra auth login \
+--directory --apps'. These commands use one account: the default, or the one \
+named by --account.",
+        after_help = "\
+Examples:
+  entra app list
+  entra app credentials --within 30
+  entra app grants"
+    )]
+    App(crate::app::AppArgs),
+    #[command(
+        about = "Devices in the directory, and which have gone quiet",
+        long_about = "\
+Read the devices registered in or joined to the directory. Nothing here \
+changes a device.
+
+Needs Device.Read.All: sign in with 'entra auth login --directory \
+--devices'. It uses one account: the default, or the one named by --account.",
+        after_help = "\
+Examples:
+  entra device list --stale-days 90"
+    )]
+    Device(crate::device::DeviceArgs),
+    #[command(
+        about = "The directory audit log: who changed what in Entra ID",
+        long_about = "\
+Read the directory audit log of Microsoft Entra ID with the everyday \
+sign-in. The unified audit log of Microsoft 365, which also covers \
+SharePoint, Exchange and Teams and has its own sign-in, is 'entra audit'.
+
+Needs AuditLog.Read.All, which 'entra auth login --directory' requests. It \
+uses one account: the default, or the one named by --account.",
+        after_help = "\
+Examples:
+  entra log audit
+  entra log audit --days 7 --category GroupManagement"
+    )]
+    Log(crate::dirlog::LogArgs),
+    #[command(
         about = "Query the Microsoft 365 unified audit log, with the Touch ID protected audit sign-in",
         long_about = "\
 Query the Microsoft 365 unified audit log through Microsoft Graph.
@@ -403,8 +551,8 @@ only the signed macOS release build can keep, and they ask for Touch ID once \
 per command. They use one account: the default, or the one named by \
 --account, matched exactly. They do not retry with other accounts.
 
-'audit query create' is the only command that creates anything in the \
-tenant; --no-write refuses it.",
+'audit query create' is the only audit command that creates anything in \
+the tenant; --no-write refuses it.",
         after_help = "\
 Examples:
   entra audit query create --days 7 --preset ediscovery
@@ -604,6 +752,14 @@ commands can read groups and their members (needs administrator consent)"
     groups: bool,
     #[arg(
         long,
+        help = "Request Group.ReadWrite.All, with what --groups requests, so the group commands \
+add-member, add-owner, remove-member, remove-owner, delete and restore can change groups. It is the only permission here that \
+can change the directory (needs administrator consent and a role such as Groups Administrator, \
+or ownership of the group)"
+    )]
+    groups_write: bool,
+    #[arg(
+        long,
         help = "Request LicenseAssignment.Read.All and User.Read.All so 'licences' can read the \
 tenant's licences (needs administrator consent and a supported role)"
     )]
@@ -627,6 +783,8 @@ supported role)"
 Security Defaults (needs administrator consent and a supported role)"
     )]
     policies: bool,
+    #[command(flatten)]
+    admin: AdminScopes,
     #[arg(
         long,
         help = "Sign in through the system browser instead of a device code"
@@ -687,6 +845,12 @@ and a supported role)"
     groups: bool,
     #[arg(
         long,
+        help = "Add Group.ReadWrite.All, with what --groups adds, for the group commands that \
+change a group (needs administrator consent)"
+    )]
+    groups_write: bool,
+    #[arg(
+        long,
         help = "Add LicenseAssignment.Read.All and User.Read.All (needs administrator consent \
 and a supported role)"
     )]
@@ -708,6 +872,8 @@ consent and a supported role)"
         help = "Add Policy.Read.All (needs administrator consent and a supported role)"
     )]
     policies: bool,
+    #[command(flatten)]
+    admin: AdminScopes,
     #[arg(
         long,
         value_name = "SCOPE",
@@ -925,6 +1091,9 @@ Examples:
   entra user list --disabled-manager"
     )]
     List(UserList),
+    /// The commands that change a person, and the lists that go with them.
+    #[command(flatten)]
+    Change(Box<crate::user_write::UserChange>),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -1350,13 +1519,57 @@ async fn run(mut cli: Cli) -> Result<()> {
                 &mut io::stderr(),
             )
             .await
-            .map_err(|error| suggest_account_on_refusal(error, explicit_account))
+            .map_err(|error| {
+                let error = match &graph {
+                    Some(graph) => graph.explain_refusal(error),
+                    None => error,
+                };
+                suggest_account_on_refusal(error, explicit_account)
+            })
+        }
+        // The commands that change a person run under one identity, the
+        // default or `--account`, and never move to another.
+        Command::User(UserArgs {
+            command: UserCommand::Change(change),
+        }) => {
+            if let Some(gate) = change.gate() {
+                pass_gate(&cli, gate)?;
+            }
+            let graph = graph_client(&cli, store).await?;
+            let explicit_account = cli.account.is_some();
+            crate::user_write::run_user_change(
+                io::stdout(),
+                &output,
+                &graph,
+                &change,
+                &mut crate::change::TerminalConfirm,
+            )
+            .await
+            .map_err(|error| {
+                suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+            })
         }
         Command::User(args) => {
             let command = DirectoryCommand::User(args.command);
             run_directory_with_accounts(&cli, &output, store, command).await
         }
         Command::Group(args) => {
+            if let Some(write) = args.command.write() {
+                return run_group_change(&cli, &output, store, &write).await;
+            }
+            if let GroupCommand::Edit(edit) = &args.command {
+                pass_gate(&cli, edit.gate())?;
+                let graph = graph_client(&cli, store).await?;
+                return crate::group_edit::run_group_edit(
+                    io::stdout(),
+                    &output,
+                    &graph,
+                    edit,
+                    &mut crate::change::TerminalConfirm,
+                )
+                .await
+                .map_err(|error| graph.explain_refusal(error));
+            }
             let command = DirectoryCommand::Group(args.command);
             run_directory_with_accounts(&cli, &output, store, command).await
         }
@@ -1365,35 +1578,113 @@ async fn run(mut cli: Cli) -> Result<()> {
             let explicit_account = cli.account.is_some();
             run_licences(io::stdout(), &output, &graph, args.command)
                 .await
-                .map_err(|error| suggest_account_on_refusal(error, explicit_account))
+                .map_err(|error| {
+                    suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+                })
         }
         Command::Reports(args) => {
             let graph = graph_client(&cli, store).await?;
             let explicit_account = cli.account.is_some();
             run_reports(io::stdout(), &output, &graph, args.command)
                 .await
-                .map_err(|error| suggest_account_on_refusal(error, explicit_account))
+                .map_err(|error| {
+                    suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+                })
         }
         Command::Mfa(args) => {
+            if let crate::mfa::MfaCommand::Method(method) = &args.command {
+                if let Some(gate) = method.gate() {
+                    pass_gate(&cli, gate)?;
+                }
+            }
             let (graph, granted_scope) = graph_client_and_scope(&cli, store).await?;
             let explicit_account = cli.account.is_some();
             run_mfa(&output, &graph, args.command, &granted_scope)
                 .await
-                .map_err(|error| suggest_account_on_refusal(error, explicit_account))
+                .map_err(|error| {
+                    suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+                })
         }
         Command::Domains(args) => {
             let graph = graph_client(&cli, store).await?;
             let explicit_account = cli.account.is_some();
             run_domains(&output, &graph, args.command)
                 .await
-                .map_err(|error| suggest_account_on_refusal(error, explicit_account))
+                .map_err(|error| {
+                    suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+                })
         }
         Command::Policy(args) => {
             let graph = graph_client(&cli, store).await?;
             let explicit_account = cli.account.is_some();
             run_policy(&output, &graph, args.command)
                 .await
-                .map_err(|error| suggest_account_on_refusal(error, explicit_account))
+                .map_err(|error| {
+                    suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+                })
+        }
+        Command::Role(args) => {
+            if let Some(gate) = args.command.gate() {
+                pass_gate(&cli, gate)?;
+            }
+            let graph = graph_client(&cli, store).await?;
+            let explicit_account = cli.account.is_some();
+            crate::role::run_role(
+                io::stdout(),
+                &output,
+                &graph,
+                &args.command,
+                &mut crate::change::TerminalConfirm,
+            )
+            .await
+            .map_err(|error| {
+                suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+            })
+        }
+        Command::App(args) => {
+            let graph = graph_client(&cli, store).await?;
+            let explicit_account = cli.account.is_some();
+            crate::app::run_app(
+                io::stdout(),
+                &output,
+                &graph,
+                &args.command,
+                Timestamp::now(),
+            )
+            .await
+            .map_err(|error| {
+                suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+            })
+        }
+        Command::Device(args) => {
+            let graph = graph_client(&cli, store).await?;
+            let explicit_account = cli.account.is_some();
+            crate::device::run_device(
+                io::stdout(),
+                &output,
+                &graph,
+                &args.command,
+                Timestamp::now(),
+            )
+            .await
+            .map_err(|error| {
+                suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+            })
+        }
+        Command::Log(args) => {
+            let graph = graph_client(&cli, store).await?;
+            let explicit_account = cli.account.is_some();
+            crate::dirlog::run_log(
+                io::stdout(),
+                &output,
+                &graph,
+                &args.command,
+                Timestamp::now(),
+            )
+            .await
+            .map_err(|error| {
+                suggest_account_on_refusal(graph.explain_refusal(error), explicit_account)
+            })
         }
         Command::Audit(args) => run_audit(&cli, &output, store, args.command).await,
     }
@@ -1428,7 +1719,10 @@ async fn run_audit(
         }
     };
     if request.is_some() && cli.no_write {
-        return Err(EntraError::WriteRefused);
+        return Err(EntraError::WriteRefused {
+            command: "audit query create",
+            effect: "creates a query in the tenant",
+        });
     }
     if cli.no_input {
         return Err(EntraError::message(
@@ -1601,8 +1895,15 @@ fn validate_command(command: &Command, json: bool, plain: bool) -> Result<()> {
     }
     match command {
         Command::Group(GroupArgs { command }) => return command.validate(),
+        Command::User(UserArgs {
+            command: UserCommand::Change(change),
+        }) => return change.validate(),
         Command::Mfa(MfaArgs { command }) => return command.validate(),
         Command::Domains(DomainsArgs { command }) => return command.validate(),
+        Command::Role(args) => return args.command.validate(),
+        Command::App(args) => return args.command.validate(),
+        Command::Device(args) => return args.command.validate(),
+        Command::Log(args) => return args.command.validate(),
         _ => {}
     }
     let Command::User(UserArgs { command }) = command else {
@@ -1691,10 +1992,15 @@ fn table_columns(command: &Command, plain: bool) -> Option<&'static [&'static st
             UserCommand::DisabledManager(_) => Some(columns::MANAGED_USERS),
             UserCommand::List(list) if list.disabled_manager => Some(columns::MANAGED_USERS),
             UserCommand::List(list) => (!list.is_deep()).then_some(columns::USERS),
+            UserCommand::Change(change) => change.columns(),
         },
         Command::Group(GroupArgs { command }) => command.columns(),
         Command::Mfa(MfaArgs { command }) => command.columns(),
         Command::Domains(DomainsArgs { command }) => command.columns(),
+        Command::Role(args) => args.command.columns(),
+        Command::App(args) => args.command.columns(),
+        Command::Device(args) => args.command.columns(),
+        Command::Log(args) => args.command.columns(),
         // One record: --plain prints its fields, which --select does not pick.
         Command::Policy(PolicyArgs {
             command: PolicyCommand::SecurityDefaults,
@@ -1740,7 +2046,10 @@ fn person_key(command: &UserCommand) -> Option<&str> {
         | UserCommand::Reports { key }
         | UserCommand::Groups { key, .. }
         | UserCommand::Chain { key, .. } => Some(key),
-        UserCommand::Search { .. } | UserCommand::DisabledManager(_) | UserCommand::List(_) => None,
+        UserCommand::Search { .. }
+        | UserCommand::DisabledManager(_)
+        | UserCommand::List(_)
+        | UserCommand::Change(_) => None,
     }
 }
 
@@ -1762,10 +2071,12 @@ async fn run_auth(
                 directory: refresh.directory,
                 lifecycle: refresh.lifecycle,
                 groups: refresh.groups,
+                groups_write: refresh.groups_write,
                 licences: refresh.licences,
                 reports: refresh.reports,
                 domains: refresh.domains,
                 policies: refresh.policies,
+                ..refresh.admin.flags()
             };
             let requested = (flags.any() || !refresh.scope.is_empty())
                 .then(|| requested_scopes(flags, &refresh.scope));
@@ -2132,10 +2443,12 @@ async fn run_login(
             directory: login.directory,
             lifecycle: login.lifecycle,
             groups: login.groups,
+            groups_write: login.groups_write,
             licences: login.licences,
             reports: login.reports,
             domains: login.domains,
             policies: login.policies,
+            ..login.admin.flags()
         },
         &login.scope,
     );
@@ -2785,6 +3098,10 @@ async fn run_user(
     allow_sign_in_activity_fallback: bool,
 ) -> Result<()> {
     match command {
+        // Dispatched before this runner, which may move to another account.
+        UserCommand::Change(_) => Err(EntraError::message(
+            "a command that changes a person does not run with account fallback",
+        )),
         UserCommand::Get(get) => {
             run_user_get(output, graph, get, allow_sign_in_activity_fallback).await
         }
@@ -2826,12 +3143,7 @@ async fn run_user(
                 write_users(io::stdout(), &person.output, &chain)
             } else {
                 for (depth, person) in chain.iter().enumerate() {
-                    println!(
-                        "{}{} ({})",
-                        "  ".repeat(depth),
-                        sanitize(&person.display_name),
-                        sanitize(&person.job_title)
-                    );
+                    println!("{}", chain_line(depth, person));
                 }
                 Ok(())
             }
@@ -3159,7 +3471,7 @@ async fn run_licences(
 /// Finds the product id for a licence name. Several subscriptions can carry
 /// the same product, so rows that agree on the id are one match; rows that
 /// share a name but not an id are refused rather than guessed between.
-fn resolve_sku(skus: &[SubscribedSku], name: &str) -> Result<Uuid> {
+pub(crate) fn resolve_sku(skus: &[SubscribedSku], name: &str) -> Result<Uuid> {
     let wanted = name.trim();
     let wanted_key = sku_name_key(wanted);
     let mut ids: Vec<Uuid> = skus
@@ -3300,6 +3612,48 @@ fn sku_name_key(name: &str) -> String {
         .collect()
 }
 
+/// The checks every command that changes the directory passes before any
+/// account lookup, prompt or network call: `--no-write` refuses it, and
+/// `--no-input` refuses it unless `--yes` or `--dry-run` was given. The
+/// command's arguments were checked before this.
+fn pass_gate(cli: &Cli, gate: crate::change::Gate) -> Result<()> {
+    if cli.no_write {
+        return Err(EntraError::WriteRefused {
+            command: gate.command,
+            effect: gate.effect,
+        });
+    }
+    if cli.no_input && gate.flags.needs_confirmation() {
+        return Err(EntraError::message(format!(
+            "'entra {}' asks for confirmation, and --no-input forbids prompts; pass --yes to confirm, or --dry-run to send nothing",
+            gate.command
+        )));
+    }
+    Ok(())
+}
+
+/// Runs a command that changes a group, after the gate. It uses one
+/// identity, the default or `--account`, and never moves to another when
+/// that one is refused.
+async fn run_group_change(
+    cli: &Cli,
+    output: &OutputOptions,
+    store: Arc<dyn CredentialStore>,
+    write: &crate::group_write::GroupWrite,
+) -> Result<()> {
+    pass_gate(cli, write.gate())?;
+    let graph = graph_client(cli, store).await?;
+    crate::group_write::run_group_write(
+        io::stdout(),
+        output,
+        &graph,
+        write,
+        &mut crate::change::TerminalConfirm,
+    )
+    .await
+    .map_err(|error| graph.explain_refusal(error))
+}
+
 /// `licences` runs under one identity and does not move to another account
 /// on refusal, so a refusal names the way to choose a different one. When
 /// the account was chosen with `--account`, the hint would only repeat it.
@@ -3311,10 +3665,11 @@ fn suggest_account_on_refusal(error: EntraError, explicit_account: bool) -> Entr
     }
 }
 
+/// The client for a command that runs under one identity. It knows the
+/// scopes its token was granted, so `explain_refusal` can tell a missing
+/// permission from an account that is not allowed.
 async fn graph_client(cli: &Cli, store: Arc<dyn CredentialStore>) -> Result<GraphClient> {
-    let config = Config::load().map_err(|error| error.context("loading config"))?;
-    let account = select_account(cli, store.clone(), &config, None).await?;
-    graph_client_for_account(cli, store, &config, &account).await
+    Ok(graph_client_and_scope(cli, store).await?.0)
 }
 
 /// `graph_client`, with the scopes the token was granted, as stored with it;
@@ -3335,7 +3690,8 @@ async fn graph_client_and_scope(
         Duration::from_secs(cli.timeout),
         cli.verbose,
     )?
-    .with_token_refresher(token_refresher(auth, &account.email, cli.verbose));
+    .with_token_refresher(token_refresher(auth, &account.email, cli.verbose))
+    .with_granted_scopes(&token.scope);
     let graph = match terminal_progress() {
         Some(sink) => graph.with_progress(sink),
         None => graph,
@@ -3685,7 +4041,23 @@ fn list_columns(list: &UserList) -> Result<Vec<&'static str>> {
 /// property: a missing permission or an unsupported role, judged by type and
 /// never by Graph's wording.
 fn is_sign_in_activity_refusal(error: &EntraError) -> bool {
-    error.is_authorization_failure()
+    error.is_authorization_failure() || error.is_premium_licence_refusal()
+}
+
+/// One line of the management chain: the name, indented by depth, with the
+/// job title in brackets when the directory records one.
+fn chain_line(depth: usize, person: &User) -> String {
+    let title = sanitize(&person.job_title);
+    let title = if title.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" ({title})")
+    };
+    format!(
+        "{}{}{title}",
+        "  ".repeat(depth),
+        sanitize(&person.display_name)
+    )
 }
 
 const SIGN_IN_TIMESTAMPS: [(&str, &str, &str); 3] = [
@@ -7518,12 +7890,25 @@ mod tests {
         assert_eq!(login_json(&output, &info).unwrap()["displayName"], "");
     }
 
+    // Seen live: an account with no job title printed "Alex Test ()".
+    #[test]
+    fn chain_line_leaves_out_an_empty_job_title() {
+        let mut person = User {
+            display_name: "Alex Test".into(),
+            ..User::default()
+        };
+        assert_eq!(chain_line(1, &person), "  Alex Test");
+        person.job_title = "Engineer\u{202e}".into();
+        assert_eq!(chain_line(0, &person), "Alex Test (Engineer)");
+    }
+
     #[test]
     fn sign_in_activity_fallback_follows_the_typed_permission_codes() {
         for code in [
             "Authorization_RequestDenied",
             "Authentication_MSGraphPermissionMissing",
             "Authentication_RequestFromUnsupportedUserRole",
+            "Authentication_RequestFromNonPremiumTenantOrB2CTenant",
         ] {
             let error = EntraError::Graph {
                 status: 403,

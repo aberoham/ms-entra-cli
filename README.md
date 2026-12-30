@@ -14,10 +14,29 @@ users can follow the [Windows](#windows) install instructions below. Setup
 requires your own app registration with administrator consent
 ([docs/auth.md](docs/auth.md)).
 
-It never changes the directory: changing a person's manager belongs in the
-systems of record that feed the directory, not in a lookup tool. The one
-command that creates anything is `entra audit query create`, which submits a
-unified audit log query; `--no-write` refuses it.
+It reads the directory, and with the permissions the setup script grants it
+can do nothing else. The commands that change something are the exceptions.
+Each kind needs a permission that no sign-in holds until you add it to the
+app registration and sign in with its flag, and `--no-write` refuses all of
+them:
+
+- `entra audit query create` submits a unified audit log query.
+- `entra group create`, `update`, `add-member`, `add-owner`,
+  `remove-member`, `remove-owner`, `delete` and `restore` change groups
+  managed in the cloud (`--groups-write`).
+- `entra user create`, `update`, `disable`, `enable`, `delete`, `restore`,
+  `invite`, `reset-password`, `revoke-sessions`, `set-manager`,
+  `remove-manager`, `add-licence` and `remove-licence` change people
+  (`--users-write`).
+- `entra role assign` and `remove` change who holds a directory role
+  (`--roles-write`), and `entra mfa remove-method` removes one of a person's
+  sign-in methods (`--sign-in-methods-write`).
+
+Each of them reads what it is about to change, shows what it will do, asks
+for confirmation and sends one request that is never repeated; `--dry-run`
+sends nothing. Where a human-resources system or on-premises Active
+Directory feeds the directory, change people there: `entra` refuses
+accounts and groups synchronised from on-premises.
 
 ## What it finds
 
@@ -36,6 +55,33 @@ unified audit log query; `--no-write` refuses it.
 - Direct and nested group memberships: `entra user groups jane.doe@example.com`
 - A distribution list or other group, its addresses, members and owners:
   `entra group get sales-team@example.com`, `entra group members sales-team@example.com`
+- Cloud groups that may be candidates for pruning, because they have no owner,
+  no member, or only disabled ones: `entra group list --source cloud --flagged`
+- Prune one, after `entra auth refresh --groups-write`:
+  `entra group remove-member <id> alex@example.com --dry-run`, then without
+  `--dry-run`; `entra group delete <id>`
+- Give an ownerless group an owner, or undo a delete:
+  `entra group add-owner <id> alex@example.com`; `entra group deleted`, then
+  `entra group restore <id>`
+- Create a group, or rename one:
+  `entra group create --name "Project Falcon" --owner alex@example.com`
+- A leaver, after `entra auth refresh --users-write`:
+  `entra user disable alex@example.com`, then
+  `entra user revoke-sessions alex@example.com`
+- A new starter, a forgotten password, a guest:
+  `entra user create --upn alex@example.com --display-name "Alex Example"`,
+  `entra user reset-password alex@example.com`,
+  `entra user invite alex@partner.example`
+- Who holds which directory role: `entra role assignments`, and
+  `entra role assignments "Global Administrator"`
+- What one person can sign in with, and a lost phone removed:
+  `entra mfa methods alex@example.com`, `entra mfa remove-method`
+- Client secrets and certificates about to expire, and what applications
+  were consented to: `entra app credentials --within 30`, `entra app grants`
+- Devices that have gone quiet: `entra device list --stale-days 90`
+- Who changed what in the directory: `entra log audit --days 7`
+- Guests who never accepted, and deleted people who can still be restored:
+  `entra user guests --pending`, `entra user deleted`
 - Every user who holds a licence, by stock-keeping unit (SKU) name or ID:
   `entra licences holders --sku SPE_E5`
 - Microsoft 365 Copilot use per person or per company:
@@ -77,8 +123,9 @@ administrator consent. Chat and mail tools usually hold only
 `User.ReadBasic.All`, which stops at name, address and sign-in name.
 
 Rather than widen the permissions of a chat client or a mail client, `entra`
-holds the broad grant on a small read-only tool that does nothing else. It can
-be reviewed, assigned and revoked on its own.
+holds the broad grant on a small tool that is read-only unless you add a write
+permission to its registration. It can be reviewed, assigned and revoked on
+its own.
 
 ## Install
 
@@ -261,10 +308,11 @@ entra user get someone@example.com --sign-in-activity
 ## Implementation
 
 The tool sends handwritten Microsoft Graph Representational State Transfer
-(REST) calls with `reqwest`: reads share one client, the one audit query
-`POST` uses its own, and sign-in has another. Transport, retries, pagination,
+(REST) calls with `reqwest`: reads share one client, each change to the
+directory and the one audit query `POST` are sent once through a client of
+their own, and sign-in has another. Transport, retries, pagination,
 URL construction and error classification sit in one module, without a generated software development kit
-for a read-only tool with few endpoints. Stable summary output is typed; `--all`
+for a tool with few endpoints. Stable summary output is typed; `--all`
 records stay as unmapped JSON, so directory attributes added later are not
 silently dropped.
 

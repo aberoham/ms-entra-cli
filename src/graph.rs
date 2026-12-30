@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::sleep;
 use uuid::Uuid;
@@ -188,6 +188,23 @@ pub const PROFILE_FIELDS: &[&str] = &[
     "usageLocation",
 ];
 
+/// What is read of a deleted group. `@odata.type` comes with it unasked,
+/// and tells a group from another deleted object. Seen live: Graph returns
+/// `securityEnabled` as false for a deleted security group, so a deleted
+/// group's kind cannot be told from these and is not shown.
+const DELETED_GROUP_FIELDS: &[&str] = &[
+    "id",
+    "displayName",
+    "description",
+    "mail",
+    "mailEnabled",
+    "securityEnabled",
+    "groupTypes",
+    "onPremisesSyncEnabled",
+    "createdDateTime",
+    "deletedDateTime",
+];
+
 const GROUP_FIELDS: &[&str] = &[
     "id",
     "displayName",
@@ -217,9 +234,31 @@ const GROUP_RECORD_FIELDS: &[&str] = &[
 /// The largest `$top` Graph accepts for a directory collection page.
 const MAX_PAGE_SIZE: usize = 999;
 
+/// How many of a group's owners or members `group list` reads to tell
+/// enabled people from disabled ones. The count beside them is exact.
+pub const RELATION_SAMPLE: usize = 100;
+
+/// One page of a list read with `$count=true`.
+#[derive(Deserialize)]
+struct CountedPage<T> {
+    #[serde(rename = "@odata.count", default)]
+    count: Option<usize>,
+    #[serde(default = "Vec::new")]
+    value: Vec<T>,
+    #[serde(rename = "@odata.nextLink", default)]
+    next_link: Option<String>,
+}
+
 /// The properties read for a group's members and owners. Graph fills those
 /// each object type has and leaves the rest out.
-const MEMBER_FIELDS: &[&str] = &["id", "displayName", "mail", "userPrincipalName"];
+const MEMBER_FIELDS: &[&str] = &[
+    "id",
+    "displayName",
+    "mail",
+    "userPrincipalName",
+    "accountEnabled",
+    "userType",
+];
 
 /// Names the permission a refused group read needs. `GroupMember.Read.All`
 /// is the least-privileged delegated permission Graph documents for reading
@@ -273,6 +312,9 @@ pub struct GraphClient {
     timeout: Duration,
     verbose: bool,
     progress: Option<ProgressSink>,
+    /// The scopes the access token was granted, as the token response
+    /// reported them; empty when it did not.
+    granted: String,
 }
 
 /// What became of the one request that creates an audit query. It is sent
@@ -292,6 +334,101 @@ pub enum CreateOutcome {
     Unknown {
         reason: String,
     },
+}
+
+/// What became of the one request that changes the directory. It is sent
+/// once and never repeated.
+#[derive(Debug)]
+pub enum WriteOutcome {
+    /// Graph answered with a 2xx status. Holds the JSON it answered with,
+    /// or null when the answer was empty or could not be read: the change
+    /// was made either way.
+    Done(Value),
+    /// The connection could not be made, so nothing was sent.
+    NotSent(EntraError),
+    /// Graph answered with a 4xx status, 429 included, so nothing changed.
+    Refused(EntraError),
+    /// The request may have reached Graph, but no usable answer came back:
+    /// no answer, a timeout or a 5xx status.
+    Unknown { reason: String },
+}
+
+/// What a read needs, for the error when Graph refuses it.
+#[derive(Debug, Clone, Copy)]
+pub struct Access {
+    /// What was attempted, to complete "not permitted to".
+    pub action: &'static str,
+    pub scope: &'static str,
+    pub remedy: &'static str,
+}
+
+impl Access {
+    fn explain(self, error: EntraError) -> EntraError {
+        if error.is_premium_licence_refusal() {
+            error.premium_licence(self.action)
+        } else if error.is_permission() {
+            error.permission_with_scope(self.action, self.scope, self.remedy)
+        } else if error.is_not_found() {
+            error
+        } else {
+            error.context(format!("could not {}", self.action))
+        }
+    }
+}
+
+/// An id that Graph gave an object and that is not a UUID, such as a role
+/// assignment's. It may be one path segment of letters, digits and the
+/// characters of base64url, and nothing else.
+fn opaque_id(id: &str) -> Result<&str> {
+    let fits = !id.is_empty()
+        && id.len() <= 256
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_=".contains(c));
+    if fits {
+        Ok(id)
+    } else {
+        Err(EntraError::message(
+            "the id is not one Microsoft Graph would have given; nothing was sent",
+        ))
+    }
+}
+
+/// The method a change to the directory is sent with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Delete,
+    Post,
+    Patch,
+    Put,
+}
+
+impl Verb {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Delete => "DELETE",
+            Self::Post => "POST",
+            Self::Patch => "PATCH",
+            Self::Put => "PUT",
+        }
+    }
+}
+
+/// The two relationships of a group that the `group add-` and
+/// `group remove-` commands put an object into or take one out of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupReference {
+    Members,
+    Owners,
+}
+
+impl GroupReference {
+    pub fn segment(self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::Owners => "owners",
+        }
+    }
 }
 
 /// Returns a fresh access token to replace the one given, which Graph
@@ -469,11 +606,25 @@ impl GraphClient {
             timeout,
             verbose,
             progress: None,
+            granted: String::new(),
         })
     }
 
     /// Sends the progress of every read that spans several pages to `sink`,
     /// unless the client is verbose.
+    /// Records the scopes the access token was granted, so that a refusal
+    /// can say whether the permission or the account's own right is missing.
+    pub fn with_granted_scopes(mut self, granted: &str) -> Self {
+        self.granted = granted.to_owned();
+        self
+    }
+
+    /// Rewords a refusal for this sign-in: see
+    /// `EntraError::for_granted_scopes`.
+    pub fn explain_refusal(&self, error: EntraError) -> EntraError {
+        error.for_granted_scopes(&self.granted)
+    }
+
     pub fn with_progress(mut self, sink: ProgressSink) -> Self {
         self.progress = Some(sink);
         self
@@ -862,6 +1013,66 @@ impl GraphClient {
             .map_err(|error| group_read_error(error, key, "read group owners"))
     }
 
+    /// Lists every group, reading `select` of each.
+    pub async fn list_groups<T: DeserializeOwned>(&self, select: &[&str]) -> Result<Vec<T>> {
+        let mut url = self.collection_url("groups")?;
+        url.query_pairs_mut()
+            .append_pair("$select", &select.join(","))
+            .append_pair("$top", LIST_PAGE_SIZE);
+        self.get_all_pages(url, None).await.map_err(|error| {
+            if error.is_permission() {
+                group_read_permission(error, "list groups")
+            } else {
+                error.context("listing groups")
+            }
+        })
+    }
+
+    /// Reads how many objects a group's `owners` or `members` relationship
+    /// holds and the first `RELATION_SAMPLE` of them, in one request.
+    /// `None` when the group no longer exists.
+    ///
+    /// The request asks for `$count`, which makes it an advanced query. Seen
+    /// live: only an advanced query counts and returns the service principals
+    /// among a group's members, which the default member list leaves out.
+    pub async fn group_relation_counted<T: DeserializeOwned>(
+        &self,
+        group_id: &str,
+        relation: &str,
+        select: &[&str],
+    ) -> Result<Option<(usize, Vec<T>)>> {
+        let mut url = self.group_url(group_id)?;
+        url.path_segments_mut()
+            .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?
+            .push(relation);
+        url.query_pairs_mut()
+            .append_pair("$select", &select.join(","))
+            .append_pair("$count", "true")
+            .append_pair("$top", &RELATION_SAMPLE.to_string());
+        let page: CountedPage<T> = match self.get_json(url).await {
+            Ok(page) => page,
+            Err(error) if error.is_permission() => {
+                return Err(group_read_permission(
+                    error,
+                    "read group owners and members",
+                ));
+            }
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error.context(format!("reading a group's {relation}"))),
+        };
+        let count = match (page.count, page.next_link) {
+            (Some(count), _) => count,
+            // Without a count, a single page is still the whole list.
+            (None, None) => page.value.len(),
+            (None, Some(_)) => {
+                return Err(EntraError::message(format!(
+                    "Graph returned no count for a group's {relation}"
+                )));
+            }
+        };
+        Ok(Some((count, page.value)))
+    }
+
     /// Finds groups whose display name, primary mail or any SMTP address
     /// starts with the text, case ignored.
     pub async fn search_groups(&self, query: &str, top: usize) -> Result<Vec<GraphGroup>> {
@@ -891,8 +1102,13 @@ impl GraphClient {
         url.path_segments_mut()
             .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?
             .push(relation);
+        // An advanced query, which `$count` asks for: Graph's default list
+        // of members, owners or transitive members leaves out service
+        // principals. Seen live: a group of 25 service principals came back
+        // empty without it. Each next link carries `$count` too.
         url.query_pairs_mut()
-            .append_pair("$select", &MEMBER_FIELDS.join(","));
+            .append_pair("$select", &MEMBER_FIELDS.join(","))
+            .append_pair("$count", "true");
         self.get_all_pages(url, None).await
     }
 
@@ -1053,7 +1269,9 @@ impl GraphClient {
         let url = self.list_url(properties, expand)?;
         let mut records: Vec<BTreeMap<String, Value>> =
             self.get_all_pages(url, None).await.map_err(|error| {
-                if error.is_authorization_failure() {
+                if error.is_premium_licence_refusal() {
+                    premium_attribute_refusal(error)
+                } else if error.is_authorization_failure() {
                     attribute_permission(error, properties)
                 } else {
                     error.context("listing directory users")
@@ -1293,7 +1511,7 @@ impl GraphClient {
                 error.scoped_access(
                     "read directory role assignments",
                     "RoleManagement.Read.Directory",
-                    "--scope RoleManagement.Read.Directory",
+                    "--roles",
                     "Directory Readers, Global Reader or Privileged Role Administrator",
                 )
             } else {
@@ -1366,8 +1584,513 @@ impl GraphClient {
             .map_err(|error| error.context("getting own profile"))
     }
 
+    /// Reads `select` of one group by object id.
+    pub async fn get_group_properties<T: DeserializeOwned>(
+        &self,
+        group_id: Uuid,
+        select: &[&str],
+    ) -> Result<T> {
+        let id = group_id.to_string();
+        let mut url = self.group_url(&id)?;
+        url.query_pairs_mut()
+            .append_pair("$select", &select.join(","));
+        self.get_json(url)
+            .await
+            .map_err(|error| group_read_error(error, &id, "read the group"))
+    }
+
+    /// Whether a group with this object id exists. Reading by object id is
+    /// not an advanced query, so the answer does not lag a change.
+    pub async fn group_exists(&self, group_id: Uuid) -> Result<bool> {
+        let mut url = self.group_url(&group_id.to_string())?;
+        url.query_pairs_mut().append_pair("$select", "id");
+        match self.get_json::<Value>(url).await {
+            Ok(_) => Ok(true),
+            Err(error) if error.is_not_found() => Ok(false),
+            Err(error) => Err(error.context("reading the group again")),
+        }
+    }
+
+    /// Reads one directory object by object id, whatever its type. Graph
+    /// fills the name of a person or a group, and returns other types with
+    /// only their type and id unless the sign-in may read them.
+    pub async fn get_directory_object(&self, object_id: Uuid) -> Result<DirectoryObject> {
+        let id = object_id.to_string();
+        let mut url = self.route_url(&["directoryObjects", &id])?;
+        url.query_pairs_mut()
+            .append_pair("$select", &MEMBER_FIELDS.join(","));
+        self.get_json(url).await.map_err(|error| {
+            if error.is_permission() {
+                group_read_permission(error, "read the directory object")
+            } else if error.is_not_found() {
+                EntraError::message(format!("no directory object has the id {id}"))
+            } else {
+                error.context(format!("reading directory object {id}"))
+            }
+        })
+    }
+
+    /// Takes one object out of a group's members or owners:
+    /// `DELETE /groups/{id}/{members|owners}/{object-id}/$ref`. Both ids are
+    /// object ids, so the route holds nothing a caller typed freely. The
+    /// object itself is not deleted.
+    pub async fn remove_group_reference(
+        &self,
+        group_id: Uuid,
+        reference: GroupReference,
+        object_id: Uuid,
+    ) -> WriteOutcome {
+        let (group, object) = (group_id.to_string(), object_id.to_string());
+        let route = ["groups", &group, reference.segment(), &object, "$ref"];
+        self.change(Verb::Delete, &route, None).await
+    }
+
+    /// Puts one object into a group's members or owners:
+    /// `POST /groups/{id}/{members|owners}/$ref`, with a body that names
+    /// the object by its Graph address. Both ids are object ids.
+    pub async fn add_group_reference(
+        &self,
+        group_id: Uuid,
+        reference: GroupReference,
+        object_id: Uuid,
+    ) -> WriteOutcome {
+        let group = group_id.to_string();
+        let route = ["groups", &group, reference.segment(), "$ref"];
+        let named = self.named("directoryObjects", object_id);
+        self.change(Verb::Post, &route, Some(named)).await
+    }
+
+    /// Deletes a group: `DELETE /groups/{id}`.
+    pub async fn delete_group(&self, group_id: Uuid) -> WriteOutcome {
+        let route = ["groups", &group_id.to_string()];
+        self.change(Verb::Delete, &route, None).await
+    }
+
+    /// Restores a deleted group or person:
+    /// `POST /directory/deletedItems/{id}/restore`, with no body.
+    pub async fn restore_deleted(&self, object_id: Uuid) -> WriteOutcome {
+        let route = [
+            "directory",
+            "deletedItems",
+            &object_id.to_string(),
+            "restore",
+        ];
+        self.change(Verb::Post, &route, None).await
+    }
+
+    /// Lets a person sign in, or stops them: `PATCH /users/{id}` with
+    /// `accountEnabled` alone.
+    pub async fn set_account_enabled(&self, user_id: Uuid, enabled: bool) -> WriteOutcome {
+        let route = ["users", &user_id.to_string()];
+        let body = serde_json::json!({ "accountEnabled": enabled });
+        self.change(Verb::Patch, &route, Some(Ok(body))).await
+    }
+
+    /// Ends a person's sessions by making their refresh tokens invalid:
+    /// `POST /users/{id}/revokeSignInSessions`, with no body.
+    pub async fn revoke_sign_in_sessions(&self, user_id: Uuid) -> WriteOutcome {
+        let route = ["users", &user_id.to_string(), "revokeSignInSessions"];
+        self.change(Verb::Post, &route, None).await
+    }
+
+    /// Sets a password the person must change when they next sign in:
+    /// `PATCH /users/{id}` with `passwordProfile` alone. `--verbose` logs
+    /// the route, never the body.
+    pub async fn set_temporary_password(&self, user_id: Uuid, password: &str) -> WriteOutcome {
+        let route = ["users", &user_id.to_string()];
+        let body = serde_json::json!({ "passwordProfile": {
+            "password": password,
+            "forceChangePasswordNextSignIn": true
+        }});
+        self.change(Verb::Patch, &route, Some(Ok(body))).await
+    }
+
+    /// Changes the given properties of a person: `PATCH /users/{id}`.
+    pub async fn update_user(
+        &self,
+        user_id: Uuid,
+        properties: &serde_json::Map<String, Value>,
+    ) -> WriteOutcome {
+        let route = ["users", &user_id.to_string()];
+        let body = Value::Object(properties.clone());
+        self.change(Verb::Patch, &route, Some(Ok(body))).await
+    }
+
+    /// Sets a person's manager: `PUT /users/{id}/manager/$ref`, with a body
+    /// that names the manager by their Graph address.
+    pub async fn set_manager(&self, user_id: Uuid, manager_id: Uuid) -> WriteOutcome {
+        let route = ["users", &user_id.to_string(), "manager", "$ref"];
+        let named = self.named("users", manager_id);
+        self.change(Verb::Put, &route, Some(named)).await
+    }
+
+    /// Removes a person's manager: `DELETE /users/{id}/manager/$ref`.
+    pub async fn remove_manager(&self, user_id: Uuid) -> WriteOutcome {
+        let route = ["users", &user_id.to_string(), "manager", "$ref"];
+        self.change(Verb::Delete, &route, None).await
+    }
+
+    /// Deletes a person: `DELETE /users/{id}`.
+    pub async fn delete_user(&self, user_id: Uuid) -> WriteOutcome {
+        let route = ["users", &user_id.to_string()];
+        self.change(Verb::Delete, &route, None).await
+    }
+
+    /// Creates a person: `POST /users`. The answer holds the new object.
+    pub async fn create_user(&self, body: &Value) -> WriteOutcome {
+        self.change(Verb::Post, &["users"], Some(Ok(body.clone())))
+            .await
+    }
+
+    /// Gives a person licences and takes others away, in one request:
+    /// `POST /users/{id}/assignLicense`. Every plan of an added licence is
+    /// left on.
+    pub async fn assign_licences(
+        &self,
+        user_id: Uuid,
+        add: &[Uuid],
+        remove: &[Uuid],
+    ) -> WriteOutcome {
+        let route = ["users", &user_id.to_string(), "assignLicense"];
+        let add: Vec<Value> = add
+            .iter()
+            .map(|sku| serde_json::json!({ "skuId": sku.to_string(), "disabledPlans": [] }))
+            .collect();
+        let remove: Vec<String> = remove.iter().map(Uuid::to_string).collect();
+        let body = serde_json::json!({ "addLicenses": add, "removeLicenses": remove });
+        self.change(Verb::Post, &route, Some(Ok(body))).await
+    }
+
+    /// Invites a guest: `POST /invitations`. The answer holds the invited
+    /// person and the link that redeems the invitation.
+    pub async fn invite_guest(&self, body: &Value) -> WriteOutcome {
+        self.change(Verb::Post, &["invitations"], Some(Ok(body.clone())))
+            .await
+    }
+
+    /// Gives a principal a directory role over the whole tenant:
+    /// `POST /roleManagement/directory/roleAssignments`.
+    pub async fn assign_role(&self, role_definition_id: Uuid, principal_id: Uuid) -> WriteOutcome {
+        let body = serde_json::json!({
+            "@odata.type": "#microsoft.graph.unifiedRoleAssignment",
+            "roleDefinitionId": role_definition_id.to_string(),
+            "principalId": principal_id.to_string(),
+            "directoryScopeId": "/"
+        });
+        let route = ["roleManagement", "directory", "roleAssignments"];
+        self.change(Verb::Post, &route, Some(Ok(body))).await
+    }
+
+    /// Takes a directory role away:
+    /// `DELETE /roleManagement/directory/roleAssignments/{id}`. The id is
+    /// the one Graph gave the assignment, which is not a UUID.
+    pub async fn remove_role_assignment(&self, assignment_id: &str) -> WriteOutcome {
+        let id = match opaque_id(assignment_id) {
+            Ok(id) => id,
+            Err(error) => return WriteOutcome::NotSent(error),
+        };
+        let route = ["roleManagement", "directory", "roleAssignments", id];
+        self.change(Verb::Delete, &route, None).await
+    }
+
+    /// Removes one sign-in method from a person:
+    /// `DELETE /users/{id}/authentication/{kind}/{method-id}`. `kind` is
+    /// one of Graph's method collections, and the method id is the one
+    /// Graph gave, which is not always a UUID.
+    pub async fn remove_sign_in_method(
+        &self,
+        user_id: Uuid,
+        kind: &'static str,
+        method_id: &str,
+    ) -> WriteOutcome {
+        let id = match opaque_id(method_id) {
+            Ok(id) => id,
+            Err(error) => return WriteOutcome::NotSent(error),
+        };
+        let user = user_id.to_string();
+        let route = ["users", &user, "authentication", kind, id];
+        self.change(Verb::Delete, &route, None).await
+    }
+
+    /// Creates a group from a checked body: `POST /groups`. `owner`, when
+    /// given, becomes the group's first owner in the same request.
+    pub async fn create_group(&self, body: &Value, owner: Option<Uuid>) -> WriteOutcome {
+        let body = match owner {
+            None => Ok(body.clone()),
+            Some(owner) => self.named("users", owner).map(|named| {
+                let mut body = body.clone();
+                body["owners@odata.bind"] = serde_json::json!([named["@odata.id"]]);
+                body
+            }),
+        };
+        self.change(Verb::Post, &["groups"], Some(body)).await
+    }
+
+    /// Changes the given properties of a group: `PATCH /groups/{id}`.
+    pub async fn update_group(
+        &self,
+        group_id: Uuid,
+        properties: &serde_json::Map<String, Value>,
+    ) -> WriteOutcome {
+        let route = ["groups", &group_id.to_string()];
+        let body = Value::Object(properties.clone());
+        self.change(Verb::Patch, &route, Some(Ok(body))).await
+    }
+
+    /// Reads every object of a collection, following its pages. `route` is
+    /// made of fixed words and ids, each encoded as one path segment, and
+    /// `query` goes through the URL encoder. A refusal names `access`.
+    pub async fn read_list<T: DeserializeOwned>(
+        &self,
+        route: &[&str],
+        query: &[(&str, &str)],
+        maximum: Option<usize>,
+        access: Access,
+    ) -> Result<Vec<T>> {
+        let mut url = self.route_url(route)?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        self.get_all_pages(url, maximum)
+            .await
+            .map_err(|error| access.explain(error))
+    }
+
+    /// Reads one object. A typed not-found error is passed on as it is, for
+    /// the caller to word.
+    pub async fn read_one<T: DeserializeOwned>(
+        &self,
+        route: &[&str],
+        query: &[(&str, &str)],
+        access: Access,
+    ) -> Result<T> {
+        let mut url = self.route_url(route)?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        self.get_json(url)
+            .await
+            .map_err(|error| access.explain(error))
+    }
+
+    /// The body that names a directory object by its Graph address, as the
+    /// `$ref` routes take it.
+    fn named(&self, collection: &str, object_id: Uuid) -> Result<Value> {
+        let object = self.route_url(&[collection, &object_id.to_string()])?;
+        Ok(serde_json::json!({ "@odata.id": object.as_str() }))
+    }
+
+    /// Builds one change to the directory from a route of fixed words and
+    /// object ids and an optional JSON body, and sends it once.
+    async fn change(
+        &self,
+        verb: Verb,
+        route: &[&str],
+        body: Option<Result<Value>>,
+    ) -> WriteOutcome {
+        let request = self.route_url(route).and_then(|url| {
+            let bytes = match body {
+                Some(body) => Some(serde_json::to_vec(&body?)?),
+                None => None,
+            };
+            Ok((url, bytes))
+        });
+        self.send_once(verb, request).await
+    }
+
+    /// Reads `select` of one person by object id.
+    pub async fn get_user_properties<T: DeserializeOwned>(
+        &self,
+        user_id: Uuid,
+        select: &[&str],
+    ) -> Result<T> {
+        let id = user_id.to_string();
+        let mut url = self.route_url(&["users", &id])?;
+        url.query_pairs_mut()
+            .append_pair("$select", &select.join(","));
+        self.get_json(url).await.map_err(|error| {
+            if error.is_permission() {
+                error.permission("read user profiles")
+            } else if error.is_not_found() {
+                EntraError::UserNotFound { key: id.clone() }
+            } else {
+                error.context(format!("reading user {id}"))
+            }
+        })
+    }
+
+    /// Reads one deleted person by object id, from the 30 days Microsoft
+    /// Entra keeps them.
+    pub async fn get_deleted_user<T: DeserializeOwned>(
+        &self,
+        user_id: Uuid,
+        select: &[&str],
+    ) -> Result<T> {
+        let id = user_id.to_string();
+        let mut url =
+            self.route_url(&["directory", "deletedItems", "microsoft.graph.user", &id])?;
+        url.query_pairs_mut()
+            .append_pair("$select", &select.join(","));
+        self.get_json(url).await.map_err(|error| {
+            if error.is_permission() {
+                error.permission("read deleted users")
+            } else if error.is_not_found() {
+                EntraError::message(format!(
+                    "no deleted person has the id {id}. Microsoft Entra keeps a deleted person for 30 days; list them with 'entra user deleted'"
+                ))
+            } else {
+                error.context(format!("reading deleted user {id}"))
+            }
+        })
+    }
+
+    /// Lists the deleted people Microsoft Entra still keeps.
+    pub async fn list_deleted_users<T: DeserializeOwned>(&self, select: &[&str]) -> Result<Vec<T>> {
+        let mut url = self.route_url(&["directory", "deletedItems", "microsoft.graph.user"])?;
+        url.query_pairs_mut()
+            .append_pair("$select", &select.join(","))
+            .append_pair("$top", LIST_PAGE_SIZE);
+        self.get_all_pages(url, None).await.map_err(|error| {
+            if error.is_permission() {
+                error.permission("list deleted users")
+            } else {
+                error.context("listing deleted users")
+            }
+        })
+    }
+
+    /// Lists every guest, reading `select` of each.
+    pub async fn list_guests<T: DeserializeOwned>(&self, select: &[&str]) -> Result<Vec<T>> {
+        let mut url = self.collection_url("users")?;
+        url.query_pairs_mut()
+            .append_pair("$filter", "userType eq 'Guest'")
+            .append_pair("$select", &select.join(","))
+            .append_pair("$top", LIST_PAGE_SIZE);
+        self.get_all_pages(url, None).await.map_err(|error| {
+            if error.is_permission() {
+                error.permission("list guests")
+            } else {
+                error.context("listing guests")
+            }
+        })
+    }
+
+    /// Reads one deleted group by object id, from the 30 days Microsoft
+    /// Entra keeps it.
+    pub async fn get_deleted_group(&self, group_id: Uuid) -> Result<GraphGroup> {
+        let id = group_id.to_string();
+        let mut url = self.route_url(&["directory", "deletedItems", &id])?;
+        url.query_pairs_mut()
+            .append_pair("$select", &DELETED_GROUP_FIELDS.join(","));
+        let found: GraphGroup = self.get_json(url).await.map_err(|error| {
+            if error.is_permission() {
+                group_read_permission(error, "read the deleted group")
+            } else if error.is_not_found() {
+                EntraError::message(format!(
+                    "no deleted object has the id {id}. Microsoft Entra keeps a deleted group for 30 days; list them with 'entra group deleted'"
+                ))
+            } else {
+                error.context(format!("reading deleted object {id}"))
+            }
+        })?;
+        if !found.group.odata_type.ends_with(".group") {
+            return Err(EntraError::message(format!(
+                "the deleted object {id} is not a group"
+            )));
+        }
+        Ok(found)
+    }
+
+    /// Lists the deleted groups Microsoft Entra still keeps.
+    pub async fn list_deleted_groups(&self) -> Result<Vec<GraphGroup>> {
+        let mut url = self.route_url(&["directory", "deletedItems", "microsoft.graph.group"])?;
+        url.query_pairs_mut()
+            .append_pair("$select", &DELETED_GROUP_FIELDS.join(","))
+            .append_pair("$top", LIST_PAGE_SIZE);
+        self.get_all_pages(url, None).await.map_err(|error| {
+            if error.is_permission() {
+                group_read_permission(error, "list deleted groups")
+            } else {
+                error.context("listing deleted groups")
+            }
+        })
+    }
+
+    /// Sends every change to the directory. The request is sent
+    /// once, through a client of its own that keeps no idle connections, so
+    /// neither this code nor the HTTP library can send it a second time. It
+    /// never goes through the retrying GET loop, and a 401 is reported, not
+    /// answered with a new token and a second request.
+    async fn send_once(&self, verb: Verb, request: Result<(Url, Option<Vec<u8>>)>) -> WriteOutcome {
+        let prepared = request.and_then(|(url, body)| {
+            let http = reqwest::Client::builder()
+                .timeout(self.timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(0)
+                .build()?;
+            Ok((url, body, http))
+        });
+        let (url, body, http) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return WriteOutcome::NotSent(error),
+        };
+        let name = verb.name();
+        if self.verbose {
+            eprintln!("[verbose] {name} {url}");
+        }
+        let token = self.token.lock().await.access_token.clone();
+        let request = match verb {
+            Verb::Delete => http.delete(url),
+            Verb::Post => http.post(url),
+            Verb::Patch => http.patch(url),
+            Verb::Put => http.put(url),
+        };
+        let request = match body {
+            Some(bytes) => request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(bytes),
+            // Seen live: Graph answers a POST that has neither a body nor a
+            // length with 411, before the request reaches the directory.
+            None if verb == Verb::Post => request.header(reqwest::header::CONTENT_LENGTH, 0),
+            None => request,
+        };
+        let sent = request
+            .bearer_auth(&token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) if error.is_connect() => return WriteOutcome::NotSent(error.into()),
+            Err(error) => {
+                return WriteOutcome::Unknown {
+                    reason: if error.is_timeout() {
+                        "no answer came within the timeout".into()
+                    } else {
+                        format!("the connection failed after the request was sent ({error})")
+                    },
+                }
+            }
+        };
+        let status = response.status();
+        if self.verbose {
+            eprintln!("[verbose] {name} answered {status}");
+        }
+        if status.is_success() {
+            let bytes = read_bounded_body(response).await.unwrap_or_default();
+            return WriteOutcome::Done(serde_json::from_slice(&bytes).unwrap_or(Value::Null));
+        }
+        if status.is_client_error() {
+            let bytes = read_bounded_body(response).await.unwrap_or_default();
+            return WriteOutcome::Refused(EntraError::from_graph(status.as_u16(), &bytes));
+        }
+        WriteOutcome::Unknown {
+            reason: format!("Graph answered {status}"),
+        }
+    }
+
     /// Creates a unified audit log query: the only Graph request this tool
-    /// sends with a body or with a method other than GET. `body` is
+    /// sends with a body. `body` is
     /// serialised once and sent once, through a client of its own that keeps
     /// no idle connections, so neither this code nor the HTTP library can
     /// send it a second time. `filters` describes the filters for
@@ -1566,7 +2289,10 @@ impl GraphClient {
         let mut url = self.user_url(key)?;
         url.query_pairs_mut()
             .append_pair("$select", &properties.join(","));
-        let mut record: BTreeMap<String, Value> = self.get_json(url).await?;
+        let mut record: BTreeMap<String, Value> = self
+            .get_json(url)
+            .await
+            .map_err(premium_attribute_refusal)?;
         record.remove("@odata.context");
         Ok(record)
     }
@@ -1796,14 +2522,22 @@ impl GraphClient {
             if self.verbose {
                 eprintln!("[verbose] GET {shown}");
             }
-            let response = match self
+            let request = self
                 .http
                 .get(url.clone())
                 .bearer_auth(token)
-                .header(reqwest::header::ACCEPT, "application/json")
-                .send()
-                .await
+                .header(reqwest::header::ACCEPT, "application/json");
+            // Graph answers `$count` on directory objects only as an
+            // advanced query, which this header asks for.
+            let request = if url
+                .query_pairs()
+                .any(|(name, value)| name == "$count" && value == "true")
             {
+                request.header("ConsistencyLevel", "eventual")
+            } else {
+                request
+            };
+            let response = match request.send().await {
                 Ok(response) => response,
                 Err(error)
                     if attempt < MAX_ATTEMPTS && (error.is_connect() || error.is_timeout()) =>
@@ -1892,6 +2626,16 @@ fn normalise_manager(record: &mut BTreeMap<String, Value>) {
     record.insert("manager".into(), manager);
 }
 
+/// Graph refuses `signInActivity`, the one attribute here that needs a
+/// premium licence, with its own code on a tenant that has none.
+fn premium_attribute_refusal(error: EntraError) -> EntraError {
+    if error.is_premium_licence_refusal() {
+        error.premium_licence("read sign-in activity")
+    } else {
+        error
+    }
+}
+
 fn attribute_permission(error: EntraError, properties: &[&str]) -> EntraError {
     if properties.contains(&"signInActivity") && error.is_sign_in_activity_role_refusal() {
         return error.sign_in_activity_role();
@@ -1946,7 +2690,9 @@ fn audit_refusal(error: EntraError, operation: &str) -> EntraError {
 /// The registration report refuses a missing scope, role or licence with
 /// 403, so the status decides, as for usage reports.
 fn registration_refusal(error: EntraError, operation: &str) -> EntraError {
-    if error.is_permission() || error.metadata().1 == 403 {
+    if error.is_premium_licence_refusal() {
+        error.premium_licence("read the MFA registration report")
+    } else if error.is_permission() || error.metadata().1 == 403 {
         error.scoped_access(
             "read the MFA registration report",
             "AuditLog.Read.All",
@@ -2853,6 +3599,86 @@ mod tests {
             error.metadata(),
             ("Authentication_RequestFromUnsupportedUserRole", 403)
         );
+    }
+
+    /// The body a tenant with no Entra ID P1 or P2 licence sent for the MFA
+    /// registration report and for `signInActivity`, ids replaced.
+    fn no_premium_licence() -> ResponseTemplate {
+        ResponseTemplate::new(403).set_body_json(json!({
+            "error": {
+                "code": "Authentication_RequestFromNonPremiumTenantOrB2CTenant",
+                "message": "Tenant is not a B2C tenant and doesn't have premium license",
+                "innerError": {
+                    "date": "2026-12-30T10:53:07",
+                    "request-id": "00000000-0000-4000-8000-0000000000a1",
+                    "client-request-id": "00000000-0000-4000-8000-0000000000a1"
+                }
+            }
+        }))
+    }
+
+    #[tokio::test]
+    async fn sign_in_activity_without_a_premium_licence_names_the_licence() {
+        let server = MockServer::start().await;
+        let object_id = "00000000-0000-4000-8000-000000000043";
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/users/{object_id}")))
+            .respond_with(no_premium_licence())
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .respond_with(no_premium_licence())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let graph = client(&server).await;
+        let one = graph
+            .get_user_attributes(object_id, &["id", "signInActivity"])
+            .await
+            .unwrap_err();
+        let all = graph
+            .list_user_records(&["id", "signInActivity"], false)
+            .await
+            .unwrap_err();
+        for error in [one, all] {
+            let text = error.to_string();
+            assert!(text.contains("read sign-in activity"), "{text}");
+            assert!(text.contains("P1 or P2 licence"), "{text}");
+            assert!(!text.contains("AuditLog.Read.All"), "{text}");
+            assert!(error.is_premium_licence_refusal() && !error.is_authorization_failure());
+            assert_eq!(
+                error.metadata(),
+                ("Authentication_RequestFromNonPremiumTenantOrB2CTenant", 403)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn registration_report_without_a_premium_licence_names_the_licence() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/v1.0/reports/authenticationMethods/userRegistrationDetails",
+            ))
+            .respond_with(no_premium_licence())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = client(&server)
+            .await
+            .registration_details(None)
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("read the MFA registration report"), "{text}");
+        assert!(text.contains("P1 or P2 licence"), "{text}");
+        assert!(!text.contains("Reports Reader"), "{text}");
+        // Not an authorization failure, so no caller offers another account.
+        assert!(!error.is_authorization_failure());
     }
 
     #[tokio::test]
@@ -3911,6 +4737,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleted_groups_are_listed_and_read_from_the_deleted_items() {
+        let server = MockServer::start().await;
+        let id = "00000000-0000-4000-8000-000000000031";
+        let deleted = json!({
+            "@odata.type": "#microsoft.graph.group",
+            "id": id,
+            "displayName": "Old Project",
+            "description": null,
+            "mail": null,
+            "mailEnabled": false,
+            "securityEnabled": false,
+            "groupTypes": [],
+            "onPremisesSyncEnabled": null,
+            "createdDateTime": "2026-12-01T09:00:00Z",
+            "deletedDateTime": "2026-12-30T11:33:04Z"
+        });
+        Mock::given(method("GET"))
+            .and(path("/v1.0/directory/deletedItems/microsoft.graph.group"))
+            .and(query_param("$top", "999"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "value": [deleted.clone()] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/directory/deletedItems/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(deleted))
+            .mount(&server)
+            .await;
+        let missing = "00000000-0000-4000-8000-000000000032";
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/directory/deletedItems/{missing}")))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "error": {"code": "Request_ResourceNotFound", "message": "not there"}
+            })))
+            .mount(&server)
+            .await;
+        let graph = client(&server).await;
+        let listed = graph.list_deleted_groups().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].deleted_date_time, "2026-12-30T11:33:04Z");
+        let record = crate::model::DeletedGroupRecord::from(listed[0].clone());
+        // Graph returns a deleted security group with `securityEnabled`
+        // false, as above, so the record claims no kind.
+        let shown = serde_json::to_value(&record).unwrap();
+        assert_eq!(shown["deletedDateTime"], "2026-12-30T11:33:04Z");
+        assert!(shown.get("kind").is_none(), "{shown}");
+        let found = graph.get_deleted_group(id.parse().unwrap()).await.unwrap();
+        assert_eq!(found.group.display_name, "Old Project");
+        let error = graph
+            .get_deleted_group(missing.parse().unwrap())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("entra group deleted"), "{error}");
+    }
+
+    #[tokio::test]
     async fn group_search_matches_name_mail_and_alias_prefixes() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -3992,7 +4877,7 @@ mod tests {
                 "/v1.0/reports/authenticationMethods/userRegistrationDetails",
             ))
             .respond_with(ResponseTemplate::new(403).set_body_json(json!({
-                "error": {"code": "Authentication_RequestFromNonPremiumTenantOrB2CTenant", "message": "no"}
+                "error": {"code": "Authentication_RequestFromUnsupportedUserRole", "message": "no"}
             })))
             .mount(&server)
             .await;
@@ -4004,7 +4889,7 @@ mod tests {
         assert!(error.is_authorization_failure(), "{error}");
         assert_eq!(
             error.metadata(),
-            ("Authentication_RequestFromNonPremiumTenantOrB2CTenant", 403)
+            ("Authentication_RequestFromUnsupportedUserRole", 403)
         );
         let message = error.to_string();
         assert!(message.contains("AuditLog.Read.All"), "{message}");
