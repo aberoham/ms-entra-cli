@@ -1,0 +1,13 @@
+PackageIdentifier: aberoham.entra
+PackageVersion: 0.10.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: entra-v0.10.0-x86_64-pc-windows-msvc\bin\entra.exe
+    PortableCommandAlias: entra
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/aberoham/ms-entra-cli/releases/download/v0.10.0/entra-v0.10.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: F89177BABBB47D04C2C87AC6BE352269CD50CAE4345DF163856155B3793CF4DC
+ManifestType: installer
+ManifestVersion: 1.10.0

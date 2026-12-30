@@ -1,111 +1,72 @@
 # entra
 
-**Look up managers, direct reports, reporting chains, group memberships and
-email aliases in Microsoft Entra ID (formerly Azure Active Directory) from the
-terminal, without opening the Microsoft Entra admin center or loading the
-Microsoft Graph PowerShell modules.**
+**A single-binary Rust CLI for Microsoft Entra ID (formerly Azure Active
+Directory) through Microsoft Graph: directory lookups, MFA and Conditional
+Access posture, audit logs, and opt-in routine administration — read-only by
+default.**
 
 [![Latest release](https://img.shields.io/github/v/release/aberoham/ms-entra-cli)](https://github.com/aberoham/ms-entra-cli/releases/latest)
 [![Continuous integration](https://img.shields.io/github/actions/workflow/status/aberoham/ms-entra-cli/ci.yml?branch=main&label=CI)](https://github.com/aberoham/ms-entra-cli/actions/workflows/ci.yml)
+[![Dependency audit](https://img.shields.io/github/actions/workflow/status/aberoham/ms-entra-cli/audit.yml?branch=main&label=audit)](https://github.com/aberoham/ms-entra-cli/actions/workflows/audit.yml)
 [![MIT licence](https://img.shields.io/github/license/aberoham/ms-entra-cli)](LICENSE)
 
-Install on macOS and Linux with `brew install aberoham/tap/entra`. Windows
-users can follow the [Windows](#windows) install instructions below. Setup
-requires your own app registration with administrator consent
+`entra` replaces slow Microsoft Graph PowerShell sessions and trips into the
+Microsoft Entra admin center with a fast, predictable terminal tool built for
+administrators, shell scripts and AI agents.
+
+Install on macOS and Linux with `brew install aberoham/tap/entra`, or download
+a release archive for macOS, Linux or Windows on the
+[releases page](https://github.com/aberoham/ms-entra-cli/releases). Setup
+uses your own Microsoft Entra app registration with administrator consent
 ([docs/auth.md](docs/auth.md)).
 
-It reads the directory, and with the permissions the setup script grants it
-can do nothing else. The commands that change something are the exceptions.
-Each kind needs a permission that no sign-in holds until you add it to the
-app registration and sign in with its flag, and `--no-write` refuses all of
-them:
+## Why `entra`?
 
-- `entra audit query create` submits a unified audit log query.
-- `entra group create`, `update`, `add-member`, `add-owner`,
-  `remove-member`, `remove-owner`, `delete` and `restore` change groups
-  managed in the cloud (`--groups-write`).
-- `entra user create`, `update`, `disable`, `enable`, `delete`, `restore`,
-  `invite`, `reset-password`, `revoke-sessions`, `set-manager`,
-  `remove-manager`, `add-licence` and `remove-licence` change people
-  (`--users-write`).
-- `entra role assign` and `remove` change who holds a directory role
-  (`--roles-write`), and `entra mfa remove-method` removes one of a person's
-  sign-in methods (`--sign-in-methods-write`).
-- `entra app create`, `update`, `add-secret`, `add-certificate`,
-  `add-owner`, `add-permission`, `delete`, `restore`, `create-principal`,
-  `enable`, `disable` and `require-assignment`, with their `remove-`
-  counterparts, change app registrations and enterprise applications
-  (`--apps-write`). `entra app grant`, `revoke`, `grant-role`,
-  `revoke-role`, `assign` and `unassign` give and take consent and
-  assignments (`--apps-consent`).
+- **One native binary, no runtime overhead.** Written in Rust with handwritten
+  Microsoft Graph REST requests over `reqwest`. No PowerShell modules, no .NET
+  or Node runtime, statically linked on Linux, Developer ID signed and
+  notarized on macOS, standalone `.exe` on Windows.
+- **Read-only by default, with isolated permissions.** Reading another
+  person's manager needs delegated `User.Read.All`. Instead of widening chat
+  or mail tools, `entra` keeps that grant on its own app registration. The
+  setup script refuses to consent without explicit user or group assignment
+  unless `ALLOW_ALL_TENANT_USERS=1` is set deliberately.
+- **Explicit, guarded directory writes.** Commands that change the directory
+  live behind separate opt-in sign-in flags (`--groups-write`,
+  `--users-write`, `--roles-write`, `--sign-in-methods-write`, `--apps-write`,
+  `--apps-consent`; `--scope` does not take their permissions). Each
+  existing target is read first, synchronised objects are refused where the
+  directory masters them on-premises (as are self-lockout risks), changes
+  preview with `--dry-run`, interactive runs ask for confirmation, one
+  non-retried request is sent, and `--no-write` blocks every write before
+  sign-in.
+- **Built for automation and AI agents.** Uniform `--json`, `--results-only`,
+  `--plain` (tab-separated values), `--select`, streaming `--jsonl`,
+  `--no-input`, `--no-write`, prompt-injection boundary markers via
+  `--wrap-untrusted` (in results and JSON errors), and a ready-to-use
+  [SKILL.md](https://github.com/aberoham/ms-entra-cli/blob/main/SKILL.md) for
+  Claude Code, Codex, Antigravity and other skill-aware agents.
+- **Hardware-isolated Microsoft 365 audit queries.** `entra audit` uses a
+  separate app registration with per-user consent and keeps its refresh token
+  in the macOS data protection keychain behind Touch ID
+  (`biometryCurrentSet`, with no password fallback).
 
-Each of them reads what it is about to change, shows what it will do, asks
-for confirmation and sends one request that is never repeated; `--dry-run`
-sends nothing. Where a human-resources system or on-premises Active
-Directory feeds the directory, change people there: `entra` refuses
-accounts and groups synchronised from on-premises.
+## Capabilities at a glance
 
-## What it finds
+### Directory lookups and reporting lines
 
-- People whose manager's account is disabled ("orphaned users"), with the
-  next enabled manager above as a suggested replacement:
-  `entra user disabled-manager`
-- The whole directory with managers as JSON for scripts:
-  `entra user list --manager --json`
-- A person's manager: `entra user manager jane.doe@example.com`
-- A person's management line upwards: `entra user chain jane.doe@example.com`
-- A manager's direct reports: `entra user reports jane.doe@example.com`
-- Every email alias on a mailbox, with the primary address marked:
-  `entra user get shared-inbox@example.com`
-- Many people at once, one JSON line each with the record or the error:
-  `entra user get --jsonl --stdin < addresses.txt`
-- Direct and nested group memberships: `entra user groups jane.doe@example.com`
-- A distribution list or other group, its addresses, members and owners:
-  `entra group get sales-team@example.com`, `entra group members sales-team@example.com`
-- Cloud groups that may be candidates for pruning, because they have no owner,
-  no member, or only disabled ones: `entra group list --source cloud --flagged`
-- Prune one, after `entra auth refresh --groups-write`:
-  `entra group remove-member <id> alex@example.com --dry-run`, then without
-  `--dry-run`; `entra group delete <id>`
-- Give an ownerless group an owner, or undo a delete:
-  `entra group add-owner <id> alex@example.com`; `entra group deleted`, then
-  `entra group restore <id>`
-- Create a group, or rename one:
-  `entra group create --name "Project Falcon" --owner alex@example.com`
-- A leaver, after `entra auth refresh --users-write`:
-  `entra user disable alex@example.com`, then
-  `entra user revoke-sessions alex@example.com`
-- A new starter, a forgotten password, a guest:
-  `entra user create --upn alex@example.com --display-name "Alex Example"`,
-  `entra user reset-password alex@example.com`,
-  `entra user invite alex@partner.example`
-- Who holds which directory role: `entra role assignments`, and
-  `entra role assignments "Global Administrator"`
-- What one person can sign in with, and a lost phone removed:
-  `entra mfa methods alex@example.com`, `entra mfa remove-method`
-- Client secrets and certificates about to expire, and what applications
-  were consented to: `entra app credentials --within 30`, `entra app grants`
-- One application in full, and a secret rotated: `entra app get <app>`,
-  `entra app add-secret <app> --days 90`, `entra app remove-secret`
-- Devices that have gone quiet: `entra device list --stale-days 90`
-- Who changed what in the directory: `entra log audit --days 7`
-- Guests who never accepted, and deleted people who can still be restored:
-  `entra user guests --pending`, `entra user deleted`
-- Every user who holds a licence, by stock-keeping unit (SKU) name or ID:
-  `entra licences holders --sku SPE_E5`
-- Microsoft 365 Copilot use per person or per company:
-  `entra reports copilot-usage --by-company`
-- Who has not registered a multifactor authentication (MFA) method in Entra
-  ID, which domains are federated and whether Entra ID accepts their MFA, and
-  which Conditional Access policies include MFA in their grant controls:
-  `entra mfa registration --not-registered`, `entra domains federation`,
-  `entra policy conditional-access --requires-mfa`
-- Which users with no MFA method registered may be able to sign in without
-  MFA, and why, joining all three:
-  `entra mfa coverage --gaps-only`
-- Microsoft 365 unified audit log queries and records (signed macOS release,
-  behind Touch ID): `entra audit query create --days 7 --preset ediscovery`,
-  `entra audit records <query-id>`
+- **People, aliases and attributes:** `entra user get <upn|email|id|name>`
+  prints the full summary, separating mailbox aliases (`proxyAddresses`) from
+  other addresses (`otherMails`) and marking the primary SMTP address. Add
+  `--all` or `--group <name>` for unmapped Graph JSON, `--sign-in-activity`
+  for last sign-in timestamps and ages, or `--jsonl --stdin < addresses.txt` for
+  batch lookups.
+- **Reporting lines:** `entra user manager`, `entra user reports`,
+  `entra user chain [--depth N]`, and `entra user list --manager --json` for a
+  full directory export with managers attached.
+- **Orphaned reporting lines:** `entra user disabled-manager` lists active
+  people whose manager's account is disabled, grouped by manager, together with
+  the next enabled manager up the chain as a suggested replacement:
 
 ```text
 NAME          SIGN-IN NAME           ENABLED  DEPARTMENT   MANAGER     MANAGER SIGN-IN NAME  NEXT ENABLED MANAGER  NEXT ENABLED SIGN-IN NAME
@@ -114,109 +75,161 @@ Alice Carter  alice@example.com      yes      Engineering  Sam Taylor  sam@examp
 Ben Ortiz     ben.ortiz@example.com  yes      Engineering  Sam Taylor  sam@example.com       Dana Lee              dana@example.com
 ```
 
-## Platforms
+- **Groups and pruning candidates:** `entra user groups`, `entra group get`,
+  `entra group members`, `entra group owners`, `entra group search`,
+  `entra group list --source cloud --flagged` (flags cloud groups with no
+  owner, no member, or only disabled owners/members), and `entra group deleted`.
+- **Onboarding and offboarding lists:** `entra user search`,
+  `entra user guests --pending`, and `entra user deleted`.
 
-Release builds cover macOS (Apple silicon and Intel, Developer ID signed and
-notarized), Linux (x86-64 and Arm64, statically linked) and Windows (x86-64).
-Every pull request that changes more than documentation runs the continuous
-integration (CI) test suite on Linux, macOS and Windows. Every archive is smoke-tested before a release is published, except that the Apple silicon one is run on Apple silicon without the release waiting for it. The Windows binary
-is not code-signed. The maintainer uses macOS, so Windows is tested only by
-CI; Windows reports are welcome as
-[issues](https://github.com/aberoham/ms-entra-cli/issues).
+### Security posture, MFA and directory audit
 
-## Why it exists
+- **MFA registration and coverage:**
+  `entra mfa registration --not-registered` checks the authentication methods
+  registration report; `entra domains list` and `entra domains federation`
+  inspect `federatedIdpMfaBehavior`; `entra policy conditional-access` and
+  `entra policy security-defaults` summarise sign-in policy; and
+  `entra mfa coverage --gaps-only` joins all three per enabled user (resolving
+  group and role targets) without claiming to replace What If evaluation.
+- **Per-user sign-in methods:** `entra mfa methods <user>` (no P1/P2 licence
+  required).
+- **Directory roles:** `entra role list [--all]` and
+  `entra role assignments [ROLE] [--user USER]`.
+- **Applications and expiring credentials:** `entra app list`,
+  `entra app get <app>`, `entra app credentials --within 30`,
+  `entra app grants`, `entra app assignments <app>`, and `entra app deleted`.
+- **Devices and directory audit log:** `entra device list --stale-days 90` and
+  `entra log audit --days 7`.
 
-Reading another person's **manager** through Microsoft Graph needs the
-delegated `User.Read.All` permission. It covers the whole directory and needs
-administrator consent. Chat and mail tools usually hold only
-`User.ReadBasic.All`, which stops at name, address and sign-in name.
+### Licences, Copilot reports and unified audit logs
 
-Rather than widen the permissions of a chat client or a mail client, `entra`
-holds the broad grant on a small tool that is read-only unless you add a write
-permission to its registration. It can be reviewed, assigned and revoked on
-its own.
+- **Tenant licences:** `entra licences list` and
+  `entra licences holders --sku SPE_E5 [--by-company]`.
+- **Microsoft 365 Copilot reports:** `entra reports copilot-usage [--by-company]`,
+  `entra reports copilot-summary`, `entra reports copilot-trend`, and
+  `entra reports settings`.
+- **Microsoft 365 unified audit log** (signed macOS release build, Touch ID
+  protected):
+  `entra audit query create --days 7 --preset ediscovery`,
+  `entra audit query list`, `entra audit query get <query-id> --wait`, and
+  `entra audit records <query-id> [--jsonl | --count-by operation|user|record-type]`.
 
-## Install
+### Opt-in directory administration
 
-### macOS and Linux (Homebrew)
+Every directory write is off by default and requires its own sign-in flag.
+Where on-premises Active Directory feeds Entra ID, `entra` refuses
+synchronised groups and synchronised user mutations (`update`, `disable`,
+`enable`, `delete`, `reset-password`, `set-manager`, `remove-manager`) with
+`NotWritable` so changes stay at the source of truth; session revocation and
+licence assignments still work on synchronised users. Where an HR system feeds
+Entra ID, change people there rather than in Entra.
+
+| Area | Commands | Sign-in flag |
+|---|---|---|
+| Cloud groups | `group create`, `update`, `add-member`, `add-owner`, `remove-member`, `remove-owner`, `delete`, `restore` | `--groups-write` |
+| People | `user create`, `update`, `disable`, `enable`, `delete`, `restore`, `invite`, `reset-password`, `revoke-sessions`, `set-manager`, `remove-manager`, `add-licence`, `remove-licence` | `--users-write` |
+| Directory roles | `role assign`, `remove` | `--roles-write` |
+| Sign-in methods | `mfa remove-method` | `--sign-in-methods-write` |
+| Applications | `app create`, `update`, `add-secret`, `remove-secret`, `add-certificate`, `remove-certificate`, `add-owner`, `remove-owner`, `delete`, `restore`, `create-principal`, `enable`, `disable`, `require-assignment`, `add-permission`, `remove-permission` | `--apps-write` |
+| Consent and assignment | `app grant`, `revoke`, `grant-role`, `revoke-role`, `assign`, `unassign` | `--apps-consent` |
+
+Each write command previews what it will change (`--dry-run` stops before
+sending), prompts for confirmation (asking for the group ID on `group delete`,
+the sign-in name on `user delete`, the role name on `role assign`, the
+application ID on `app delete`, `app grant` and `app grant-role`, and `yes`
+elsewhere, or `--yes` for non-interactive runs), sends one HTTP request
+without automatic retries, settles lost responses by reading back when safe,
+and never switches accounts silently.
+
+## Quick start
+
+### 1. Install
+
+#### macOS and Linux (Homebrew)
 
 ```bash
 brew install aberoham/tap/entra
 ```
 
-From `v0.1.1`, the macOS binaries are signed with a Developer ID
-(`TeamIdentifier=2VLHJGU477`, identifier `com.aberoham.entra`). Keychain access
-granted once therefore carries over to later releases. Upgrading from `v0.1.0`
-or earlier asks one more time; choose **Always Allow**. See
-[troubleshooting](docs/troubleshooting.md#macos-keychain-prompts-after-every-upgrade).
+From `v0.1.1`, the macOS binaries are Developer ID signed
+(`TeamIdentifier=2VLHJGU477`, identifier `com.aberoham.entra`), and from
+`v0.7.0` ship inside a notarized `Entra.app` bundle, so Keychain **Always
+Allow** grants carry over across upgrades. Upgrading from `v0.1.0` or earlier
+asks once more; choose **Always Allow**. See
+[docs/troubleshooting.md](docs/troubleshooting.md#macos-keychain-prompts-after-every-upgrade).
 
-### Windows
+#### Windows
+
+Install via [Scoop](https://scoop.sh/) from the manifest in this repository:
+
+```powershell
+scoop install https://raw.githubusercontent.com/aberoham/ms-entra-cli/main/contrib/scoop/entra.json
+```
+
+(Winget manifests ready for submission to `microsoft/winget-pkgs` are also
+included under
+[contrib/winget/](https://github.com/aberoham/ms-entra-cli/tree/main/contrib/winget).)
+
+Or install manually from the release archive:
 
 1. Download `entra-<version>-x86_64-pc-windows-msvc.zip` and
    `checksums-sha256.txt` from the
    [latest release](https://github.com/aberoham/ms-entra-cli/releases/latest).
-2. Check the download against the published checksum. In PowerShell:
+2. Verify the SHA-256 checksum in PowerShell:
 
    ```powershell
    (Get-FileHash .\entra-<version>-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()
    Select-String x86_64-pc-windows-msvc .\checksums-sha256.txt
    ```
 
-   The two hashes must be identical.
-3. Extract the archive. It holds one folder,
-   `entra-<version>-x86_64-pc-windows-msvc`; copy `bin\entra.exe` from inside
-   it to a folder on your `PATH`.
+3. Extract the archive and copy `bin\entra.exe` from inside
+   `entra-<version>-x86_64-pc-windows-msvc` to a folder on your `PATH`.
 4. Run `entra --help`.
 
-The Windows binary is not code-signed. Microsoft Defender SmartScreen may warn
-on the first run. Select **More info**, then **Run anyway**, once you have
-checked the hash.
+The Windows binary is not code-signed, so Microsoft Defender SmartScreen may
+warn on first run. Select **More info**, then **Run anyway**, once you have
+verified the hash.
 
-### Other platforms, or from source
+#### Release archives, provenance attestation and building from source
 
-Release archives for macOS (Apple silicon and Intel), Linux (x86-64 and Arm64,
-statically linked) and Windows are on the
-[releases page](https://github.com/aberoham/ms-entra-cli/releases). Each
-Unix archive contains `bin/entra` and the documentation under
-`share/doc/entra/` (Windows archives contain `bin/entra.exe`). On macOS,
-`bin/entra` is a relative link into `Entra.app` in the same archive, so keep
-them together; see [docs/macos-signing.md](docs/macos-signing.md).
-From `v0.1.1`, the macOS binaries are Developer ID signed and notarized by
-Apple. Gatekeeper accepts a browser-downloaded copy after an online check the
-first time it runs. Check the archive against `checksums-sha256.txt` as usual.
+Archives for macOS (Apple silicon and Intel), Linux (x86-64 and Arm64,
+statically linked musl binaries) and Windows are published on the
+[releases page](https://github.com/aberoham/ms-entra-cli/releases). On macOS,
+`bin/entra` is a relative symbolic link into `Entra.app` in the same archive,
+so keep them together ([docs/macos-signing.md](docs/macos-signing.md)).
 
-From `v0.2.0`, every release archive also carries a build provenance
-attestation, which proves it was built by this repository's release workflow
-from the tagged commit. With the GitHub command-line interface (CLI):
+From `v0.2.0`, every release archive carries a GitHub build provenance
+attestation verifiable with the GitHub CLI:
 
 ```bash
 gh attestation verify entra-<version>-<target>.tar.gz --repo aberoham/ms-entra-cli
 ```
 
-To build from source you need Rust 1.100 or later. Under rustup, `rust-toolchain.toml` selects the release CI uses:
+To build from source, install Rust 1.100 or later (under `rustup`,
+`rust-toolchain.toml` selects the exact CI toolchain):
 
 ```bash
 cargo build --release --locked
 ./target/release/entra --help
 ```
 
-`cargo build` produces an ad-hoc-signed binary, whose identity changes with
-every build. On macOS, `./contrib/install.sh` runs the tests, builds, signs the
-binary with your own stable local certificate, and installs it as
-`~/.local/bin/entra`. That stops the Keychain from asking again after every
-rebuild. A source build and a Homebrew release have different identities, so
-switching between them asks once; see
-[troubleshooting](docs/troubleshooting.md#macos-keychain-prompts-after-every-upgrade).
+`Cargo.toml` also includes `[package.metadata.binstall]` for `cargo-binstall`
+on Linux and Windows (`cargo binstall --git https://github.com/aberoham/ms-entra-cli ms-entra-cli`);
+macOS users should install via Homebrew so `Entra.app` and its signing bundle
+stay intact.
 
-## Set up
+On macOS, `./contrib/install.sh` runs the tests, builds, signs with a local
+code-signing certificate (`entra-cli-signer`) so keychain prompts survive
+rebuilds better than ad-hoc signatures, and installs to `~/.local/bin/entra`.
+Do not re-sign an official Homebrew or GitHub release binary: doing so removes
+its Developer ID signature and entitlements.
 
-`entra` does not ship with an app registration. You create one in your own
-Microsoft Entra ID directory, grant it admin consent, then sign in with its
-IDs. [docs/auth.md](docs/auth.md) walks through every step, both with the
-included script and in the Microsoft Entra admin center.
+### 2. Create an app registration
 
-With the [Azure command-line interface](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
-and a role that can grant admin consent, the script does it in one pass:
+`entra` does not ship with a shared multi-tenant app registration. You create
+one in your own directory and grant administrator consent. With the
+[Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
+and a role that can register apps and grant consent:
 
 ```bash
 export TENANT_ID=<tenant-id>
@@ -224,12 +237,17 @@ az login --tenant "$TENANT_ID"
 ASSIGN_USERS="you@example.com" ./contrib/create-entra-app.sh
 ```
 
-The script **refuses to run without a user or group assignment** unless you
-set `ALLOW_ALL_TENANT_USERS=1` deliberately. Admin consent applies to the whole
-organisation, so an app that holds `User.Read.All` with nobody assigned is a
-directory-wide read that any user in the tenant can use.
+The setup script **refuses to run without `ASSIGN_USERS` or `GROUP_OBJECT_ID`**
+unless updating an existing registration that already requires assignment or
+`ALLOW_ALL_TENANT_USERS=1` is set deliberately, and grants none of the write
+permissions unless `SCOPES` names them. For manual setup in the Microsoft
+Entra admin center, or for the separate `--audit` registration, see
+[docs/auth.md](docs/auth.md).
 
-Then sign in with the application (client) ID the script prints:
+### 3. Sign in and run
+
+Sign in with the application (client) ID printed by the script (reused from
+config on subsequent logins):
 
 ```bash
 entra auth login --browser --directory \
@@ -238,101 +256,107 @@ entra auth login --browser --directory \
 entra user get you@example.com
 ```
 
-`--directory` requests `User.Read.All` and `AuditLog.Read.All`. Both need
-administrator consent. Sign-in activity (`--sign-in-activity`) also needs a
-Microsoft Entra ID P1 or P2 licence and a supported role, such as Reports
-Reader, on the signed-in account. `user groups` and the `group` commands need
-`GroupMember.Read.All`, which `--groups` requests; it also needs administrator consent. `licences list`
-and a licence name in `licences holders --sku` need
-`LicenseAssignment.Read.All`, which `--licences` requests, and a role such as
-Directory Readers on the signed-in account; a SKU id needs only
-`User.Read.All`. The `reports copilot-*` commands need `Reports.Read.All`
-(`copilot-usage` also needs `User.Read.All` to match people to the directory),
-and `reports settings` needs `ReportSettings.Read.All`. `--reports` requests
-all three. Each also needs a role such as Reports Reader on the signed-in
-account. `mfa registration` needs `AuditLog.Read.All` from `--directory`, a
-role such as Reports Reader and a P1 or P2 licence. The `domains` commands
-need `Domain.Read.All` and `Domain-InternalFederation.Read.All`, which
-`--domains` requests, and the `policy` commands need `Policy.Read.All`, which
-`--policies` requests; each needs a role such as Security Reader or Global
-Reader.
+Add scope flags to `entra auth login` or `entra auth refresh` as needed:
 
-When `--account` is omitted, the `user` and `group` commands that read try
-the default signed-in account first. If Graph returns a typed permission or role refusal,
-`entra` tries the other stored accounts that are signed in to the same
-directory, in a fixed order, and reports the switch on standard error. An
-account in another directory is never tried, because it would answer about
-different people. Network failures and ordinary lookup errors never cause a
-change of identity. `licences`, `reports`, `mfa`, `domains`, `policy`,
-`role`, `app`, `device`, `log` and `audit` commands, and `user get --jsonl`,
-`user deleted` and `user guests`, use one account and do not switch. A
-command that changes the directory uses one account too, refuses when the
-default account is no longer signed in, and takes `--account` only as the
-account's name exactly as `entra auth list` shows it.
-An explicit `--account` is strict:
+| Flag | Adds | Used for |
+|---|---|---|
+| *(none on `auth login`)* | `User.Read`, `User.ReadBasic.All`, `offline_access` | `whoami`, `user search`, basic `user get` (flagless `auth refresh` keeps stored scopes) |
+| `--directory` | `User.Read.All`, `AuditLog.Read.All` | Managers, chains, full `user get`, `user list`, `log audit`, `mfa registration` |
+| `--groups` | `GroupMember.Read.All` (+ `User.Read.All`) | `user groups`, `group get/members/owners/search/list/deleted` |
+| `--lifecycle` | `User-LifeCycleInfo.Read.All` (+ `User.Read.All`) | `employeeLeaveDateTime` in `--all` / `--group organisation` |
+| `--licences` | `LicenseAssignment.Read.All` (+ `User.Read.All`) | `licences list`, SKU names in `licences holders` |
+| `--reports` | `Reports.Read.All`, `ReportSettings.Read.All` (+ `User.Read.All`) | `reports copilot-*`, `reports settings` |
+| `--domains` | `Domain.Read.All`, `Domain-InternalFederation.Read.All` | `domains list`, `domains federation` |
+| `--policies` | `Policy.Read.All` | `policy conditional-access`, `policy security-defaults` |
+| `--roles` | `RoleManagement.Read.Directory` (+ `User.Read.All`) | `role list`, `role assignments` |
+| `--sign-in-methods` | `UserAuthenticationMethod.Read.All` (+ `User.Read.All`) | `mfa methods` |
+| `--apps` | `Application.Read.All`, `DelegatedPermissionGrant.Read.All` | `app list`, `get`, `credentials`, `grants`, `assignments`, `deleted` |
+| `--devices` | `Device.Read.All` | `device list` |
+
+Without `--account`, read-only `user` and `group` commands (except
+`user get --jsonl`, `user deleted` and `user guests`) try the default account
+first and fall back to other stored accounts in the **same directory** on
+typed permission or role refusals. All other commands, and every command that
+changes the directory, run strictly under one account (`--account` or the
+default) with no fallback.
+
+## Using with scripts and AI agents
+
+`entra` ships a skill at `.agents/skills/entra-cli/SKILL.md` (mirrored at
+[SKILL.md](https://github.com/aberoham/ms-entra-cli/blob/main/SKILL.md))
+following the Agent Skills format for Claude Code, Codex, Antigravity (`agy`)
+and similar terminal agents:
 
 ```bash
-entra --account alex.smith@login.example.test user get someone@example.com
+npx skills add aberoham/ms-entra-cli
 ```
 
-The audit commands, `entra audit query create`, `list` and `get`, and
-`entra audit records`, query the Microsoft 365 unified audit log, for example for who opened an eDiscovery case
-or requested an export. They need a second sign-in,
-`entra auth login --audit`, through its own app registration with
-`AuditLogsQuery.Read.All`. That permission reads audit records from every
-service, so it never reaches the everyday sign-in, and the macOS release keeps
-its refresh token behind Touch ID, asking for a fingerprint once per audit
-command. See [docs/auth.md](docs/auth.md#the-audit-sign-in) and
-[docs/command-reference.md](docs/command-reference.md#audit-log-queries).
+Recommended flags for automated read-only lookups fed to an LLM:
+
+```bash
+entra --no-write --no-input --json --wrap-untrusted user get jane.doe@example.com
+```
+
+- `--no-write` refuses `audit query create` and every directory-changing
+  command before account lookup or network activity.
+- `--no-input` prevents interactive login prompts, Touch ID prompts, and write
+  confirmations without `--yes` or `--dry-run`.
+- `--wrap-untrusted` wraps directory-controlled free text (such as display
+  names, job titles and audit record data) in
+  `[UNTRUSTED:<id>]...[/UNTRUSTED:<id>]` markers in both typed JSON results
+  and JSON error messages. Outside audit output, addresses and object IDs are
+  left unmarked so follow-up commands can use them (`audit records` also wraps
+  `objectId` and `userPrincipalName`).
+- **Two addresses, one person:** Sign-in name (`userPrincipalName`) and email
+  (`mail` / `proxyAddresses`) often differ; `entra` resolves address-shaped
+  keys across all three automatically. Bare names match display names and
+  surnames in tables with a `WARNING:`, require an exact display name or
+  surname under `--json` or `--plain` (`InexactNameMatch` otherwise), and set
+  aside matching administrator twin accounts (such as `"Alex Smith Admin"`
+  beside `"Alex Smith"`) when up to 25 people match.
+
+## Platforms and verification
+
+| Platform | Distribution | Credential store |
+|---|---|---|
+| macOS (Apple silicon & Intel) | Signed & notarized `Entra.app` bundle + `bin/entra` symlink (Homebrew & `.tar.gz`) | Login Keychain (`entra — <account>`); Data Protection Keychain behind Touch ID for `--audit` |
+| Linux (x86-64 & Arm64) | Static musl binary (Homebrew & `.tar.gz`) | Kernel key-retention service (`keyutils`, in-memory only; cleared on reboot or keyring expiry) |
+| Windows (x86-64) | Standalone `.exe` (`.zip`, unsigned) | Credential Manager, chunked across 2560-byte entries with cross-process locking (`%LOCALAPPDATA%\entra\credentials.lock`) |
+
+CI checks formatting, `clippy -D warnings`, ShellCheck and signing-script tests
+on Linux, runs the full offline test suite and release builds across Linux,
+macOS and Windows, and runs weekly `cargo deny` dependency audits. Because the
+maintainer uses macOS, Windows is verified by CI; Windows and Linux bug
+reports are welcome as
+[issues](https://github.com/aberoham/ms-entra-cli/issues), and setup,
+permission or platform questions can use
+[GitHub Discussions](https://github.com/aberoham/ms-entra-cli/discussions).
 
 ## Documentation
 
-- [docs/auth.md](docs/auth.md): app registration, permissions, admin consent, sign-in, token storage
-- [docs/command-reference.md](docs/command-reference.md): commands, the permission each needs, flags
-- [docs/troubleshooting.md](docs/troubleshooting.md): error, cause and fix
-- [docs/macos-signing.md](docs/macos-signing.md): macOS release app bundle, signing, notarization and verification builds
+- [docs/auth.md](docs/auth.md): app registration, delegated permissions, admin consent, token storage and `--audit`
+- [docs/command-reference.md](docs/command-reference.md): full command surface, permissions, output formats and flags
+- [docs/troubleshooting.md](docs/troubleshooting.md): error codes, causes and fixes
+- [docs/macos-signing.md](docs/macos-signing.md): macOS `Entra.app` bundle, Developer ID signing, notarization and verification builds
+- [SKILL.md](https://github.com/aberoham/ms-entra-cli/blob/main/SKILL.md): agent skill instructions for AI coding assistants (in the repository)
+- [CHANGELOG.md](https://github.com/aberoham/ms-entra-cli/blob/main/CHANGELOG.md): release history (in the repository)
 
-## Two addresses, one person
+## Implementation and contributing
 
-A person's sign-in name and email address often differ: one person signs in
-as `alex.smith@login.example.test` and receives mail at
-`alex.smith@example.test`. Either works. Where Graph reads reliably only by
-object ID, `entra` resolves an address-shaped key over `mail`,
-`userPrincipalName` and `proxyAddresses`, and uses the object ID internally.
-A bare name such as `entra user get Smith` also works when one person's
-display name or surname starts with it, or when the rule below chooses one. Table output opens with a
-warning naming that person; `--json` and `--plain` accept only an exact name.
-When several people match, an administrator account named after another
-match ("Alex Smith Admin" beside "Alex Smith") is set aside unless its surname
-is Admin, then the one person left, or a single exact display name among those left,
-is chosen, provided no more than 25 people matched; otherwise the command
-refuses with a list of candidates.
+Command Graph requests pass through `GraphClient` in `src/graph.rs` with HTTP
+redirects disabled, encoded path segments, bounded response sizes and page
+counts, and typed error classification (sign-in's `/me` profile lookup in
+`src/auth.rs` uses its own client). A source audit test (`tests/write_paths.rs`
+in the repository) verifies that no module outside `src/graph.rs` and
+`src/auth.rs` holds an HTTP client or sends mutating requests, and all
+automated tests run completely offline using `wiremock`, `assert_cmd`,
+`proptest` and in-memory credential stores.
 
-`entra user get` prints the full alias list and marks the primary. That is how
-to settle whether two addresses are one mailbox or two.
-
-For a focused last-sign-in view, with Graph's raw timestamps, the exact age in
-seconds and a readable age:
-
-```bash
-entra user get someone@example.com --sign-in-activity
-```
-
-## Implementation
-
-The tool sends handwritten Microsoft Graph Representational State Transfer
-(REST) calls with `reqwest`: reads share one client, each change to the
-directory and the one audit query `POST` are sent once through a client of
-their own, and sign-in has another. Transport, retries, pagination,
-URL construction and error classification sit in one module, without a generated software development kit
-for a tool with few endpoints. Stable summary output is typed; `--all`
-records stay as unmapped JSON, so directory attributes added later are not
-silently dropped.
-
-Every request passes through the same client. Redirects are disabled so the
-bearer token is never forwarded, response sizes and page counts are bounded,
-user-controlled path segments are encoded, and HTTP mocks exercise the Graph
-behaviour the commands rely on.
+Contributions are welcome — see
+[CONTRIBUTING.md](https://github.com/aberoham/ms-entra-cli/blob/main/CONTRIBUTING.md)
+for the local toolchain, verification checks and write-path design rules, and
+[SECURITY.md](https://github.com/aberoham/ms-entra-cli/blob/main/SECURITY.md)
+for reporting vulnerabilities privately.
 
 ## Licence
 

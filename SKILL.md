@@ -1,6 +1,6 @@
 ---
 name: entra-cli
-description: Look up people, groups and tenant data in Microsoft Entra ID (Azure Active Directory) from the terminal via the `entra` command-line interface (CLI), including a person's manager, their direct reports, the management chain above them, extended record details including every email alias, group memberships, distribution lists and group members or owners, people whose manager's account is disabled, licence holders, directory roles and who holds them, a person's sign-in methods, app registrations with expiring secrets and consent grants, stale devices, the directory audit log, Microsoft 365 Copilot usage reports and Microsoft 365 unified audit log queries; and, where the sign-in was given a write permission, common administrator changes to groups, people, roles and sign-in methods. Use whenever a task needs a reporting line, a manager check, a sweep for people left under a disabled manager, resolving which of someone's two addresses is which, confirming whether two addresses are one mailbox or two, group membership or group lookup, licence assignment, Copilot usage or unified audit log queries.
+description: Look up people, groups and tenant data in Microsoft Entra ID (Azure Active Directory) from the terminal via the `entra` command-line interface (CLI), including a person's manager, their direct reports, the management chain above them, extended record details including every email alias, group memberships, distribution lists and group members or owners, people whose manager's account is disabled, licence holders, directory roles and who holds them, a person's sign-in methods, app registrations with expiring secrets and consent grants, stale devices, the directory audit log, Microsoft 365 Copilot usage reports and Microsoft 365 unified audit log queries; and, where the sign-in was given a write permission, common administrator changes to groups, people, roles, sign-in methods and applications. Use whenever a task needs a reporting line, a manager check, a sweep for people left under a disabled manager, resolving which of someone's two addresses is which, confirming whether two addresses are one mailbox or two, group membership or group lookup, licence assignment, Copilot usage or unified audit log queries.
 homepage: https://github.com/aberoham/ms-entra-cli
 ---
 
@@ -13,12 +13,13 @@ It reads the directory, and most commands do nothing else. Some commands
 create or change something in the tenant, and `--no-write` refuses all of
 them: `entra audit query create`, and the commands marked CHANGE below,
 which change groups, people, directory roles, sign-in methods and
-applications. Each kind works only for a sign-in made with its own flag
+applications. Each kind is gated by its own permission — requested by its sign-in flag
 (`--groups-write`, `--users-write`, `--roles-write`,
-`--sign-in-methods-write`, `--apps-write`, `--apps-consent`). Pass
-`--no-write` whenever you were asked only to look something up. Where a
-human-resources system or on-premises Active Directory feeds the directory,
-a manager or an attribute is changed there, not here.
+`--sign-in-methods-write`, `--apps-write`, `--apps-consent`) or an overlapping
+`--scope` — and `--no-write` refuses all of them. Pass `--no-write` whenever
+you were asked only to look something up. Where a human-resources system or
+on-premises Active Directory feeds the directory, a manager or an attribute is
+changed there, not here.
 
 ## Why it exists
 
@@ -62,8 +63,9 @@ entra auth login --browser --directory \
   --tenant-id <tenant-id>
 ```
 
-- `--client-id` (or `ENTRA_CLIENT_ID`) is **required; `entra` has no default
-  registration.** Use the application
+- `--client-id` (or `ENTRA_CLIENT_ID`) is **required on first sign-in when no
+  saved registration is available; `entra` has no default registration.** Use
+  the application
   (client) ID of the registration, not the enterprise application's object ID.
   A client ID borrowed from another Graph tool signs in and then fails every
   manager lookup, because that registration was not consented for directory
@@ -147,7 +149,7 @@ entra group list [--kind KIND] [--source cloud|on-premises] [--flagged]
                                       Every group with owner and direct-member
                                       counts and pruning findings; two reads
                                       per cloud group, so narrow a large
-                                      directory with --kind and --source
+                                      directory with `--kind`
 entra group deleted                   groups deleted in the last 30 days,
                                       which 'group restore' can bring back
 entra group create --name NAME [--description TEXT] [--m365] [--owner USER]
@@ -189,7 +191,9 @@ entra user invite <email> [--display-name TEXT] [--no-email]
                                       the person who asked and do not keep
                                       it in notes, logs or later messages.
                                       Accounts synchronised from on-premises
-                                      are refused
+                                      are refused for `update`, `disable`,
+                                      `enable`, `delete`, `reset-password`,
+                                      `set-manager` and `remove-manager`
 entra user list                       Everyone in the directory
 entra user list --all --manager --json
                                       Every record and its manager, for scripts
@@ -249,7 +253,8 @@ entra app get <app-id>                One application in full: redirect
                                       held, enterprise application
 entra app deleted                     Deleted registrations and enterprise
                                       applications, with the id to restore
-entra app create|update|delete|restore|add-secret|remove-secret|
+entra app create --name NAME [options] [--yes] [--dry-run]
+entra app update|delete|restore|add-secret|remove-secret|
   add-certificate|remove-certificate|add-owner|remove-owner|
   add-permission|remove-permission|create-principal|enable|disable|
   require-assignment <app> ... [--yes] [--dry-run]
@@ -435,11 +440,12 @@ dates.
 
 ## Reading the errors
 
-- `Authorization_RequestDenied` means the token lacks the scope, not that the
-  person is missing. The tool rewrites it to name the relevant `User.Read.All`,
-  `AuditLog.Read.All` or `GroupMember.Read.All` permission. From `licences`, it
-  can also mean the signed-in account lacks a role such as Directory Readers;
-  the message names both.
+- `Authorization_RequestDenied` means the token lacks the scope — or, if the
+  message says `"the sign-in already holds delegated ..."`, that the account
+  itself lacks the required Entra role — not that the person is missing. The
+  tool rewrites it to name the relevant permission or role. From `licences`,
+  it can also mean the signed-in account lacks a role such as Directory
+  Readers; the message names both.
 - From `reports`, a refusal (HTTP 403, often `S2SUnauthorized`) means the
   token lacks `Reports.Read.All` (or `ReportSettings.Read.All` for
   `reports settings`) or the account lacks a role such as Reports
