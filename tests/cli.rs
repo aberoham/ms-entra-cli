@@ -1517,3 +1517,18 @@ fn a_write_permission_is_requested_only_through_its_own_flag() {
             "takes no everyday permission flag",
         ));
 }
+
+#[test]
+fn agent_skill_matches_root_skill_md() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let primary = std::fs::read_to_string(root.join("SKILL.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let published = std::fs::read_to_string(root.join(".agents/skills/entra-cli/SKILL.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(
+        primary, published,
+        ".agents/skills/entra-cli/SKILL.md must stay identical to SKILL.md"
+    );
+}
