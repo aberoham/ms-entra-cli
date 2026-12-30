@@ -3044,14 +3044,12 @@ async fn run_directory_with_fallback<'a>(
 ) -> Result<()> {
     let first = &accounts[0];
     let first_graph = client_for(first).await?;
+    let can_omit_activity = matches!(&command, DirectoryCommand::User(user) if user_command_can_omit_sign_in_activity(user));
     let mut refusal = match run_directory(output, &first_graph, command.clone(), false).await {
         Err(error) if error.is_authorization_failure() => error,
         // The tenant has no licence for sign-in activity, which no other
         // account would change: the record is read again without it.
-        Err(error)
-            if error.is_premium_licence_refusal()
-                && matches!(&command, DirectoryCommand::User(user) if user_command_can_omit_sign_in_activity(user)) =>
-        {
+        Err(error) if error.is_premium_licence_refusal() && can_omit_activity => {
             return run_directory(output, &first_graph, command, true).await;
         }
         outcome => return outcome,
@@ -3129,12 +3127,14 @@ async fn run_directory_with_fallback<'a>(
                 refused_accounts.push(account.email.clone());
                 refusal = error;
             }
+            Err(error) if error.is_premium_licence_refusal() && can_omit_activity => {
+                return run_directory(&answered, &graph, command, true).await;
+            }
             outcome => return outcome,
         }
     }
 
-    if matches!(&command, DirectoryCommand::User(user) if user_command_can_omit_sign_in_activity(user))
-    {
+    if can_omit_activity {
         return run_directory(output, &first_graph, command, true).await;
     }
 
@@ -8521,6 +8521,17 @@ mod tests {
         let (outcome, opened) = directory.run_command(&line, &accounts).await;
         outcome.unwrap();
         assert_eq!(opened, ["a@example.test"]);
+        // An account the command falls back to is treated the same way.
+        let denied = json!({"error": {"code": "Authorization_RequestDenied", "message": "no"}});
+        directory
+            .answers("r@example.test", "users", 403, denied)
+            .await;
+        let accounts_after_refusal = [
+            account_in("r@example.test", DIRECTORY_A),
+            account_in("a@example.test", DIRECTORY_A),
+        ];
+        let (outcome, _) = directory.run_command(&line, &accounts_after_refusal).await;
+        outcome.unwrap();
         // Asked for by itself there is nothing to fall back to.
         let focused = [&line[..4], &["--sign-in-activity"]].concat();
         let (outcome, _) = directory.run_command(&focused, &accounts).await;

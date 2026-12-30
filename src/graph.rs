@@ -1091,7 +1091,7 @@ impl GraphClient {
             .append_pair("$top", &RELATION_SAMPLE.to_string());
         let page: CountedPage<T> = match self.get_json(url).await {
             Ok(page) => page,
-            Err(error) if error.is_permission() => {
+            Err(error) if error.is_access_refusal() => {
                 return Err(group_read_permission(
                     error,
                     "read group owners and members",

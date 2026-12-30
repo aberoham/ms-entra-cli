@@ -360,7 +360,9 @@ async fn review_one(graph: GraphClient, group: ListedGroup) -> Result<Reviewed> 
 /// Graph can refuse one group and show the rest, as it does for a group with
 /// hidden membership. Such a group keeps its row, with what was refused not
 /// read, and its object id is returned beside the rows. When Graph has shown
-/// no group at all, the refusal is the sign-in's and ends the command.
+/// no group at all, the refusal is the sign-in's and ends the command. That
+/// is decided only once every group was tried: the order in which reads
+/// finish depends on the network, and the outcome must not.
 pub async fn review(
     graph: &GraphClient,
     groups: Vec<ListedGroup>,
@@ -395,11 +397,6 @@ pub async fn review(
                     first_refusal.get_or_insert(error);
                 }
                 rows.push(reviewed.row);
-                // Do not read thousands of groups to learn the same thing.
-                if !shown && refused.len() >= CONCURRENT_GROUPS {
-                    running.shutdown().await;
-                    break;
-                }
             }
             Err(error) => {
                 running.shutdown().await;
@@ -429,7 +426,7 @@ fn refused_notice(refused: &[String]) -> String {
     };
     let named: Vec<String> = refused.iter().take(NAMED).map(|id| sanitize(id)).collect();
     format!(
-        "notice: Graph refused to show the owners or members of {} of the groups, so they are shown as not read and get no finding for that: {}{more}. A group with hidden membership needs Member.Read.Hidden, which entra does not request",
+        "notice: Graph refused to show the owners or members of {} of the groups, so they are shown as not read and get no finding for that: {}{more}. A group with hidden membership needs Member.Read.Hidden, which entra does not request. No other account was tried; --account names one that may read more",
         refused.len(),
         named.join(", ")
     )
@@ -843,6 +840,41 @@ mod tests {
             "{notice}"
         );
         assert!(notice.contains("and 2 more"), "{notice}");
+        assert!(notice.contains("--account"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn many_groups_graph_will_not_show_do_not_hide_a_later_one() {
+        let server = MockServer::start().await;
+        // More refused groups than are read at once, in both codes Graph
+        // uses, all answered before the one that can be read.
+        let last = CONCURRENT_GROUPS as u32 * 2 + 1;
+        let groups: Vec<Value> = (1..=last)
+            .map(|number| security(number, &format!("group {number:02}")))
+            .collect();
+        mount_list(&server, json!(groups)).await;
+        mount_related(&server, last, "owners", json!([user(true, false)])).await;
+        mount_related(&server, last, "members", json!([])).await;
+        for (code, relation) in [
+            ("accessDenied", "members"),
+            ("Authorization_RequestDenied", "owners"),
+        ] {
+            Mock::given(method("GET"))
+                .and(wiremock::matchers::path_regex(format!("/{relation}$")))
+                .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                    "error": {"code": code, "message": "no"}
+                })))
+                .with_priority(9)
+                .mount(&server)
+                .await;
+        }
+        let value = listed(&server, &all()).await;
+        assert_eq!(value["count"], last);
+        assert_eq!(
+            value["results"][last as usize - 1]["findings"],
+            json!(["no-members"])
+        );
+        assert_eq!(value["results"][0]["owners"], Value::Null);
     }
 
     #[tokio::test]
