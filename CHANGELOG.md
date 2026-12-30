@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.21.0 - 2026-12-30
 
 - Read how the person holds the licence in `user add-licence` and `remove-licence`. The commands report `unchanged` when there is nothing to do, refuse to remove a licence held only through a group, and warn when no unit is free or the licence is held in part or through a group. A dry run showed the same plan for all of these.
 - Let `user update` set `--usage-location`, on its own, for a person synchronised from on-premises. A licence needs one, synchronised accounts have none by default, and the advice in `user add-licence` led to a refusal.
