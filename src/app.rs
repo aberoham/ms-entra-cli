@@ -575,6 +575,13 @@ pub async fn run_app(
                 let value = output.wrapped_rows_json_value(&rows, |row, id| GrantRow {
                     client_display_name: wrap_text(&row.client_display_name, id),
                     resource_display_name: wrap_text(&row.resource_display_name, id),
+                    // A scope is named by whoever publishes the API, which
+                    // may be another organisation.
+                    scopes: row
+                        .scopes
+                        .iter()
+                        .map(|scope| wrap_text(scope, id))
+                        .collect(),
                     ..row.clone()
                 })?;
                 return write_pretty_json(writer, &value);
@@ -794,6 +801,31 @@ mod tests {
             grants,
             "Payroll sync\tMicrosoft Graph\teveryone\t\tUser.Read Group.Read.All\n"
         );
+        // Whoever publishes an API names its scopes, so they are marked
+        // one by one with the application names.
+        let mut written = Vec::new();
+        let wrapping = OutputOptions {
+            wrap_untrusted: true,
+            ..options(OutputFormat::Json)
+        };
+        run_app(
+            &mut written,
+            &wrapping,
+            &graph_for(&server),
+            &AppCommand::Grants,
+            now(),
+            &mut crate::change::testing::nobody(),
+        )
+        .await
+        .unwrap();
+        let value: Value = serde_json::from_slice(&written).unwrap();
+        let scopes = value["results"][0]["scopes"].as_array().unwrap();
+        assert_eq!(scopes.len(), 2);
+        for scope in scopes {
+            let scope = scope.as_str().unwrap();
+            assert!(scope.starts_with("[UNTRUSTED:"), "{scope}");
+        }
+        assert!(scopes[0].as_str().unwrap().contains("User.Read"));
 
         // The client id is not the service principal's object id: the first
         // read misses and the filter finds it.

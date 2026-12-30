@@ -66,9 +66,9 @@ See [auth.md](auth.md) for which fields fall on each side of that line.
 ## Auth
 
 ```text
-entra auth login [--client-id ID] [--browser] [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--tenant-id ID] [--scope SCOPE]...
+entra auth login [--client-id ID] [--browser] [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--roles] [--sign-in-methods] [--apps] [--devices] [--groups-write] [--users-write] [--roles-write] [--sign-in-methods-write] [--tenant-id ID] [--scope SCOPE]...
 entra auth login --audit [--audit-client-id ID] [--tenant-id ID] [--browser]
-entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--scope SCOPE]...
+entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--roles] [--sign-in-methods] [--apps] [--devices] [--groups-write] [--users-write] [--roles-write] [--sign-in-methods-write] [--scope SCOPE]...
 entra auth logout [ACCOUNT] [--audit]
 entra auth list
 entra auth status
@@ -834,7 +834,9 @@ Graph returns contacts, devices and service principals with only their type
 and object id unless the sign-in may read that kind of object. Those rows have
 an empty `NAME`, and a `notice:` on standard error counts them and names
 `OrgContact.Read.All`, `Device.Read.All` and `Application.Read.All`, which
-would let Graph return their names. `entra` does not request those. A person or
+would let Graph return their names. The sign-in flags for `group` commands
+do not request those; `--devices` and `--apps` request the last two for
+their own commands. A person or
 group without a name means the token lacks `User.Read.All` or
 `GroupMember.Read.All`, and is reported as a permission error.
 
@@ -992,7 +994,7 @@ Each command works in this order:
 
 | Answer | What it means |
 |---|---|
-| Success | Exit code 0. The table prints one sentence; JSON and `--plain` give `action`, `outcome` (`added`, `removed`, `deleted`, `restored`, `created`, `updated`, `unchanged` or `dry-run`), `groupId`, `groupDisplayName`, and for a member or owner `targetId`, `targetDisplayName` and `targetUserPrincipalName` |
+| Success | Exit code 0. The table prints one sentence; JSON and `--plain` give `action`, `outcome` (`added`, `removed`, `deleted`, `restored`, `created`, `updated`, `unchanged` or `dry-run`), `groupId`, `groupDisplayName`, and for a member or owner `targetId`, `targetDisplayName` and `targetUserPrincipalName`. `create` and `update` name the group `displayName`, add `mailNickname` and `kind` (`create`) or `changed` and `values` (`update`), and `create --dry-run` has no `groupId` yet. `confirmedByReading` is present when a read settled a lost answer |
 | A refusal (4xx) | Nothing changed, and the error keeps Graph's code and status. `404` on a removal means the object is not a direct member or owner. Graph answers `400` when the owner is the group's last one, and when someone added is already a member or owner. `403` names `Group.ReadWrite.All` |
 | No connection | Nothing was sent |
 | No answer, a timeout or a 5xx | Unknown. After a delete or a restore the group is read once more, and if that shows the change the command succeeds with `confirmedByReading`. Otherwise the error is `WriteOutcomeUnknown`. Running an add or a removal again is safe: `400` (already there) or `404` (not there) then means it had worked |
@@ -1113,10 +1115,10 @@ also writes is put back by that system's next run.
 
 | Command | What it does | Notes |
 |---|---|---|
-| `create` | Makes a member account with a random temporary password | The sign-in name must be free and on a domain of the tenant. The password is printed once (`temporaryPassword`) and must be changed at first sign-in. The report and `--dry-run` show `mailNickname`, `accountEnabled` and the `properties` to be sent. After a lost answer the account counts as created only when it is found under exactly that sign-in name |
+| `create` | Makes a member account with a random temporary password | The sign-in name must be free and on a domain of the tenant. The password is printed once (`temporaryPassword`) and must be changed at first sign-in. The report and `--dry-run` show `mailNickname`, `accountEnabled` and the `properties` to be sent. A lost answer is never reported as a success, because nothing in a new account says who created it: the error is `WriteOutcomeUnknown`, says whether an account with exactly that sign-in name exists now, and no password is shown; set one with `reset-password` |
 | `update` | Changes the named properties | `properties` in the report lists what was sent and `values` gives each value, `null` for a property that is cleared; the confirmation says the same |
-| `disable`, `enable` | Stops, or again allows, sign-in | Nothing is sent when the account is already in that state. Sessions that exist last until their tokens expire: follow `disable` with `revoke-sessions`. Refuses your own account |
-| `revoke-sessions` | Makes every refresh token and session cookie invalid | Access tokens already issued last until they expire, usually within an hour. Fails when Graph answers that it did not end them |
+| `disable`, `enable` | Stops, or again allows, sign-in | Nothing is sent when the account is already in that state. Sessions that exist last until their tokens expire: follow `disable` with `revoke-sessions`. `disable` refuses your own account |
+| `revoke-sessions` | Makes every refresh token and session cookie invalid | Access tokens already issued last until they expire, usually within an hour. Fails when Graph answers that it did not end them, and is `WriteOutcomeUnknown` when the answer does not say |
 | `reset-password` | Sets a random temporary password and prints it once | The person must change it at next sign-in. Refuses your own account |
 | `set-manager`, `remove-manager` | Sets or clears who the person reports to | |
 | `add-licence`, `remove-licence` | Assigns or removes one directly assigned licence | The licence is a name from `entra licences list` or a SKU id. Assigning needs a usage location on the person. A licence costs money |
@@ -1199,7 +1201,9 @@ role over the whole tenant, active at once; it asks for the role's name.
 `remove` takes the tenant-wide assignment away and refuses the account it
 is signed in with. An assignment over a narrower scope, such as an
 administrative unit, is not removed: the sentence says so, and the report
-counts them as `remainingScoped`. Both
+counts them as `remainingScoped`, with `remainingTenantWide` for the case
+that Graph listed the tenant-wide assignment more than once. An assignment
+Graph returns without its scope stops both commands. Both
 send nothing when the principal already is as asked (`unchanged`). They
 change the directory; see [Changing the directory](#changing-the-directory).
 
@@ -1574,11 +1578,11 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 | `--plain` | Tab-separated values, no header row. A list prints one row per item. A single record (`user get` and its `--all`/`--group` views, `group get`, `audit query create` and `get`, `policy security-defaults`, `reports settings`, `auth login`, `auth refresh`, `auth logout`, `auth status`, `version`) prints one `field<TAB>value` line per field, named as in `--json`. A list or object value is compact JSON, an empty value is empty, and tabs and line breaks inside a value become spaces. Where the table prints a sentence, such as for no manager, `--plain` prints nothing. `--json` or `ENTRA_JSON=true` wins over `--plain`: the output is JSON, and a `warning:` on standard error says so |
 | `--select COLUMN,COLUMN` | Show only these table or `--plain` columns, by header name such as `NAME,EMAIL`, or by attribute name for a deep `user list --plain` export; a name with no matching column is an error; applies to `user get --sign-in-activity`, refused with `audit records --jsonl` and `user get --jsonl`, and has no effect on `--json`, the `user chain` tree, the `user get` record and its `--all`/`--group` views, `group get`, or any single record's `--plain` lines. It still picks columns in the tables of `audit query create` and `get`, `policy security-defaults` and `reports settings` |
 | `--results-only` | Drop the JSON envelope, leaving the result value |
-| `--account ADDRESS` | Pin execution to a stored identity, selected by primary email, UPN or proxy address |
+| `--account ADDRESS` | Pin execution to a stored identity, selected by primary email, UPN or proxy address. A command that changes the directory, and the `audit` commands, take only the account's name exactly as `entra auth list` shows it |
 | `--timeout N` | Request timeout in seconds; 0 means 60, and values above 600 are clamped to 600 |
 | `-v`, `--verbose` | Underlying request detail on stderr |
 | `--no-write` | Refuse any command that creates or changes anything in the tenant, before sign-in: `audit query create`, and every command listed under [Changing the directory](#changing-the-directory) |
-| `--no-input` | Fail rather than prompt; use in automation. Refuses `auth login` and the `audit` commands, which ask for Touch ID |
+| `--no-input` | Fail rather than prompt; use in automation. Refuses `auth login` and the `audit` commands, which ask for Touch ID, and every command that changes the directory unless it carries `--yes` or `--dry-run` |
 | `--wrap-untrusted` | With `--json`, or with `audit records --jsonl` or `user get --jsonl`, mark directory free text as untrusted content, in results and in error messages (see below) |
 
 Each has an `ENTRA_`-prefixed environment variable; see
@@ -1591,7 +1595,7 @@ read ends. The count appears only when standard error is a terminal, so pipes,
 logs and JSON output never contain it. `--verbose` turns it off, because the
 request lines it prints would break the progress line.
 
-For `user` and `group` commands without `--account`, the default stored account is tried
+For the `user` and `group` commands that read, without `--account`, the default stored account is tried
 first. Only a typed Graph authorization failure causes `entra` to try another
 authenticated account, and only one signed in to the same directory. This is
 useful when a normal account handles ordinary lookups but a separately stored
@@ -1602,7 +1606,9 @@ selects it deliberately. Diagnostics naming the rejected identity go to
 standard error, keeping JSON stdout valid, and when another account answered,
 the `{results, count}` envelope names it as `"account"`. Explicit `--account`
 disables this fallback, and
-`user get --jsonl` never uses it.
+`user get --jsonl`, `user deleted` and `user guests` never use it. Neither
+does any command that changes the directory: it uses the default account or
+`--account` and no other.
 
 `--wrap-untrusted` is worth setting whenever output feeds a language model.
 Display names and job titles are free text that people control, and a directory

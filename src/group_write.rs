@@ -16,7 +16,7 @@ use uuid::Uuid;
 pub use crate::change::{Confirm, TerminalConfirm, WriteFlags};
 use crate::error::{EntraError, Result};
 use crate::graph::{is_name_key, odata_literal, GraphClient, GroupReference, WriteOutcome};
-use crate::model::{GraphGroup, GroupKind, GroupSource, MemberType};
+use crate::model::{present, GraphGroup, GroupKind, GroupSource, MemberType};
 use crate::output::{sanitize, write_plain_fields, write_pretty_json, OutputFormat, OutputOptions};
 
 /// What a refused write needs, for the error that names it.
@@ -161,12 +161,23 @@ impl GroupWrite {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Guard {
     #[serde(default)]
-    membership_rule: Option<String>,
-    #[serde(default)]
-    is_assignable_to_role: Option<bool>,
+    id: String,
+    // Each is `None` when the answer left the property out: Graph returns
+    // null for a group that has none, so an absent one says nothing.
+    #[serde(default, deserialize_with = "present")]
+    membership_rule: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    is_assignable_to_role: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    on_premises_sync_enabled: Option<Option<bool>>,
 }
 
-pub(crate) const GUARD_FIELDS: &[&str] = &["id", "membershipRule", "isAssignableToRole"];
+pub(crate) const GUARD_FIELDS: &[&str] = &[
+    "id",
+    "membershipRule",
+    "isAssignableToRole",
+    "onPremisesSyncEnabled",
+];
 
 /// Why this command must not change the group, if it must not.
 pub(crate) fn refusal(
@@ -182,7 +193,21 @@ pub(crate) fn refusal(
             "Graph did not say what kind of group it is, so it cannot be told from one that Exchange manages",
         );
     }
-    if group.group.source() == GroupSource::OnPremises {
+    // The guard is a second read. It must be of this group, and it must
+    // hold every property the checks below rest on.
+    if !guard.id.eq_ignore_ascii_case(&group.group.id) {
+        return Some("Graph answered the read of its protections with another object");
+    }
+    let (Some(rule), Some(assignable), Some(synced)) = (
+        &guard.membership_rule,
+        guard.is_assignable_to_role,
+        guard.on_premises_sync_enabled,
+    ) else {
+        return Some(
+            "Graph did not say whether it is synchronised, holds directory roles or has a membership rule",
+        );
+    };
+    if group.group.source() == GroupSource::OnPremises || synced == Some(true) {
         return Some("it is synchronised from on-premises Active Directory and is changed there");
     }
     if matches!(
@@ -193,15 +218,12 @@ pub(crate) fn refusal(
             "Exchange manages distribution lists and mail-enabled security groups, and Microsoft Graph cannot change them",
         );
     }
-    if guard.is_assignable_to_role == Some(true) {
+    if assignable == Some(true) {
         return Some(
             "it can be assigned to directory roles, and this tool does not change such groups",
         );
     }
-    let dynamic = guard
-        .membership_rule
-        .as_deref()
-        .is_some_and(|rule| !rule.trim().is_empty())
+    let dynamic = rule.as_deref().is_some_and(|rule| !rule.trim().is_empty())
         || group
             .group
             .group_types
@@ -550,7 +572,7 @@ fn write_report(
             write_pretty_json(writer, &value)
         }
         OutputFormat::Plain => {
-            let fields = [
+            let mut fields = vec![
                 "action",
                 "outcome",
                 "groupId",
@@ -559,6 +581,10 @@ fn write_report(
                 "targetDisplayName",
                 "targetUserPrincipalName",
             ];
+            // As in JSON: present only when a read settled the outcome.
+            if report.confirmed_by_reading {
+                fields.push("confirmedByReading");
+            }
             write_plain_fields(writer, report, &fields)
         }
         OutputFormat::Table => {
@@ -977,7 +1003,8 @@ mod tests {
             .and(path(format!("/v1.0/groups/{GROUP}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": GROUP, "displayName": "Old Project", "mailEnabled": false,
-                "securityEnabled": true, "groupTypes": []
+                "securityEnabled": true, "groupTypes": [], "membershipRule": null,
+                "isAssignableToRole": null, "onPremisesSyncEnabled": null
             })))
             .up_to_n_times(2)
             .mount(&server)
@@ -1147,6 +1174,9 @@ mod tests {
                 "mailEnabled": false,
                 "securityEnabled": false,
                 "groupTypes": [],
+                "membershipRule": null,
+                "isAssignableToRole": null,
+                "onPremisesSyncEnabled": null,
                 "deletedDateTime": "2026-12-30T11:33:04Z"
             })))
             .mount(server)
@@ -1279,7 +1309,8 @@ mod tests {
                 "securityEnabled": false,
                 "groupTypes": [],
                 "isAssignableToRole": true,
-                "membershipRule": null
+                "membershipRule": null,
+                "onPremisesSyncEnabled": null
             })))
             .mount(&server)
             .await;
@@ -1318,6 +1349,74 @@ mod tests {
         let error = outcome.unwrap_err();
         assert_eq!(error.metadata().0, "NotWritable");
         assert!(error.to_string().contains("follows a rule"), "{error}");
+        assert_eq!(deletes_sent(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn the_protection_read_must_be_of_this_group_and_say_everything() {
+        let request = write(Action::Delete, None, YES);
+        // The same route serves both reads, so the answer is this group
+        // without one property, then this group's id replaced.
+        for (change, reason) in [
+            (
+                Box::new(|group: &mut Value| {
+                    group.as_object_mut().unwrap().remove("isAssignableToRole");
+                }) as Box<dyn Fn(&mut Value)>,
+                "did not say",
+            ),
+            (
+                Box::new(|group: &mut Value| {
+                    group
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("onPremisesSyncEnabled");
+                }),
+                "did not say",
+            ),
+            (
+                Box::new(|group: &mut Value| {
+                    group.as_object_mut().unwrap().remove("membershipRule");
+                }),
+                "did not say",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            mount_group(&server, change).await;
+            let (outcome, _) = run(&server, &request, &mut nobody(), OutputFormat::Table).await;
+            let error = outcome.unwrap_err();
+            assert_eq!(error.metadata().0, "NotWritable");
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(deletes_sent(&server).await, 0);
+        }
+
+        // Asked for one group by id, answered with another: nothing is
+        // read further and nothing is sent.
+        let server = MockServer::start().await;
+        mount_group(&server, |group| {
+            group["id"] = json!(PERSON);
+        })
+        .await;
+        let (outcome, _) = run(&server, &request, &mut nobody(), OutputFormat::Table).await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("another object"), "{message}");
+        assert_eq!(deletes_sent(&server).await, 0);
+
+        // A member named by id whose read returns another object.
+        let server = MockServer::start().await;
+        mount_group(&server, |_| {}).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/directoryObjects/{PERSON}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "@odata.type": "#microsoft.graph.user",
+                "id": GROUP,
+                "displayName": "Somebody Else"
+            })))
+            .mount(&server)
+            .await;
+        let remove = write(Action::RemoveMember, Some(PERSON), YES);
+        let (outcome, _) = run(&server, &remove, &mut nobody(), OutputFormat::Table).await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("another object"), "{message}");
         assert_eq!(deletes_sent(&server).await, 0);
     }
 }

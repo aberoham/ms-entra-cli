@@ -53,7 +53,7 @@ that account.
 | `User.Read` | No | Every sign-in | `entra whoami`; sign-in `/me` check | Read the signed-in user's profile |
 | `offline_access` | No | Every sign-in | Token renewal and `entra auth refresh` | Issue refresh tokens so you do not sign in again when the access token needs renewal |
 | `User.ReadBasic.All` | No | Every everyday sign-in | `entra user search`; basic `entra user get` | Read display name, given name, surname, mail, sign-in name, object ID and photo for all users |
-| `User.Read.All` | Yes | `--directory`, `--lifecycle`, `--groups`, `--licences`, `--reports` | `user manager`, `user reports`, `user chain`, `user groups`, `user list`, `user disabled-manager`, full `user get`, `--all`, `--group`, `group members` and `group owners` (to name people), `licences holders`, `reports copilot-usage` | Read all users' full profiles, manager relationships and direct reports |
+| `User.Read.All` | Yes | `--directory`, `--lifecycle`, `--groups`, `--licences`, `--reports`, `--roles`, `--sign-in-methods` and the four `-write` flags | `user manager`, `user reports`, `user chain`, `user groups`, `user list`, `user disabled-manager`, full `user get`, `--all`, `--group`, `group members` and `group owners` (to name people), `licences holders`, `reports copilot-usage` | Read all users' full profiles, manager relationships and direct reports |
 | `AuditLog.Read.All` | Yes | `--directory` | `--sign-in-activity` and `--group signinactivity` on `user get` and `user list`; `entra mfa registration`, `entra mfa coverage` | Read directory audit and sign-in logs, including `signInActivity` and the authentication methods registration report |
 | `User-LifeCycleInfo.Read.All` | Yes | `--lifecycle` | `employeeLeaveDateTime` in `--all` and `--group organisation` | Read users' lifecycle dates, including scheduled leave dates |
 | `GroupMember.Read.All` | Yes | `--groups` | `entra user groups`, `entra group`, group targets in `entra mfa coverage` | Read all groups' basic properties and memberships |
@@ -92,9 +92,11 @@ and `AuditLog.Read.All`. The flags `--lifecycle`, `--groups`, `--licences` and
 `--reports` each add `User.Read.All` plus their feature-specific scope or
 scopes. `--domains` adds `Domain.Read.All` and
 `Domain-InternalFederation.Read.All`, and `--policies` adds `Policy.Read.All`;
-neither adds `User.Read.All`. `--roles`, `--sign-in-methods`, `--apps` and
-`--devices` each add the permissions the table gives for them. All of them
-combine with `--directory`.
+neither adds `User.Read.All`. `--roles` and `--sign-in-methods` each add
+`User.Read.All` plus the permission the table gives for them, and so do the
+four flags whose names end in `-write`, to read what they change. `--apps`
+and `--devices` add only the permissions the table gives for them. All of
+them combine with `--directory`.
 
 The built-in scope flags do not request `Directory.Read.All`, `Group.Read.All`
 or any write permission, except the six flags described below: the five
@@ -429,6 +431,12 @@ How assignment settings behave:
   tenant-wide consent through Microsoft Graph instead, by creating the
   delegated permission grant or adding the requested scopes to the one that
   exists.
+- `az ad app permission admin-consent` consents to everything the
+  registration declares. When an existing registration declares a
+  permission that `SCOPES` does not name, the script says so and grants
+  consent through Microsoft Graph only, so a rerun consents to `SCOPES` and
+  nothing else, and a permission somebody added and left unconsented stays
+  that way.
 - Unassigned regular users receive `AADSTS50105` when they try to sign in.
   Microsoft documents that the assignment requirement does not apply to
   Global Administrators; see Microsoft's
@@ -546,6 +554,10 @@ az ad app permission add \
 az ad app permission admin-consent --id <application-client-id>
 entra auth refresh --directory
 ```
+
+That `az` command consents to every permission the registration declares,
+not only the one just added. Check the registration's API permissions first
+when others may have added to them.
 
 ### Check that consent was granted
 
@@ -682,9 +694,9 @@ fallback follow these rules:
   file. Subsequent logins preserve an existing valid default. When no valid
   default exists, selection starts with the first stored account in
   case-insensitive email order.
-- **Privilege fallback (`user` and `group` commands):** When `--account` is
-  omitted, `entra user` and `entra group` commands try the default account
-  first. If Microsoft Graph
+- **Privilege fallback (`user` and `group` commands that read):** When
+  `--account` is omitted, the `entra user` and `entra group` commands that
+  only read try the default account first. If Microsoft Graph
   returns a typed permission or sign-in-activity role refusal, `entra` writes
   a `notice:` line to standard error and tries the remaining stored accounts
   in case-insensitive email order. Only an account signed in to the same
@@ -700,9 +712,22 @@ fallback follow these rules:
   another account answers, `--json` names it as `"account"` in the
   `{results, count}` envelope. Network, timeout and data errors never
   switch accounts. `user get --jsonl` is the exception: a batch uses one
-  account and stops on a refusal.
+  account and stops on a refusal. So are the listings `user deleted` and
+  `user guests`.
+- **Commands that change the directory:** They use one account, the default
+  or `--account`, and never another. A default that is no longer signed in
+  is refused, and so are several accounts with no default: the command will
+  not pick one. `--account` must be the account's name exactly as
+  `entra auth list` shows it; an alias is refused, because resolving one
+  asks each stored sign-in who it is, and a sign-in that cannot answer
+  would leave the match unproven. When the account file records which
+  directory object signed in, the token must belong to that object, or
+  nothing is sent: the credential store is shared by every
+  `ENTRA_CONFIG_DIR`, and a sign-in elsewhere under the same name could
+  have replaced the token. A token Graph refuses part-way is not replaced.
 - **Single-account commands:** `licences`, `reports`, `mfa`, `domains`,
-  `policy`, `audit`, `whoami`, `auth status` and `auth refresh` use one
+  `policy`, `role`, `app`, `device`, `log`, `audit`, `whoami`, `auth status`
+  and `auth refresh` use one
   selected account (the default or `--account`) and never fall back. When a
   `licences`, `reports`, `mfa`, `domains` or `policy` command is refused under the
   default account, the error suggests `--account <email>`. `audit` commands

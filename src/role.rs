@@ -546,7 +546,7 @@ async fn change(
     );
     // Only a row that names this principal and this role is acted on,
     // whatever the filter returned: the id of one is what a removal deletes.
-    let (held, scoped): (Vec<Assignment>, Vec<Assignment>) = assignments(graph, Some(&filter))
+    let theirs: Vec<Assignment> = assignments(graph, Some(&filter))
         .await?
         .into_iter()
         .filter(|assignment| {
@@ -555,6 +555,19 @@ async fn change(
                 .eq_ignore_ascii_case(&target.id.to_string())
                 && assignment.role_definition_id.eq_ignore_ascii_case(&role.id)
         })
+        .collect();
+    // An assignment without its scope is neither tenant-wide nor narrower
+    // as far as this command can tell, so it decides nothing from it.
+    if theirs
+        .iter()
+        .any(|assignment| assignment.directory_scope_id.trim().is_empty())
+    {
+        return Err(EntraError::message(
+            "Graph returned an assignment of this role without its scope, so entra cannot tell whether the principal holds it over the whole tenant. Nothing was sent",
+        ));
+    }
+    let (held, scoped): (Vec<Assignment>, Vec<Assignment>) = theirs
+        .into_iter()
         .partition(|assignment| assignment.directory_scope_id == "/");
     let action = if assign { "role-assign" } else { "role-remove" };
     let mut report = ChangeReport::new(action)
@@ -563,13 +576,23 @@ async fn change(
         .field("principalId", target.id.to_string())
         .text("displayName", &target.display_name)
         .field("userPrincipalName", target.user_principal_name.clone());
+    let narrower = if scoped.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " It holds the role over {} narrower scope(s), which this command does not change; see 'entra role assignments --user'.",
+            scoped.len()
+        )
+    };
     if assign == !held.is_empty() {
         report.set("outcome", "unchanged");
+        report.set("remainingTenantWide", held.len());
+        report.set("remainingScoped", scoped.len());
         return report.write(
             writer,
             output,
             &format!(
-                "{} {} the role {role_name} over the whole tenant. Nothing was sent.",
+                "{} {} the role {role_name} over the whole tenant. Nothing was sent.{narrower}",
                 target.label(),
                 if assign {
                     "already holds"
@@ -649,25 +672,22 @@ async fn change(
             target.label()
         )
     } else {
-        let mut sentence = format!(
-            "{} no longer holds the directory role {role_name} over the whole tenant.",
-            target.label()
-        );
-        if held.len() > 1 {
-            sentence.push_str(&format!(
-                " Graph listed {} assignments of it over the whole tenant and one was removed; run the command again for the next.",
-                held.len()
-            ));
-        }
-        if !scoped.is_empty() {
-            sentence.push_str(&format!(
-                " It still holds the role over {} narrower scope(s), which this command does not change; see 'entra role assignments --user'.",
-                scoped.len()
-            ));
-        }
         report.set("remainingTenantWide", held.len() - 1);
         report.set("remainingScoped", scoped.len());
-        sentence
+        // Graph listed more than one tenant-wide assignment of the role:
+        // one is gone and the principal still holds the role.
+        if held.len() > 1 {
+            format!(
+                "Removed one of {} assignments of the directory role {role_name} that {} holds over the whole tenant; it still holds the role. Run the command again for the next.{narrower}",
+                held.len(),
+                target.label()
+            )
+        } else {
+            format!(
+                "{} no longer holds the directory role {role_name} over the whole tenant.{narrower}",
+                target.label()
+            )
+        }
     };
     report.write(writer, output, &sentence)
 }
@@ -1078,5 +1098,71 @@ mod tests {
         let rows = serde_json::from_str::<Value>(&written).unwrap();
         assert_eq!(rows["count"], 1);
         assert_eq!(rows["results"][0]["roleId"], UNLISTED_ROLE);
+    }
+
+    #[tokio::test]
+    async fn an_assignment_without_its_scope_decides_nothing_and_a_second_one_is_said() {
+        let filter = format!("principalId eq '{PERSON}' and roleDefinitionId eq '{ADMIN_ROLE}'");
+        let remove = RoleCommand::Remove {
+            role: "Global Administrator".into(),
+            principal: PERSON.into(),
+            flags: WriteFlags {
+                yes: true,
+                dry_run: false,
+            },
+        };
+        let server = MockServer::start().await;
+        mount_roles(&server).await;
+        mount_person(&server, PERSON).await;
+        let mut unscoped = assignment("held-1", ADMIN_ROLE, PERSON, "Alex");
+        unscoped["directoryScopeId"] = Value::Null;
+        mount_assignments(&server, Some(&filter), vec![unscoped]).await;
+        for command in [
+            remove.clone(),
+            RoleCommand::Assign {
+                role: "Global Administrator".into(),
+                principal: PERSON.into(),
+                flags: WriteFlags {
+                    yes: true,
+                    dry_run: false,
+                },
+            },
+        ] {
+            let (outcome, _) = run(&server, &command, &mut nobody(), OutputFormat::Json).await;
+            let message = outcome.unwrap_err().to_string();
+            assert!(message.contains("without its scope"), "{message}");
+        }
+        assert_eq!(changes(&server).await, 0);
+
+        // Two tenant-wide assignments: one is removed, and the sentence
+        // does not say the role is gone.
+        let server = MockServer::start().await;
+        mount_roles(&server).await;
+        mount_person(&server, PERSON).await;
+        mount_assignments(
+            &server,
+            Some(&filter),
+            vec![
+                assignment("held-1", ADMIN_ROLE, PERSON, "Alex"),
+                assignment("held-2", ADMIN_ROLE, PERSON, "Alex"),
+            ],
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .and(path(
+                "/v1.0/roleManagement/directory/roleAssignments/held-1",
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (outcome, written) = run(&server, &remove, &mut nobody(), OutputFormat::Table).await;
+        outcome.unwrap();
+        assert!(
+            written.starts_with("Removed one of 2 assignments"),
+            "{written}"
+        );
+        assert!(written.contains("it still holds the role"), "{written}");
+        assert!(!written.contains("no longer holds"), "{written}");
     }
 }

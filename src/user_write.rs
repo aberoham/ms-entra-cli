@@ -184,8 +184,10 @@ Examples:
     #[command(
         about = "Let a disabled person sign in again (changes the directory)",
         long_about = "\
-Enable a person's account. The same confirmation, --yes, --dry-run, \
---no-write and refusals as 'entra user disable'."
+Enable a person's account. The same confirmation, --yes, --dry-run and \
+--no-write as 'entra user disable'. It refuses a person synchronised from \
+on-premises Active Directory; unlike 'disable' it does not refuse your own \
+account, which enabling cannot lock out."
     )]
     Enable {
         #[arg(value_name = "USER", help = USER_KEY_HELP)]
@@ -635,8 +637,10 @@ pub(crate) struct Person {
     user_principal_name: Option<String>,
     #[serde(default)]
     account_enabled: Option<bool>,
-    #[serde(default)]
-    on_premises_sync_enabled: Option<bool>,
+    /// `None` when the answer left the property out; Graph returns null
+    /// for a cloud account, so an absent one says nothing.
+    #[serde(default, deserialize_with = "crate::model::present")]
+    on_premises_sync_enabled: Option<Option<bool>>,
     #[serde(default)]
     usage_location: Option<String>,
 }
@@ -684,12 +688,15 @@ impl Person {
 
     /// Refuses a person whose account is mastered on-premises.
     pub(crate) fn cloud_only(&self) -> Result<()> {
-        if self.on_premises_sync_enabled == Some(true) {
-            return Err(self.refuse(
+        match self.on_premises_sync_enabled {
+            Some(Some(true)) => Err(self.refuse(
                 "the account is synchronised from on-premises Active Directory and is changed there",
-            ));
+            )),
+            Some(_) => Ok(()),
+            None => Err(self.refuse(
+                "Graph did not say whether the account is synchronised from on-premises Active Directory",
+            )),
         }
-        Ok(())
     }
 }
 
@@ -798,14 +805,24 @@ pub async fn run_user_change(
                 remedy: REMEDY,
             };
             match sent(graph.revoke_sign_in_sessions(id).await, needs)? {
-                // Graph answers `{"value": true}`; false is its own word
-                // that the sessions were not ended.
-                Sent::Done(answer) if answer.get("value") == Some(&Value::Bool(false)) => {
-                    return Err(EntraError::message(format!(
-                        "Graph answered that it did not end the sessions of user {id}. Running the same command again is safe"
-                    )));
-                }
-                Sent::Done(_) => {}
+                // Graph answers `{"value": true}`. False is its own word
+                // that the sessions were not ended, and anything else,
+                // such as an answer cut short, does not say.
+                Sent::Done(answer) => match answer.get("value").and_then(Value::as_bool) {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(EntraError::message(format!(
+                            "Graph answered that it did not end the sessions of user {id}. Running the same command again is safe"
+                        )));
+                    }
+                    None => {
+                        return Err(unknown(
+                            format!("revoke the sessions of user {id}"),
+                            "Graph accepted the request and its answer did not say whether the sessions were ended".into(),
+                            "Running the same command again is safe",
+                        ));
+                    }
+                },
                 Sent::Unknown(reason) => {
                     return Err(unknown(
                         format!("revoke the sessions of user {id}"),
@@ -1028,6 +1045,14 @@ pub async fn run_user_change(
             let id = Uuid::parse_str(key.trim())
                 .map_err(|_| EntraError::message("a deleted person is restored by object id"))?;
             let mut who: Person = graph.get_deleted_user(id, PERSON_FIELDS).await?;
+            // What is confirmed and reported is this answer; what is
+            // restored is the id asked for. They must be one object.
+            if !who.id.eq_ignore_ascii_case(&id.to_string()) {
+                return Err(EntraError::message(
+                    "Graph answered the read of this deleted person with another object, or with one that has no object id. Nothing was sent",
+                ));
+            }
+            who.id = id.to_string();
             who.user_principal_name = who
                 .user_principal_name
                 .map(|name| without_deleted_prefix(&who.id, &name));
@@ -1143,9 +1168,10 @@ pub async fn run_user_change(
                     .to_owned()
             };
             let (guest, link) = (text("/invitedUser/id"), text("/inviteRedeemUrl"));
-            // The link is the only way in when no email is sent, so an
-            // answer without it, or without the guest, is not a success.
-            if Uuid::parse_str(&guest).is_err() || (*no_email && link.is_empty()) {
+            // The report promises the guest and the link, and the link is
+            // the only way in when no email is sent, so an answer without
+            // either is not a success.
+            if Uuid::parse_str(&guest).is_err() || link.trim().is_empty() {
                 return Err(unknown(
                     "invite a guest".into(),
                     "Graph accepted the request and its answer did not hold the guest or the invitation link".into(),
@@ -1376,6 +1402,9 @@ async fn create_user(
         .to_owned();
     let alias = create.alias();
     check_alias(&alias)?;
+    // A cleared property has no place in a new object, and the preview
+    // shows the request as it will be sent.
+    properties.retain(|_, value| !value.is_null());
     name_is_free(graph, upn).await?;
     let mut report = ChangeReport::new("create")
         .field("userPrincipalName", upn)
@@ -1385,13 +1414,14 @@ async fn create_user(
         .field("properties", Value::Object(properties.clone()));
     let shown = format!("{} <{}>", sanitize(&name), sanitize(upn));
     let plan = format!(
-        "create the person {shown}{}{}",
+        "create the person {shown} with the mail alias {}{}{}",
+        sanitize(&alias),
         if create.disabled {
             ", with the account disabled"
         } else {
             ""
         },
-        described(&properties, &["displayName"])
+        described(&properties, &["displayName"]).replacen(", with ", ", and ", 1)
     );
     if create.flags.dry_run {
         return report.write(writer, output, &format!("Would {plan}. Nothing was sent."));
@@ -1409,8 +1439,6 @@ async fn create_user(
         "passwordProfile".into(),
         serde_json::json!({ "password": password, "forceChangePasswordNextSignIn": true }),
     );
-    // A cleared property has no place in a new object.
-    properties.retain(|_, value| !value.is_null());
     let needs = Needs {
         attempt: "create a person",
         scope: "User.ReadWrite.All",
@@ -1427,22 +1455,31 @@ async fn create_user(
     let id = match answered {
         Ok(id) => id,
         Err(reason) => {
-            // The name was free just before the request, so an account
-            // that now has exactly this sign-in name is the one this
-            // request created. An address or alias match is not proof.
+            // Nothing in a new account says who created it: another
+            // administrator may have made one with this sign-in name at
+            // the same moment, and then this run's password is not that
+            // account's. So a lost answer is never reported as a success.
+            // One read says whether an account with exactly this sign-in
+            // name exists now, and the error names it.
             let found = graph.get_user(upn).await.ok().filter(|found| {
                 found.user_principal_name.eq_ignore_ascii_case(upn)
                     && Uuid::parse_str(&found.id).is_ok()
             });
-            let Some(found) = found else {
-                return Err(unknown(
+            return Err(match found {
+                Some(found) => unknown(
+                    format!(
+                        "create a person; an account with that sign-in name exists now (user {})",
+                        found.id
+                    ),
+                    reason,
+                    "The account may be the one this command created or one made by somebody else at the same moment, and no password is shown. Check it with 'entra user get', then set a password with 'entra user reset-password'. Do not run 'user create' again",
+                ),
+                None => unknown(
                     "create a person".into(),
                     reason,
-                    "Look for the sign-in name with 'entra user get' before creating the person again. The temporary password is not shown; if the person exists, set one with 'entra user reset-password'",
-                ));
-            };
-            report.set("confirmedByReading", true);
-            found.id
+                    "No account with that sign-in name was found yet. Look for it with 'entra user get' before creating the person again",
+                ),
+            });
         }
     };
     report.set("outcome", "created");
@@ -1481,7 +1518,12 @@ fn without_password(outcome: WriteOutcome, password: &str) -> WriteOutcome {
             let (code, status) = error.metadata();
             WriteOutcome::Refused(EntraError::Graph {
                 status,
-                code: code.to_owned(),
+                // The code is Graph's too, and is printed like the message.
+                code: if code.contains(password) {
+                    "CodeWithheld".to_owned()
+                } else {
+                    code.to_owned()
+                },
                 message: "Graph's message withheld, because it repeated the password".into(),
             })
         }
@@ -2335,13 +2377,23 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        // Nothing says this run made it, and not somebody else at the same
+        // moment: it is never reported as created, and no password is
+        // shown. The error names the account that exists now.
         let (outcome, written) =
             run(&server, &new_person(YES), &mut nobody(), OutputFormat::Json).await;
-        outcome.unwrap();
-        let report = results(&written);
-        assert_eq!(report["confirmedByReading"], true);
-        assert_eq!(report["userId"], PERSON);
-        assert_eq!(report["temporaryPassword"].as_str().unwrap().len(), 20);
+        let error = outcome.unwrap_err();
+        assert_eq!(error.metadata().0, "WriteOutcomeUnknown");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("exists now (user {PERSON})")),
+            "{message}"
+        );
+        assert!(
+            message.contains("Do not run 'user create' again"),
+            "{message}"
+        );
+        assert!(written.is_empty(), "{written}");
     }
 
     #[tokio::test]
@@ -2764,5 +2816,111 @@ mod tests {
         let (outcome, written) = run(&server, &revoke, &mut nobody(), OutputFormat::Json).await;
         assert!(outcome.unwrap_err().to_string().contains("did not end"));
         assert!(written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_does_not_say_is_not_read_as_a_yes() {
+        // Whether the account is synchronised: absent is not "no".
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |person| {
+            person
+                .as_object_mut()
+                .unwrap()
+                .remove("onPremisesSyncEnabled");
+        })
+        .await;
+        let update = UserChange::Update {
+            key: PERSON.into(),
+            properties: Properties {
+                department: Some("Finance".into()),
+                ..Properties::default()
+            },
+            flags: YES,
+        };
+        let (outcome, _) = run(&server, &update, &mut nobody(), OutputFormat::Json).await;
+        let error = outcome.unwrap_err();
+        assert_eq!(error.metadata().0, "NotWritable");
+        assert!(error.to_string().contains("did not say"), "{error}");
+
+        // Whether the sessions were ended: only `true` says so.
+        for answer in [json!({}), json!({ "value": null }), json!("cut")] {
+            let server = MockServer::start().await;
+            mount_person(&server, PERSON, "Alex Example", |_| {}).await;
+            Mock::given(method("POST"))
+                .and(path(format!("/v1.0/users/{PERSON}/revokeSignInSessions")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let revoke = UserChange::RevokeSessions {
+                key: PERSON.into(),
+                flags: YES,
+            };
+            let (outcome, written) = run(&server, &revoke, &mut nobody(), OutputFormat::Json).await;
+            assert_eq!(outcome.unwrap_err().metadata().0, "WriteOutcomeUnknown");
+            assert!(written.is_empty());
+        }
+
+        // An invitation without its link is not reported as sent.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1.0/invitations"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(
+                    json!({ "invitedUser": { "id": PERSON }, "inviteRedeemUrl": " " }),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let invite = UserChange::Invite {
+            email: "guest@example.com".into(),
+            display_name: None,
+            redirect_url: None,
+            no_email: false,
+            flags: YES,
+        };
+        let (outcome, written) = run(&server, &invite, &mut nobody(), OutputFormat::Json).await;
+        assert_eq!(outcome.unwrap_err().metadata().0, "WriteOutcomeUnknown");
+        assert!(written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restore_confirms_the_person_it_restores_or_nothing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1.0/directory/deletedItems/microsoft.graph.user/{PERSON}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(person_json(
+                BOSS,
+                "Sam Boss",
+                |_| {},
+            )))
+            .mount(&server)
+            .await;
+        let restore = UserChange::Restore {
+            key: PERSON.into(),
+            flags: YES,
+        };
+        let (outcome, _) = run(&server, &restore, &mut nobody(), OutputFormat::Json).await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("another object"), "{message}");
+        assert!(sent_changes(&server).await.is_empty());
+    }
+
+    #[test]
+    fn a_password_in_the_code_of_a_refusal_is_withheld_too() {
+        let password = "Abcdefgh12345678!xyz";
+        let refused = WriteOutcome::Refused(EntraError::Graph {
+            status: 400,
+            code: format!("Bad_{password}"),
+            message: "no".into(),
+        });
+        let WriteOutcome::Refused(error) = without_password(refused, password) else {
+            panic!("a refusal stays a refusal");
+        };
+        assert_eq!(error.metadata(), ("CodeWithheld", 400));
+        assert!(!format!("{error:?}{error}").contains(password));
     }
 }

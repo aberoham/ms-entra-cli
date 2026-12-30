@@ -426,15 +426,29 @@ Preserve these rules:
   accounts with no default, and an `--account` that is not the exact name
   of a stored account: an alias is resolved by asking each stored sign-in
   who it is, and one that cannot answer would leave the match unproven.
-  Their client comes from `for_change` and has no token refresher, so the
-  reads and the one request use the token the command started with.
+  It returns the account, and `change_client` builds the client from that
+  account and nothing else, so no later look at the stored accounts can
+  pick another. That client has no token refresher, so the reads and the
+  one request use the token the command started with, and
+  `signed_in_as_saved` refuses a token of another directory object than
+  the account file records, because every `ENTRA_CONFIG_DIR` shares the
+  credential store.
 - A check that cannot be made refuses. `GraphClient::signed_in_id` is an
-  error when `/me` has no object id; `person` refuses an answer whose id is
-  not the one asked for; `confirm` refuses an empty confirmation word,
-  which Enter or the end of input would match; `refusal` refuses a group
-  whose kind Graph did not return, and reads `DynamicMembership` in
-  `groupTypes` as a rule; `role remove` acts only on a row that names the
-  principal and the role, whatever the filter returned.
+  error when `/me` has no object id; a read by object id (`person`,
+  `get_group`, `get_deleted_group`, `get_directory_object`, a deleted
+  person, and an application or enterprise application live or deleted;
+  `only_this_app` does the same for a lookup by application id and picks
+  none of two) refuses an answer whose id is not the one asked for, because the
+  confirmation shows that answer and the request goes to the id; `confirm`
+  refuses an empty confirmation word, which Enter or the end of input
+  would match; `refusal` refuses a group whose kind Graph did not return,
+  a `Guard` that is not of this group or lacks a property (`present` in
+  `model.rs` tells an absent property from null, which is what Graph
+  returns for a cloud object), and reads `DynamicMembership` in
+  `groupTypes` as a rule; `cloud_only` refuses a person whose
+  `onPremisesSyncEnabled` is absent; `role assign` and `remove` act only
+  on a row that names the principal and the role, whatever the filter
+  returned, and stop at a row without its scope.
 - A group is named by address or object id, and a person, member, owner or
   principal by sign-in name, address or object id. An application is named
   by its application (client) id or an object id. A name is refused before
@@ -481,17 +495,20 @@ Preserve these rules:
   included, changed nothing and is reported without resending; no answer, a
   timeout or a 5xx is unknown.
 - An unknown outcome is settled by one read where a read does not lag: an
-  object read by id after a delete, a restore, an enable or disable, a
-  create or `group update`, a new group looked up by the mail nickname
+  object read by id after a delete, a restore, an enable or disable or a
+  `group update`, a new group looked up by the mail nickname
   the run generated, and an application read by id after `app delete`,
   `restore`, `enable`, `disable` or `require-assignment`. The read settles
   it only when it returns the object
-  asked for, by id: a new person only under exactly the sign-in name that
-  was sent (an address or alias match is somebody else), and a new group
-  only as the one group under a nickname the run generated, never under
-  one the operator chose. A 2xx answer that lacks what the command must
-  report (the new object's id, the invitation link) is unknown too, and
-  `revokeSignInSessions` answering `{"value": false}` is an error. After
+  asked for, by id, with the property in question present in the answer.
+  A new group is settled only as the one group whose own `mailNickname`
+  is the one the run generated, never under one the operator chose. A new
+  person is never settled: nothing in the account says who created it, so
+  a lost `user create` is `WriteOutcomeUnknown`, which names the account
+  that now has exactly that sign-in name, and no password is shown. A 2xx
+  answer that lacks what the command must report (the new object's id,
+  the invitation link, `value: true` from `revokeSignInSessions`) is
+  unknown too, and `{"value": false}` there is an error. After
   an unknown add or removal of a member or owner
   nothing is read, because the member lists are advanced queries that lag.
   What is left is `WriteOutcomeUnknown`, whose advice says whether a second

@@ -266,10 +266,16 @@ warning on standard error."
 Signed-in account to use, by primary email, sign-in name or alias. \
 'entra auth list' shows the accounts.
 
-Without it, user and group commands start with the default account and, when \
-it is refused, retry with each other account signed in to the same directory; \
-'user get --jsonl' does not. licences, reports, mfa, domains and policy use the default account only. \
-audit commands match --account exactly against a \
+Without it, the user and group commands that read start with the default \
+account and, when it is refused, retry with each other account signed in to \
+the same directory; 'user get --jsonl', 'user deleted' and 'user guests' do \
+not. licences, reports, mfa, domains, policy, role, app, device and log use \
+the default account only.
+
+A command that changes the directory never tries another account. It uses \
+the default account, and refuses when that account is no longer signed in; \
+with --account it takes the account's name exactly as 'entra auth list' \
+shows it, not an alias. audit commands match --account exactly against a \
 stored address, and without it use the default or the only stored account."
     )]
     account: Option<String>,
@@ -384,9 +390,10 @@ There is no command that walks the whole tree downwards. Use 'entra user list \
 --manager --json' to export everyone with their manager and build the tree \
 from that.
 
-Without --account, a command refused for the default account is retried with \
-each other account signed in to the same directory; 'user get --jsonl' is \
-not.",
+Without --account, a command that reads and is refused for the default \
+account is retried with each other account signed in to the same directory; \
+'user get --jsonl', 'deleted' and 'guests' are not. A command that changes \
+the directory uses one account and never another.",
         after_help = "\
 Examples:
   entra user get jane.doe@example.com
@@ -411,8 +418,10 @@ get, members and owners take an email address, alias or object id. Group \
 names are not unique, so find a group by name with 'search'.
 
 These commands need GroupMember.Read.All: sign in with 'entra auth login \
---directory --groups'. Without --account, a command refused for the default \
-account is retried with each other account signed in to the same directory.",
+--directory --groups'. Without --account, a command that reads and is \
+refused for the default account is retried with each other account signed \
+in to the same directory. A command that changes a group uses one account \
+and never another.",
         after_help = "\
 Examples:
   entra group get sales-team@example.com
@@ -789,9 +798,9 @@ commands can read groups and their members (needs administrator consent)"
     #[arg(
         long,
         help = "Request Group.ReadWrite.All, with what --groups requests, so the group commands \
-add-member, add-owner, remove-member, remove-owner, delete and restore can change groups. It is the only permission here that \
-can change the directory (needs administrator consent and a role such as Groups Administrator, \
-or ownership of the group)"
+create, update, add-member, add-owner, remove-member, remove-owner, delete and restore can change \
+groups. It changes the directory, as the other flags ending in -write do (needs administrator \
+consent and a role such as Groups Administrator, or ownership of the group)"
     )]
     groups_write: bool,
     #[arg(
@@ -1568,10 +1577,10 @@ async fn run(mut cli: Cli) -> Result<()> {
         Command::User(UserArgs {
             command: UserCommand::Change(change),
         }) => {
-            if let Some(gate) = change.gate() {
-                pass_gate(&cli, gate)?;
-            }
-            let graph = for_change(graph_client(&cli, store).await?, change.gate().is_some());
+            let graph = match change.gate() {
+                Some(gate) => change_client(&cli, store, &pass_gate(&cli, gate)?).await?.0,
+                None => graph_client(&cli, store).await?,
+            };
             let explicit_account = cli.account.is_some();
             crate::user_write::run_user_change(
                 io::stdout(),
@@ -1594,8 +1603,8 @@ async fn run(mut cli: Cli) -> Result<()> {
                 return run_group_change(&cli, &output, store, &write).await;
             }
             if let GroupCommand::Edit(edit) = &args.command {
-                pass_gate(&cli, edit.gate())?;
-                let graph = for_change(graph_client(&cli, store).await?, true);
+                let account = pass_gate(&cli, edit.gate())?;
+                let graph = change_client(&cli, store, &account).await?.0;
                 return crate::group_edit::run_group_edit(
                     io::stdout(),
                     &output,
@@ -1628,15 +1637,14 @@ async fn run(mut cli: Cli) -> Result<()> {
                 })
         }
         Command::Mfa(args) => {
-            let mut changes = false;
-            if let crate::mfa::MfaCommand::Method(method) = &args.command {
-                if let Some(gate) = method.gate() {
-                    pass_gate(&cli, gate)?;
-                    changes = true;
-                }
-            }
-            let (graph, granted_scope) = graph_client_and_scope(&cli, store).await?;
-            let graph = for_change(graph, changes);
+            let gate = match &args.command {
+                crate::mfa::MfaCommand::Method(method) => method.gate(),
+                _ => None,
+            };
+            let (graph, granted_scope) = match gate {
+                Some(gate) => change_client(&cli, store, &pass_gate(&cli, gate)?).await?,
+                None => graph_client_and_scope(&cli, store).await?,
+            };
             let explicit_account = cli.account.is_some();
             run_mfa(&output, &graph, args.command, &granted_scope)
                 .await
@@ -1663,13 +1671,10 @@ async fn run(mut cli: Cli) -> Result<()> {
                 })
         }
         Command::Role(args) => {
-            if let Some(gate) = args.command.gate() {
-                pass_gate(&cli, gate)?;
-            }
-            let graph = for_change(
-                graph_client(&cli, store).await?,
-                args.command.gate().is_some(),
-            );
+            let graph = match args.command.gate() {
+                Some(gate) => change_client(&cli, store, &pass_gate(&cli, gate)?).await?.0,
+                None => graph_client(&cli, store).await?,
+            };
             let explicit_account = cli.account.is_some();
             crate::role::run_role(
                 io::stdout(),
@@ -1684,13 +1689,10 @@ async fn run(mut cli: Cli) -> Result<()> {
             })
         }
         Command::App(args) => {
-            if let Some(gate) = args.command.gate() {
-                pass_gate(&cli, gate)?;
-            }
-            let graph = for_change(
-                graph_client(&cli, store).await?,
-                args.command.gate().is_some(),
-            );
+            let graph = match args.command.gate() {
+                Some(gate) => change_client(&cli, store, &pass_gate(&cli, gate)?).await?.0,
+                None => graph_client(&cli, store).await?,
+            };
             let explicit_account = cli.account.is_some();
             crate::app::run_app(
                 io::stdout(),
@@ -3676,31 +3678,42 @@ fn sku_name_key(name: &str) -> String {
 const AUDIT_COMMANDS: &str = "the audit commands";
 const CHANGE_COMMANDS: &str = "a command that changes the directory";
 
-/// The account a change may run under: the configured default when it is
+/// The account a change runs under: the configured default when it is
 /// stored, the one stored account when there is no default, or `--account`
 /// naming a stored account exactly. A change must never run under an
 /// account nobody chose, so a stale default is not replaced by the next
 /// account, and `--account` is not resolved through aliases, whose lookup
-/// can match on incomplete evidence. No request is made here.
-fn chosen_account_for_change(cli: &Cli) -> Result<()> {
+/// can match on incomplete evidence. No request is made here. The account
+/// is returned and the client is built from it, so nothing that happens to
+/// the stored accounts afterwards can make the command pick another.
+fn chosen_account_for_change(cli: &Cli) -> Result<AccountInfo> {
     let accounts = crate::auth::list_accounts()?;
-    let Some(requested) = cli.account.as_deref().map(str::trim) else {
-        let config = Config::load().map_err(|error| error.context("loading config"))?;
-        return refuse_unresolved_default(&config, &accounts, CHANGE_COMMANDS);
-    };
-    if accounts.is_empty()
-        || accounts
-            .iter()
-            .any(|account| account.email.eq_ignore_ascii_case(requested))
-    {
-        return Ok(());
+    if accounts.is_empty() {
+        return Err(EntraError::message(
+            "no authenticated accounts are available. Run 'entra auth login' first",
+        ));
     }
-    Err(EntraError::message(
-        "a command that changes the directory takes --account as the name of a stored account, exactly as 'entra auth list' shows it, and not an alias",
-    ))
+    if let Some(requested) = cli.account.as_deref().map(str::trim) {
+        return accounts
+            .into_iter()
+            .find(|account| account.email.eq_ignore_ascii_case(requested))
+            .ok_or_else(|| {
+                EntraError::message(
+                    "a command that changes the directory takes --account as the name of a stored account, exactly as 'entra auth list' shows it, and not an alias",
+                )
+            });
+    }
+    let config = Config::load().map_err(|error| error.context("loading config"))?;
+    refuse_unresolved_default(&config, &accounts, CHANGE_COMMANDS)?;
+    ordered_accounts(accounts, &config.default_account)
+        .into_iter()
+        .next()
+        .ok_or_else(|| EntraError::message("no authenticated accounts are available"))
 }
 
-fn pass_gate(cli: &Cli, gate: crate::change::Gate) -> Result<()> {
+/// Decides `--no-write` and `--no-input` for a command that changes the
+/// directory, then names the account it runs under.
+fn pass_gate(cli: &Cli, gate: crate::change::Gate) -> Result<AccountInfo> {
     if cli.no_write {
         return Err(EntraError::WriteRefused {
             command: gate.command,
@@ -3716,17 +3729,64 @@ fn pass_gate(cli: &Cli, gate: crate::change::Gate) -> Result<()> {
     chosen_account_for_change(cli)
 }
 
-/// The client of a command that changes the directory. It never replaces
-/// its access token: a replacement reads the stored credential again by
-/// name, and a credential another process stored in the meantime would
-/// make the checks and the change run as two identities. A 401 then stops
-/// the command, and running it again signs in afresh.
-fn for_change(graph: GraphClient, changes: bool) -> GraphClient {
-    if changes {
-        graph.without_token_refresher()
-    } else {
-        graph
+/// The client of a command that changes the directory, for the account the
+/// gate chose, with the scopes its token was granted.
+///
+/// It never replaces its access token: a replacement reads the stored
+/// credential again by name, and a credential another process stored in
+/// the meantime would make the checks and the change run as two
+/// identities. A 401 then stops the command, and running it again signs in
+/// afresh.
+///
+/// The credential store is shared by every configuration directory, so the
+/// token under this account's name may have been stored by a sign-in as
+/// another directory object. When the account file records its object, the
+/// token must be that object's, or nothing is sent.
+async fn change_client(
+    cli: &Cli,
+    store: Arc<dyn CredentialStore>,
+    account: &AccountInfo,
+) -> Result<(GraphClient, String)> {
+    let config = Config::load().map_err(|error| error.context("loading config"))?;
+    let auth = authenticator_for_account(store, &config, account)?;
+    let token = auth
+        .current_token(&account.email, cli.verbose)
+        .await
+        .map_err(|error| error.context(format!("getting credentials for {}", account.email)))?;
+    let graph = GraphClient::new(
+        token.access_token.clone(),
+        Duration::from_secs(cli.timeout),
+        cli.verbose,
+    )?
+    .with_granted_scopes(&token.scope)
+    .with_client_id(everyday_registration(&config, account).0);
+    let graph = match terminal_progress() {
+        Some(sink) => graph.with_progress(sink),
+        None => graph,
+    };
+    signed_in_as_saved(&graph, account).await?;
+    Ok((graph, token.scope))
+}
+
+/// Refuses a token that belongs to another directory object than the one
+/// the account was saved as. An account file from before the object was
+/// recorded cannot be checked and passes.
+async fn signed_in_as_saved(graph: &GraphClient, account: &AccountInfo) -> Result<()> {
+    if account.object_id.trim().is_empty() {
+        return Ok(());
     }
+    let signed_in = graph.signed_in_id().await?;
+    if account
+        .object_id
+        .trim()
+        .eq_ignore_ascii_case(&signed_in.to_string())
+    {
+        return Ok(());
+    }
+    Err(EntraError::message(format!(
+        "the stored sign-in for {} belongs to another directory object than the one this account was saved as, so the change was not attempted. Nothing was sent; run 'entra auth login' for this account again",
+        sanitize(&account.email)
+    )))
 }
 
 /// Runs a command that changes a group, after the gate. It uses one
@@ -3738,8 +3798,8 @@ async fn run_group_change(
     store: Arc<dyn CredentialStore>,
     write: &crate::group_write::GroupWrite,
 ) -> Result<()> {
-    pass_gate(cli, write.gate())?;
-    let graph = for_change(graph_client(cli, store).await?, true);
+    let account = pass_gate(cli, write.gate())?;
+    let graph = change_client(cli, store, &account).await?.0;
     crate::group_write::run_group_write(
         io::stdout(),
         output,
@@ -8913,5 +8973,43 @@ mod tests {
             stored_access_token(&store, "jane@example.test").as_deref(),
             Some("home-access")
         );
+    }
+
+    #[tokio::test]
+    async fn a_change_refuses_a_token_of_another_object_than_the_account_saved() {
+        use wiremock::matchers::{method, path};
+        const SAVED: &str = "00000000-0000-4000-8000-0000000000a1";
+        const OTHER: &str = "00000000-0000-4000-8000-0000000000a2";
+        // What `/me` answers, and whether the change may go on.
+        for (me, saved, allowed) in [
+            (json!({ "id": SAVED }), SAVED, true),
+            (json!({ "id": SAVED.to_uppercase() }), SAVED, true),
+            (json!({ "id": OTHER }), SAVED, false),
+            // `/me` does not say who is signed in: not proven, so refused.
+            (json!({}), SAVED, false),
+            // An account file from before the object was recorded.
+            (json!({ "id": OTHER }), "", true),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(method("GET"))
+                .and(path("/v1.0/me"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&me))
+                .mount(&server)
+                .await;
+            let graph = GraphClient::new("token", Duration::from_secs(5), false)
+                .unwrap()
+                .with_base_url(format!("{}/v1.0/", server.uri()).parse().unwrap());
+            let saved_account = AccountInfo {
+                object_id: saved.into(),
+                ..account("jane@example.test")
+            };
+            let outcome = signed_in_as_saved(&graph, &saved_account).await;
+            assert_eq!(outcome.is_ok(), allowed, "{me} against {saved:?}");
+            if me["id"] == OTHER && !allowed {
+                let message = outcome.unwrap_err().to_string();
+                assert!(message.contains("another directory object"), "{message}");
+                assert!(message.contains("Nothing was sent"), "{message}");
+            }
+        }
     }
 }

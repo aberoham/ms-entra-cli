@@ -322,8 +322,7 @@ Examples:
         about = "Delete a cloud group (changes the directory)",
         long_about = "\
 Delete a group. Microsoft Entra keeps a deleted group for 30 days, during \
-which an administrator can restore it in the Entra admin centre; this tool \
-does not restore groups. Whatever the group granted (applications, sites, \
+which 'entra group restore' brings it back by object id. Whatever the group granted (applications, sites, \
 licences) stops as soon as it is deleted.
 
 This changes the directory. The command reads the group, shows what it is \

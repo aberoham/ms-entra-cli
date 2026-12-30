@@ -1112,13 +1112,49 @@ fn text<'a>(value: &'a Value, field: &str) -> &'a str {
     value.get(field).and_then(Value::as_str).unwrap_or_default()
 }
 
+/// A read by id or by application id must answer with that application:
+/// the confirmation shows the answer, and the request goes to its id.
+fn another_object() -> EntraError {
+    EntraError::message(
+        "Graph answered the read of this application with another object, or with one that has no id",
+    )
+}
+
+/// The one row a filter on the application id may return. A row for
+/// another application, or a second row, proves nothing about this one.
+fn only_this_app<T>(
+    found: Vec<T>,
+    app_id: Uuid,
+    app_id_of: impl Fn(&T) -> &str,
+) -> Result<Option<T>> {
+    let asked = app_id.to_string();
+    if found
+        .iter()
+        .any(|row| !app_id_of(row).trim().eq_ignore_ascii_case(&asked))
+    {
+        return Err(another_object());
+    }
+    if found.len() > 1 {
+        return Err(EntraError::message(format!(
+            "more than one object has the application id {app_id}; name the one you mean by its object id"
+        )));
+    }
+    Ok(found.into_iter().next())
+}
+
 async fn registration_by_id(graph: &GraphClient, id: Uuid) -> Result<Option<Registration>> {
     let route = ["applications", &id.to_string()];
-    optional(
+    let found: Option<Registration> = optional(
         graph
             .read_one(&route, &[("$select", REGISTRATION)], READ)
             .await,
-    )
+    )?;
+    match found {
+        Some(found) if !found.id.trim().eq_ignore_ascii_case(&id.to_string()) => {
+            Err(another_object())
+        }
+        found => Ok(found),
+    }
 }
 
 /// The app registration an id means: its object id, or its application
@@ -1136,16 +1172,22 @@ async fn registration(graph: &GraphClient, key: Uuid) -> Result<Option<Registrat
             READ,
         )
         .await?;
-    Ok(found.into_iter().next())
+    only_this_app(found, key, |row| &row.app_id)
 }
 
 async fn principal_by_id(graph: &GraphClient, id: Uuid) -> Result<Option<Principal>> {
     let route = ["servicePrincipals", &id.to_string()];
-    optional(
+    let found: Option<Principal> = optional(
         graph
             .read_one(&route, &[("$select", PRINCIPAL)], READ)
             .await,
-    )
+    )?;
+    match found {
+        Some(found) if !found.id.trim().eq_ignore_ascii_case(&id.to_string()) => {
+            Err(another_object())
+        }
+        found => Ok(found),
+    }
 }
 
 async fn principal_by_app_id(graph: &GraphClient, app_id: Uuid) -> Result<Option<Principal>> {
@@ -1158,7 +1200,7 @@ async fn principal_by_app_id(graph: &GraphClient, app_id: Uuid) -> Result<Option
             READ,
         )
         .await?;
-    Ok(found.into_iter().next())
+    only_this_app(found, app_id, |row| &row.app_id)
 }
 
 /// The enterprise application an id means: its object id, or the
@@ -2047,6 +2089,9 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                     .await,
             )?;
             if let Some(registration) = registration {
+                if !registration.id.trim().eq_ignore_ascii_case(&text_id) {
+                    return Err(another_object());
+                }
                 // Restoring a registration leaves its enterprise application
                 // deleted, as a live tenant showed, so say where that one is.
                 let gone = deleted_items(graph, "microsoft.graph.servicePrincipal").await?;
@@ -2088,6 +2133,9 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                     "no deleted app registration or enterprise application has the object id {id}. Microsoft Entra keeps one for 30 days; list them with 'entra app deleted'"
                 )));
             };
+            if !principal.id.trim().eq_ignore_ascii_case(&text_id) {
+                return Err(another_object());
+            }
             let who = label(&principal.display_name, &principal.app_id);
             step(
                 Step::new(
@@ -5114,5 +5162,75 @@ mod tests {
             }
             assert!(changes(&server).await.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_answers_with_another_application_changes_nothing() {
+        // By object id: the answer is some other registration.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/applications/{OBJ}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": SP, "appId": APP, "displayName": "Somebody else's"
+            })))
+            .mount(&server)
+            .await;
+        let delete = AppChange::Delete {
+            app: OBJ.into(),
+            flags: flags(true),
+        };
+        let (outcome, _) = run(&server, &delete, OutputFormat::Table).await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("another object"), "{message}");
+        assert!(changes(&server).await.is_empty());
+
+        // By application id: the filter returned a row for another one.
+        assert!(only_this_app(
+            vec![Registration {
+                id: OBJ.into(),
+                app_id: SP.into(),
+                ..Registration::default()
+            }],
+            Uuid::parse_str(APP).unwrap(),
+            |row| &row.app_id,
+        )
+        .is_err());
+        // Two rows for the same application id: none is picked.
+        let twice = vec![
+            Registration {
+                id: OBJ.into(),
+                app_id: APP.into(),
+                ..Registration::default()
+            },
+            Registration {
+                id: SP.into(),
+                app_id: APP.to_uppercase(),
+                ..Registration::default()
+            },
+        ];
+        let error = only_this_app(twice, Uuid::parse_str(APP).unwrap(), |row| &row.app_id)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("more than one object"), "{error}");
+
+        // A deleted object that is not the one asked for is not restored.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1.0/directory/deletedItems/microsoft.graph.application/{OBJ}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": SP, "appId": APP, "displayName": "Old app"
+            })))
+            .mount(&server)
+            .await;
+        let restore = AppChange::Restore {
+            id: OBJ.into(),
+            flags: flags(true),
+        };
+        let (outcome, _) = run(&server, &restore, OutputFormat::Table).await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("another object"), "{message}");
+        assert!(changes(&server).await.is_empty());
     }
 }
