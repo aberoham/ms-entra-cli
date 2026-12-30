@@ -59,7 +59,7 @@ that account.
 | `User-LifeCycleInfo.Read.All` | Yes | `--lifecycle` | `employeeLeaveDateTime` in `--all` and `--group organisation` | Read users' lifecycle dates, including scheduled leave dates |
 | `GroupMember.Read.All` | Yes | `--groups`, `--groups-write` | `entra user groups`, `entra group`, group targets in `entra mfa coverage` | Read all groups' basic properties and memberships |
 | `LicenseAssignment.Read.All` | Yes | `--licences` | `entra licences list`; licence names in `licences holders --sku` | Read subscribed stock-keeping units (SKUs) and user licence assignments |
-| `Reports.Read.All` | Yes | `--reports` | `entra reports copilot-usage`, `copilot-summary`, `copilot-trend` | Read Microsoft 365 usage reports, including per-user activity |
+| `Reports.Read.All` | Yes | `--reports` | `entra reports copilot-usage`, `copilot-summary`, `copilot-trend`; `entra group list --activity` | Read Microsoft 365 usage reports, including per-user activity |
 | `ReportSettings.Read.All` | Yes | `--reports` | `entra reports settings` | Read tenant report settings, such as whether user names are concealed |
 | `Domain.Read.All` | Yes | `--domains` | `entra domains list`, `entra domains federation`, `entra mfa coverage` | Read the tenant's domains and their properties |
 | `Domain-InternalFederation.Read.All` | Yes | `--domains` | `entra domains federation`, `entra mfa coverage` | Read the federation settings of the tenant's federated domains |

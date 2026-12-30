@@ -276,6 +276,19 @@ pub mod columns {
     pub const GROUP_LIST: &[&str] = &[
         "NAME", "EMAIL", "KIND", "SOURCE", "OWNERS", "MEMBERS", "CREATED", "FINDINGS", "ID",
     ];
+    /// `GROUP_LIST` with `--activity`.
+    pub const GROUP_LIST_ACTIVITY: &[&str] = &[
+        "NAME",
+        "EMAIL",
+        "KIND",
+        "SOURCE",
+        "OWNERS",
+        "MEMBERS",
+        "CREATED",
+        "LAST ACTIVITY",
+        "FINDINGS",
+        "ID",
+    ];
     pub const SKUS: &[&str] = &["SKU", "ID", "ASSIGNED", "ENABLED"];
     pub const LICENCE_HOLDERS: &[&str] = &["NAME", "SIGN-IN NAME", "COMPANY", "DEPARTMENT"];
     pub const COMPANY_COUNTS: &[&str] = &["COMPANY", "HOLDERS"];

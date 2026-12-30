@@ -8,6 +8,7 @@
 //! for a sign-in that holds `GroupMember.Read.All` (seen live: 403
 //! `Authorization_RequestDenied`).
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use clap::{Args, ValueEnum};
@@ -64,6 +65,73 @@ pub struct GroupList {
         help = "Show only groups with this finding (repeatable; a group with any of them is shown). Reads only the owners or only the members when no finding named needs the other; the findings shown then leave out the side that was not read"
     )]
     pub finding: Vec<Finding>,
+    #[arg(
+        long,
+        help = "Add the last activity of each Microsoft 365 group, from Microsoft's usage report (needs Reports.Read.All)"
+    )]
+    pub activity: bool,
+}
+
+/// A row of Microsoft's activity report for Microsoft 365 groups.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportedGroup {
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    last_activity_date: Option<String>,
+    #[serde(default)]
+    report_refresh_date: Option<String>,
+}
+
+/// What the activity report says about one group.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Activity {
+    /// `null` when the report has the group and gives no date.
+    pub last_activity_date: Option<String>,
+    /// The latest day the report covers.
+    pub report_refresh_date: Option<String>,
+}
+
+/// The report by object id, in lower case. A report that conceals names
+/// conceals the ids as well, so one that matches none of the directory's
+/// Microsoft 365 groups is refused: every group would look unreported.
+fn activity_by_group(
+    report: Vec<ReportedGroup>,
+    groups: &[ListedGroup],
+) -> Result<HashMap<String, Activity>> {
+    let day = |date: Option<String>| date.filter(|date| !date.trim().is_empty());
+    let reported = !report.is_empty();
+    let mut found: HashMap<String, Activity> = HashMap::new();
+    for row in report {
+        let Some(id) = row.group_id.filter(|id| !id.trim().is_empty()) else {
+            continue;
+        };
+        let activity = found.entry(id.trim().to_lowercase()).or_default();
+        // The dates are ISO 8601, so the later one sorts last.
+        activity.last_activity_date = activity
+            .last_activity_date
+            .take()
+            .max(day(row.last_activity_date));
+        activity.report_refresh_date = activity
+            .report_refresh_date
+            .take()
+            .max(day(row.report_refresh_date));
+    }
+    let mut m365 = groups
+        .iter()
+        .filter(|group| group.group.kind() == GroupKind::M365)
+        .peekable();
+    if reported
+        && m365.peek().is_some()
+        && !m365.any(|group| found.contains_key(&group.group.id.to_lowercase()))
+    {
+        return Err(EntraError::message(
+            "the activity report matches none of the directory's Microsoft 365 groups, most likely because the tenant conceals names in usage reports; 'entra reports settings' shows that setting. Run the command without --activity to list the groups",
+        ));
+    }
+    Ok(found)
 }
 
 /// A reason a cloud group may be a candidate for pruning. A finding is a
@@ -212,6 +280,10 @@ pub struct GroupReview {
     /// `null` when the members were not read: the group is managed on
     /// premises, or it was deleted meanwhile.
     pub members: Option<Tally>,
+    /// Only with `--activity`; `null` when the report has no row for the
+    /// group, which it has only for Microsoft 365 groups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Option<Activity>>,
     pub findings: Vec<Finding>,
 }
 
@@ -262,6 +334,7 @@ impl GroupReview {
                 .map_or(0, |licences| licences.len()),
             owners,
             members,
+            activity: None,
             findings,
         }
     }
@@ -298,6 +371,16 @@ impl GroupList {
             && self
                 .source
                 .is_none_or(|source| group.group.source() == source)
+    }
+
+    /// Checks the options before sign-in.
+    pub fn validate(&self) -> Result<()> {
+        if self.activity && self.kind.is_some_and(|kind| kind != GroupKind::M365) {
+            return Err(EntraError::message(
+                "--activity covers Microsoft 365 groups only; use it with --kind m365, or without --kind",
+            ));
+        }
+        Ok(())
     }
 
     /// Which of a group's owners and members the output needs. Naming only
@@ -458,24 +541,54 @@ pub async fn run_group_list(
     graph: &GraphClient,
     list: &GroupList,
 ) -> Result<()> {
+    // First, so that a refusal does not come after minutes of other reads.
+    let report: Option<Vec<ReportedGroup>> = if list.activity {
+        Some(graph.group_activity_report().await?)
+    } else {
+        None
+    };
     let mut groups: Vec<ListedGroup> = graph.list_groups(LIST_FIELDS).await?;
+    let activity = report
+        .map(|report| activity_by_group(report, &groups))
+        .transpose()?;
+    if activity.as_ref().is_some_and(HashMap::is_empty) {
+        eprintln!(
+            "notice: Microsoft's activity report holds no groups, so no activity is shown; a new tenant's reports can take some days"
+        );
+    }
     groups.retain(|group| list.selects(group));
     let (mut rows, refused) = review(graph, groups, list.needs()).await?;
     if !refused.is_empty() {
         eprintln!("{}", refused_notice(&refused));
     }
     rows.retain(|row| list.keeps(row));
-    write_reviews(writer, output, &rows)
+    if let Some(activity) = activity {
+        for row in &mut rows {
+            row.activity = Some(activity.get(&row.id.to_lowercase()).cloned());
+        }
+    }
+    write_reviews(writer, output, &rows, list.activity)
 }
 
 fn count_cell(tally: Option<Tally>) -> String {
     tally.map_or_else(|| "-".to_owned(), |tally| tally.count.to_string())
 }
 
+/// The day of the last activity, `none` for a group the report has without
+/// one, and `-` for a group it does not have.
+fn activity_cell(activity: Option<&Activity>) -> String {
+    match activity.map(|activity| activity.last_activity_date.as_deref()) {
+        None => "-".to_owned(),
+        Some(None) => "none".to_owned(),
+        Some(Some(date)) => sanitize(date.get(..10).unwrap_or(date)),
+    }
+}
+
 fn write_reviews(
     mut writer: impl Write,
     output: &OutputOptions,
     rows: &[GroupReview],
+    activity: bool,
 ) -> Result<()> {
     if output.format == OutputFormat::Json {
         let value = output.wrapped_rows_json_value(rows, GroupReview::wrap_untrusted)?;
@@ -489,7 +602,7 @@ fn write_reviews(
         .iter()
         .map(|row| {
             let findings: Vec<&str> = row.findings.iter().map(|finding| finding.label()).collect();
-            vec![
+            let mut cells = vec![
                 sanitize(&row.display_name),
                 sanitize(&row.mail),
                 row.kind.label().to_owned(),
@@ -497,12 +610,21 @@ fn write_reviews(
                 count_cell(row.owners),
                 count_cell(row.members),
                 sanitize(row.created_date_time.get(..10).unwrap_or("")),
-                findings.join(","),
-                sanitize(&row.id),
-            ]
+            ];
+            if activity {
+                let known = row.activity.as_ref().and_then(Option::as_ref);
+                cells.push(activity_cell(known));
+            }
+            cells.extend([findings.join(","), sanitize(&row.id)]);
+            cells
         })
         .collect();
-    write_rows(&mut writer, output, columns::GROUP_LIST, &table)
+    let columns = if activity {
+        columns::GROUP_LIST_ACTIVITY
+    } else {
+        columns::GROUP_LIST
+    };
+    write_rows(&mut writer, output, columns, &table)
 }
 
 #[cfg(test)]
@@ -534,7 +656,166 @@ mod tests {
             source: None,
             flagged: false,
             finding: Vec::new(),
+            activity: false,
         }
+    }
+
+    async fn mount_report(server: &MockServer, rows: Value) {
+        Mock::given(method("GET"))
+            .and(path(
+                "/beta/reports/getOffice365GroupsActivityDetail(period='D180')",
+            ))
+            .and(query_param("$format", "application/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": rows })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    fn m365(last: u32, name: &str) -> Value {
+        let mut group = security(last, name);
+        group["groupTypes"] = json!(["Unified"]);
+        group["mailEnabled"] = json!(true);
+        group["securityEnabled"] = json!(false);
+        group
+    }
+
+    #[tokio::test]
+    async fn activity_is_joined_by_object_id_and_shown_only_when_asked_for() {
+        let server = MockServer::start().await;
+        let groups = json!([
+            m365(1, "a used"),
+            m365(2, "b quiet"),
+            m365(3, "c unreported"),
+            security(4, "d security")
+        ]);
+        mount_list(&server, groups).await;
+        for last in 1..=4 {
+            mount_related(&server, last, "owners", json!([])).await;
+            mount_related(&server, last, "members", json!([])).await;
+        }
+        let row = |id: String, date: Value| {
+            json!({"groupId": id, "lastActivityDate": date, "reportRefreshDate": "2026-12-28",
+                   "groupDisplayName": "x", "isDeleted": false, "reportPeriod": "180"})
+        };
+        let report = json!([
+            row(id(1).to_uppercase(), json!("2026-12-01")),
+            // A second row for one group: the later day counts.
+            row(id(1), json!("2026-11-01")),
+            row(id(2), json!(null)),
+            row(id(77), json!("2026-12-02")),
+        ]);
+        mount_report(&server, report).await;
+        let list = GroupList {
+            activity: true,
+            ..all()
+        };
+        let written = listed(&server, &list).await;
+        let rows = &written["results"];
+        assert_eq!(
+            rows[0]["activity"],
+            json!({"lastActivityDate": "2026-12-01", "reportRefreshDate": "2026-12-28"})
+        );
+        assert_eq!(rows[1]["activity"]["lastActivityDate"], Value::Null);
+        assert!(rows[1]["activity"].is_object());
+        assert_eq!(rows[2].get("activity"), Some(&Value::Null));
+        assert_eq!(rows[3].get("activity"), Some(&Value::Null));
+        // It is no finding, and takes none away.
+        assert_eq!(rows[0]["findings"], json!(["no-owner", "no-members"]));
+    }
+
+    #[test]
+    fn the_activity_column_tells_none_from_unreported() {
+        let mut rows = vec![
+            row(m365(1, "used"), None, None),
+            row(m365(2, "quiet"), None, None),
+            row(m365(3, "unreported"), None, None),
+        ];
+        rows[0].activity = Some(Some(Activity {
+            last_activity_date: Some("2026-12-01".into()),
+            report_refresh_date: None,
+        }));
+        rows[1].activity = Some(Some(Activity::default()));
+        rows[2].activity = Some(None);
+        let cells = |activity: bool| {
+            let mut out = Vec::new();
+            write_reviews(&mut out, &options(OutputFormat::Plain), &rows, activity).unwrap();
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(|line| line.split('\t').map(str::to_owned).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let with = cells(true);
+        assert_eq!(with[0].len(), columns::GROUP_LIST_ACTIVITY.len());
+        let shown: Vec<&str> = with.iter().map(|line| line[7].as_str()).collect();
+        assert_eq!(shown, ["2026-12-01", "none", "-"]);
+        assert_eq!(with[0][9], id(1));
+        // Without the option the columns are the ones scripts know.
+        let without = cells(false);
+        assert_eq!(without[0].len(), columns::GROUP_LIST.len());
+        assert_eq!(without[0][8], id(1));
+    }
+
+    #[tokio::test]
+    async fn a_report_that_cannot_be_matched_or_read_stops_before_the_group_reads() {
+        let list = GroupList {
+            activity: true,
+            ..all()
+        };
+        let run = |server: MockServer| {
+            let list = list.clone();
+            async move {
+                let mut written = Vec::new();
+                let error = run_group_list(
+                    &mut written,
+                    &options(OutputFormat::Json),
+                    &graph_for(&server),
+                    &list,
+                )
+                .await
+                .unwrap_err();
+                assert!(written.is_empty());
+                (error, server.received_requests().await.unwrap().len())
+            }
+        };
+        // Concealed: opaque ids, or one id for every row.
+        for concealed in ["4F2A9C0B", "00000000-0000-0000-0000-000000000000"] {
+            let server = MockServer::start().await;
+            mount_list(&server, json!([m365(1, "a")])).await;
+            mount_report(
+                &server,
+                json!([{"groupId": concealed, "lastActivityDate": "2026-12-01"}]),
+            )
+            .await;
+            let (error, requests) = run(server).await;
+            assert!(error.to_string().contains("conceals names"), "{error}");
+            assert_eq!(requests, 2);
+        }
+        // Refused: the reports sign-in is named, and nothing else was read.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {"code": "S2SUnauthorized", "message": "Invalid permission."}
+            })))
+            .mount(&server)
+            .await;
+        let (error, requests) = run(server).await;
+        assert!(error.is_permission());
+        assert!(error.to_string().contains("--reports"), "{error}");
+        assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn activity_is_refused_for_a_kind_the_report_does_not_cover() {
+        let with = |kind| GroupList {
+            activity: true,
+            kind,
+            ..all()
+        };
+        assert!(with(None).validate().is_ok());
+        assert!(with(Some(GroupKind::M365)).validate().is_ok());
+        assert!(with(Some(GroupKind::Security)).validate().is_err());
     }
 
     fn id(last: u32) -> String {
@@ -985,12 +1266,12 @@ mod tests {
             Some(json!([user(true, false)])),
         )];
         let mut table = Vec::new();
-        write_reviews(&mut table, &options(OutputFormat::Table), &reviewed).unwrap();
+        write_reviews(&mut table, &options(OutputFormat::Table), &reviewed, false).unwrap();
         let table = String::from_utf8(table).unwrap();
         assert!(table.contains("evil name"), "{table}");
         assert!(table.contains("no-owner") && table.contains("2026-12-30"));
         let mut plain = Vec::new();
-        write_reviews(&mut plain, &options(OutputFormat::Plain), &reviewed).unwrap();
+        write_reviews(&mut plain, &options(OutputFormat::Plain), &reviewed, false).unwrap();
         assert_eq!(
             String::from_utf8(plain).unwrap(),
             format!(
@@ -1003,7 +1284,7 @@ mod tests {
             wrap_untrusted: true,
             ..options(OutputFormat::Json)
         };
-        write_reviews(&mut json_out, &wrapped, &reviewed).unwrap();
+        write_reviews(&mut json_out, &wrapped, &reviewed, false).unwrap();
         let value: Value = serde_json::from_slice(&json_out).unwrap();
         let name = value["results"][0]["displayName"].as_str().unwrap();
         assert!(name.starts_with("[UNTRUSTED:") && name.contains("evil\u{202e}\tname"));
@@ -1015,10 +1296,10 @@ mod tests {
         // Owners and members that were not read print as a dash.
         let unread = [row(security(2, "synced"), None, None)];
         let mut plain = Vec::new();
-        write_reviews(&mut plain, &options(OutputFormat::Plain), &unread).unwrap();
+        write_reviews(&mut plain, &options(OutputFormat::Plain), &unread, false).unwrap();
         assert!(String::from_utf8(plain).unwrap().contains("\t-\t-\t"));
         let mut none = Vec::new();
-        write_reviews(&mut none, &options(OutputFormat::Table), &[]).unwrap();
+        write_reviews(&mut none, &options(OutputFormat::Table), &[], false).unwrap();
         assert_eq!(String::from_utf8(none).unwrap(), "No groups match.\n");
     }
 

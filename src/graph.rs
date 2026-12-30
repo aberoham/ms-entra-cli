@@ -1397,6 +1397,23 @@ impl GraphClient {
             .map_err(|error| report_refusal(error, "reading the Copilot usage report"))
     }
 
+    /// Reads Microsoft's activity report for Microsoft 365 groups over 180
+    /// days, the longest period it has. From the beta endpoint for the same
+    /// reason as `copilot_report`: v1.0 documents only CSV.
+    pub async fn group_activity_report<T: DeserializeOwned>(&self) -> Result<Vec<T>> {
+        let mut url = self.base_url.join(BETA_FROM_V1)?;
+        url.path_segments_mut()
+            .map_err(|_| EntraError::message("Graph base URL cannot hold path segments"))?
+            .pop_if_empty()
+            .push("reports")
+            .push("getOffice365GroupsActivityDetail(period='D180')");
+        url.query_pairs_mut()
+            .append_pair("$format", "application/json");
+        self.get_all_pages(url, None)
+            .await
+            .map_err(|error| report_refusal(error, "reading the group activity report"))
+    }
+
     /// Reads the tenant's report settings. `displayConcealedNames` is true
     /// when usage reports replace names and addresses with opaque codes.
     pub async fn report_settings(&self) -> Result<ReportSettings> {

@@ -87,7 +87,7 @@ entra auth login --browser --directory \
   licence name in `licences holders --sku` need, together with a role such as
   Directory Readers. A stock-keeping unit (SKU) id in `--sku` needs only `User.Read.All`.
 - `--reports` adds `Reports.Read.All` and `ReportSettings.Read.All`, which the
-  `reports` commands need, together with a role such as Reports Reader or AI
+  `reports` commands and `group list --activity` need, together with a role such as Reports Reader or AI
   Administrator. Global Reader cannot read per-person `copilot-usage` rows.
 - `--domains` adds `Domain.Read.All` and `Domain-InternalFederation.Read.All`
   for the `domains` commands; `--policies` adds `Policy.Read.All` for the
@@ -145,13 +145,17 @@ entra group owners <email|id>         Owners Graph returns; empty is not proof
                                       groups keep theirs in Active Directory)
 entra group search <text> [-n 25]     Groups by name or address prefix
 entra group list [--kind KIND] [--source cloud|on-premises] [--flagged]
-                 [--finding no-owner|no-enabled-owner|no-members|no-enabled-member]
+                 [--finding no-owner|no-enabled-owner|no-members|no-enabled-member] [--activity]
                                       Every group with owner and direct-member
                                       counts and pruning findings; two reads
                                       per cloud group, so narrow a large
                                       directory with `--kind`; `--finding`
                                       for owners or members alone reads
-                                      only those (the other count is null)
+                                      only those (the other count is null);
+                                      `--activity` adds each Microsoft 365
+                                      group's last active day, needs the
+                                      `--reports` sign-in, leaves out Teams
+                                      messages, and is not proof of disuse
 entra group deleted                   groups deleted in the last 30 days,
                                       which 'group restore' can bring back
 entra group create --name NAME [--description TEXT] [--m365] [--owner USER]
