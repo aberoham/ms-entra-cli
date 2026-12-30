@@ -106,12 +106,21 @@ The built-in scope flags do not request `Directory.Read.All`, `Group.Read.All`
 or any write permission, except the six flags described below: the five
 whose names end in `-write`, and `--apps-consent`. However,
 `auth login` and `auth refresh` accept
-arbitrary `--scope` values without a read-only allowlist, with two
-exceptions that are refused: audit scopes (`AuditLogsQuery*`), and the
-permissions of those six flags unless that flag is given, so that
-each of those is requested only through its own flag. `--scope` still
-accepts any other write permission of Microsoft Graph, which no command of
-this tool uses. The setup script
+`--scope` values without a read-only allowlist, with three exceptions that
+are refused:
+
+- audit scopes (`AuditLogsQuery*`);
+- a permission that can change what one of those six flags covers, such as
+  `Group.ReadWrite.All`, `GroupMember.ReadWrite.All` or `User.ReadWrite`,
+  unless that flag is given;
+- `Directory.ReadWrite.All`, `Directory.AccessAsUser.All` and `.default`,
+  which cover every kind of change, whatever flags are given.
+
+`--scope` still accepts a write permission for something `entra` cannot
+change, such as `Mail.ReadWrite`. A sign-in made with an earlier version
+keeps the permissions it has: if it holds one that is refused now, remove the
+consent for it from the app registration and sign in again, or pass
+`--no-write`. The setup script
 likewise accepts custom `SCOPES`. Every Graph request that `entra` sends uses
 HTTP `GET`, so its directory commands remain read-only, except two kinds:
 `entra audit query create` sends a `POST` that creates an audit log query, and
@@ -159,7 +168,8 @@ permission, which is why they have a flag of their own, apart from
   they may do in the Entra admin centre.
 
 A sign-in made without one of these flags cannot make that kind of change,
-whatever command is run. `--no-write` refuses every one of these commands in
+whatever command is run, unless it dates from an earlier version and holds a broader permission.
+`--no-write` refuses every one of these commands in
 any case.
 
 When Graph refuses a command and the sign-in already holds the permission

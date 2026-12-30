@@ -164,7 +164,8 @@ then refresh or sign in again. If they do not need it, omit
 
 `entra` identifies this Graph code directly. A focused activity request returns
 the role guidance, while `--all --sign-in-activity` warns and retries the full
-record without the unavailable field.
+record without the unavailable field. `entra log audit` needs a role as well
+and names it when Graph sends this code.
 
 ## "X has no manager recorded in the directory"
 

@@ -57,7 +57,9 @@ cargo build --release
   queries (`$count=true`, which makes `get_with_token` send
   `ConsistencyLevel: eventual`) and joined into derived rows with pruning
   findings. Graph refuses `$expand` of owners or members on the group list
-  under `GroupMember.Read.All`, so do not go back to it.
+  under `GroupMember.Read.All`, so do not go back to it. `--finding` naming
+  only owner or only member findings leaves the other unread. A group Graph
+  refuses to show keeps its row; the command fails only when it shows none.
   `src/group_write.rs` implements the commands that change a group's
   members and owners, delete it or restore it, and `src/group_edit.rs`
   implements `group create` and `group update`.
@@ -414,7 +416,9 @@ Preserve these rules:
   (`Application.ReadWrite.All`) and `--apps-consent` (`SCOPES_APPS_CONSENT`
   in `auth.rs`, kept apart because it can grant any application any
   permission). No other flag requests one of
-  them, `--scope` refuses one whose flag is absent (`refuse_write_scopes`),
+  them, `--scope` refuses any permission that is not a known read of the
+  kinds of object these commands change when the flag is absent, and always
+  refuses `Directory` writes and `.default` (`refuse_write_scopes`),
   `auth login --audit` refuses all of the flags, and
   `contrib/create-entra-app.sh` grants none unless `SCOPES` names it.
 - Check order: arguments, then `--no-write`, then `--no-input` (refused

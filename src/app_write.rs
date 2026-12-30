@@ -39,6 +39,7 @@ const WRITE_REMEDY: &str = "Have an administrator grant it, then run 'entra auth
 const CONSENT_REMEDY: &str = "Have an administrator grant it, then run 'entra auth refresh --apps-consent'. The signed-in account must also be a Cloud Application Administrator, or a Privileged Role Administrator for an application permission of Microsoft Graph";
 const RESTORE_ADVICE: &str =
     "See 'entra app get' and 'entra app deleted'. Running the same command again is safe";
+const OWN_ASSIGNMENT: &str = "This is the application this command signs in through: an account that is not assigned to it can then no longer use entra.";
 const RERUN_SAFE: &str =
     "See the application with 'entra app get'. Running the same command again is safe";
 
@@ -1073,6 +1074,18 @@ struct Permission {
     display_name: String,
 }
 
+impl Permission {
+    /// What a sentence calls it. An application can define a role with no
+    /// value, so the display name and then the id stand in.
+    fn label(&self) -> String {
+        [&self.value, &self.display_name, &self.id]
+            .into_iter()
+            .map(|text| sanitize(text))
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Principal {
@@ -1905,7 +1918,10 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                     what.push(format!("rename it to {:?}", sanitize(name)));
                 }
             }
-            registration.was_read(platform.key(), "redirect addresses")?;
+            // A rename alone sends no list back, so it needs none read.
+            if !add_redirect_uri.is_empty() || !remove_redirect_uri.is_empty() {
+                registration.was_read(platform.key(), "redirect addresses")?;
+            }
             let current = platform.uris(&registration);
             let wanted_gone: Vec<&str> = remove_redirect_uri.iter().map(|uri| uri.trim()).collect();
             let (removed, mut uris): (Vec<String>, Vec<String>) = current
@@ -2398,6 +2414,15 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             let mut properties = Map::new();
             properties.insert("appRoleAssignmentRequired".to_owned(), json!(*on));
             let own = *on && graph.is_own_application(&principal.app_id);
+            // In the report as well, because --yes asks no question.
+            let (report, warned) = if own {
+                (
+                    report.field("warning", OWN_ASSIGNMENT),
+                    format!(" {OWN_ASSIGNMENT}"),
+                )
+            } else {
+                (report, String::new())
+            };
             step(
                 Step::new(
                     report,
@@ -2411,16 +2436,12 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                     format!("change the assignment requirement of service principal {id}"),
                     "updated",
                     if *on {
-                        format!("Only assigned people can now sign in to {who}.")
+                        format!("Only assigned people can now sign in to {who}.{warned}")
                     } else {
                         format!("Everyone in the tenant can now sign in to {who}.")
                     },
                 )
-                .note(if own {
-                    "This is the application this command signs in through: an account that is not assigned to it can then no longer use entra."
-                } else {
-                    ""
-                }),
+                .note(if own { OWN_ASSIGNMENT } else { "" }),
             )
         }
         AppChange::AddPermission {
@@ -2966,10 +2987,8 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                     .iter()
                     .find(|role| role.id.eq_ignore_ascii_case(&assigned.app_role_id))
                 {
-                    Some(role) if !role.value.is_empty() => {
-                        format!("the role {}", sanitize(&role.value))
-                    }
-                    _ => format!("the role {}", sanitize(&assigned.app_role_id)),
+                    Some(role) => format!("the role {}", role.label()),
+                    None => format!("the role {}", sanitize(&assigned.app_role_id)),
                 }
             };
             let needs = assignment_needs(if assign {
@@ -2987,7 +3006,7 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                 }
                 let role_id = named.map_or(DEFAULT_ACCESS, |role| role.id.as_str());
                 let with = match named {
-                    Some(role) => format!("the role {}", sanitize(&role.value)),
+                    Some(role) => format!("the role {}", role.label()),
                     None => "default access".to_owned(),
                 };
                 step(
@@ -3060,8 +3079,10 @@ pub async fn run_app_change(
         Planned::Step(step) => step,
     };
     if flags.dry_run {
-        let sentence = format!("Would {}. Nothing was sent.", step.plan);
-        return step.report.write(writer, output, &sentence);
+        // What a confirmation would add belongs in the dry run too.
+        let sentence = format!("Would {}. Nothing was sent. {}", step.plan, step.note);
+        let sentence = sentence.trim_end();
+        return step.report.write(writer, output, sentence);
     }
     confirm(
         asker,
@@ -3100,6 +3121,7 @@ pub async fn run_app_change(
             if !settled(graph, &step.request).await {
                 return Err(unknown(step.ids, reason, step.advice));
             }
+            step.report.set("confirmedByReading", true);
             String::new()
         }
     };
@@ -4220,7 +4242,55 @@ mod tests {
         let (outcome, written) = run(&lost, &sure, OutputFormat::Plain).await;
         outcome.unwrap();
         assert!(written.contains("outcome\tdeleted\n"), "{written}");
+        assert!(written.contains("confirmedByReading\ttrue\n"), "{written}");
         assert_eq!(changes(&lost).await.len(), 1);
+    }
+
+    #[test]
+    fn a_role_without_a_value_is_called_by_its_name_or_id() {
+        let role = |value: &str, name: &str| Permission {
+            id: ROLE_ALL.into(),
+            value: value.into(),
+            display_name: name.into(),
+        };
+        assert_eq!(role("Payroll.Read", "Payroll").label(), "Payroll.Read");
+        assert_eq!(role("", "Payroll").label(), "Payroll");
+        assert_eq!(role("", " ").label(), ROLE_ALL);
+    }
+
+    #[tokio::test]
+    async fn a_rename_does_not_need_the_redirect_addresses() {
+        let server = MockServer::start().await;
+        let mut registration = registration_json();
+        registration["web"] = Value::Null;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/applications/{OBJ}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(registration))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(format!("/v1.0/applications/{OBJ}")))
+            .and(body_json(json!({ "displayName": "Renamed" })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let update = |add: Vec<String>| AppChange::Update {
+            app: OBJ.into(),
+            name: Some("Renamed".into()),
+            add_redirect_uri: add,
+            remove_redirect_uri: vec![],
+            platform: Platform::Web,
+            flags: flags(true),
+        };
+        let (outcome, _) = run(&server, &update(vec![]), OutputFormat::Plain).await;
+        outcome.unwrap();
+        let add = update(vec!["https://app.example.test/cb".into()]);
+        let (outcome, _) = run(&server, &add, OutputFormat::Plain).await;
+        assert!(outcome
+            .unwrap_err()
+            .to_string()
+            .contains("without its redirect addresses"));
     }
 
     #[tokio::test]
@@ -4782,6 +4852,28 @@ mod tests {
             off: false,
             flags: flags(false),
         };
+        for asked in [
+            flags(true),
+            WriteFlags {
+                yes: false,
+                dry_run: true,
+            },
+        ] {
+            let unasked = AppChange::RequireAssignment {
+                app: SP.into(),
+                on: true,
+                off: false,
+                flags: asked,
+            };
+            for format in [OutputFormat::Table, OutputFormat::Json] {
+                let (outcome, written) = run_as(&own, &unasked, &mut nobody(), format).await;
+                outcome.unwrap();
+                assert!(
+                    written.contains("can then no longer use entra"),
+                    "{written}"
+                );
+            }
+        }
         let mut asker = Typed(vec!["yes"], Vec::new());
         let (outcome, _) = run_as(&own, &require, &mut asker, OutputFormat::Plain).await;
         outcome.unwrap();
@@ -4799,7 +4891,8 @@ mod tests {
         let (outcome, written) = run(&server, &open, OutputFormat::Plain).await;
         outcome.unwrap();
         assert!(written.contains("outcome\tunchanged\n"), "{written}");
-        assert_eq!(changes(&server).await.len(), 2);
+        // The disable, and one for each of the three runs that sent it.
+        assert_eq!(changes(&server).await.len(), 4);
     }
 
     #[tokio::test]

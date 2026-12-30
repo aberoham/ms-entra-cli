@@ -591,7 +591,7 @@ fn check_address(address: &str, what: &str) -> Result<()> {
         || address.len() > 113
         || address
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || "\"'<>\\,;:()[]".contains(c))
+            .any(|c| c.is_control() || c.is_whitespace() || "\"<>\\,;:()[]".contains(c))
     {
         return Err(EntraError::message(format!(
             "{what} must be an address such as alex@example.com"
@@ -1373,7 +1373,7 @@ async fn licence(
             return Err(unknown(
                 format!("{action} {sku_id} for user {id}"),
                 reason,
-                "See the person's licences with 'entra user get <USER> --group licences' before trying again",
+                "See who holds the licence with 'entra licences holders --sku <SKU>' before trying again",
             ))
         }
     }
@@ -1828,6 +1828,19 @@ mod tests {
 
     fn results(written: &str) -> Value {
         serde_json::from_str::<Value>(written).unwrap()["results"].clone()
+    }
+
+    #[test]
+    fn an_address_may_hold_an_apostrophe_and_no_quotation_mark() {
+        assert!(check_address("conor.o'brien@example.test", "--upn").is_ok());
+        for bad in [
+            "a\"b@example.test",
+            "a b@example.test",
+            "a@b@example.test",
+            "a",
+        ] {
+            assert!(check_address(bad, "--upn").is_err(), "{bad}");
+        }
     }
 
     #[test]

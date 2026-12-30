@@ -15,8 +15,8 @@ them: `entra audit query create`, and the commands marked CHANGE below,
 which change groups, people, directory roles, sign-in methods and
 applications. Each kind is gated by its own permission — requested by its sign-in flag
 (`--groups-write`, `--users-write`, `--roles-write`,
-`--sign-in-methods-write`, `--apps-write`, `--apps-consent`) or an overlapping
-`--scope` — and `--no-write` refuses all of them. Pass `--no-write` whenever
+`--sign-in-methods-write`, `--apps-write`, `--apps-consent`), which `--scope`
+cannot replace — and `--no-write` refuses all of them. Pass `--no-write` whenever
 you were asked only to look something up. Where a human-resources system or
 on-premises Active Directory feeds the directory, a manager or an attribute is
 changed there, not here.
@@ -149,7 +149,9 @@ entra group list [--kind KIND] [--source cloud|on-premises] [--flagged]
                                       Every group with owner and direct-member
                                       counts and pruning findings; two reads
                                       per cloud group, so narrow a large
-                                      directory with `--kind`
+                                      directory with `--kind`; `--finding`
+                                      for owners or members alone reads
+                                      only those (the other count is null)
 entra group deleted                   groups deleted in the last 30 days,
                                       which 'group restore' can bring back
 entra group create --name NAME [--description TEXT] [--m365] [--owner USER]
@@ -459,7 +461,7 @@ dates.
 - `Authentication_RequestFromUnsupportedUserRole` means the token has the
   audit scope but the signed-in person lacks a reporting role. The focused
   command recommends Reports Reader; a full-record request warns and retries
-  without sign-in activity.
+  without sign-in activity. `log audit` names the role too.
 - "the sign-in already holds delegated ..." means the permission is in
   place and Graph refused the signed-in account itself, which lacks the role
   the message names. More consent does not help; an administrator must give

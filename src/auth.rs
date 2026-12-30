@@ -138,41 +138,73 @@ pub fn refuse_audit_scopes(scopes: &[String]) -> Result<()> {
     }
 }
 
-/// The sign-in flag that must be given for `scope` to be requested, when
-/// `scope` lets the tool change the directory and `flags` lacks that flag.
-fn write_flag_missing(flags: ScopeFlags, scope: &str) -> Option<&'static str> {
-    let name = scope.trim().rsplit('/').next().unwrap_or_default();
-    let is = |wanted: &str| name.eq_ignore_ascii_case(wanted);
-    if is(SCOPE_GROUP_READ_WRITE_ALL) {
-        return (!flags.groups_write).then_some("--groups-write");
+/// Why `--scope` does not take `scope`, when it lets the tool change the
+/// directory and `flags` lacks the flag of that kind of change.
+///
+/// The judgement is by the kind of object a permission is about, not by a
+/// list of names, so a permission Microsoft adds later is refused as well:
+/// of these kinds only the permissions known to read are taken.
+fn write_scope_refusal(flags: ScopeFlags, scope: &str) -> Option<String> {
+    let name = scope
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name == ".default" {
+        return Some(
+            "--scope does not take .default, which requests every permission the app registration was granted, those that change the directory included; name the permissions you need"
+                .to_owned(),
+        );
     }
-    if SCOPES_USERS_WRITE.iter().any(|wanted| is(wanted)) {
-        return (!flags.users_write).then_some("--users-write");
+    let mut parts = name.split('.');
+    // `User-PasswordProfile` is about a user.
+    let object = parts.next().unwrap_or_default();
+    let object = object.split('-').next().unwrap_or_default();
+    let action = parts.next()?;
+    if matches!(action, "read" | "readbasic" | "export") {
+        return None;
     }
-    if is(SCOPE_AUTH_METHOD_READ_WRITE_ALL) {
-        return (!flags.sign_in_methods_write).then_some("--sign-in-methods-write");
-    }
-    if is(SCOPE_ROLE_READ_WRITE_DIRECTORY) {
-        return (!flags.roles_write).then_some("--roles-write");
-    }
-    if is(SCOPE_APPLICATION_READ_WRITE_ALL) {
-        return (!flags.apps_write).then_some("--apps-write");
-    }
-    if SCOPES_APPS_CONSENT.iter().any(|wanted| is(wanted)) {
-        return (!flags.apps_consent).then_some("--apps-consent");
-    }
-    None
+    let (given, flag) = match object {
+        "directory" => {
+            return Some(
+                "--scope does not take a permission that changes the whole directory; sign in with the flag of each kind of change you need, such as --groups-write or --users-write"
+                    .to_owned(),
+            )
+        }
+        "group" | "groupmember" => (flags.groups_write, "--groups-write"),
+        "user" | "licenseassignment" | "agentiduser" => (flags.users_write, "--users-write"),
+        "userauthenticationmethod" | "userauthmethod" => {
+            (flags.sign_in_methods_write, "--sign-in-methods-write")
+        }
+        "rolemanagement" | "roleassignmentschedule" => (flags.roles_write, "--roles-write"),
+        // An agent identity is a kind of enterprise application, and its
+        // blueprint a kind of registration.
+        "application"
+        | "serviceprincipal"
+        | "agentidentity"
+        | "agentidentityblueprint"
+        | "agentidentityblueprintprincipal" => (flags.apps_write, "--apps-write"),
+        "delegatedpermissiongrant" | "approleassignment" => {
+            (flags.apps_consent, "--apps-consent")
+        }
+        _ => return None,
+    };
+    (!given).then(|| {
+        format!(
+            "--scope does not take a permission that changes the directory; sign in with {flag} to request it"
+        )
+    })
 }
 
 /// Refuses `--scope` naming a permission that changes the directory when
 /// the flag of that kind of change is absent, so that each such permission
-/// is asked for only through its own flag.
+/// is asked for only through its own flag. One that covers several kinds of
+/// change is refused whatever flags are given.
 pub fn refuse_write_scopes(flags: ScopeFlags, extras: &[String]) -> Result<()> {
     for scope in extras.iter().flat_map(|scope| scope.split_whitespace()) {
-        if let Some(flag) = write_flag_missing(flags, scope) {
-            return Err(EntraError::message(format!(
-                "--scope does not take a permission that changes the directory; sign in with {flag} to request it"
-            )));
+        if let Some(reason) = write_scope_refusal(flags, scope) {
+            return Err(EntraError::message(reason));
         }
     }
     Ok(())
@@ -3345,12 +3377,55 @@ mod tests {
             "Application.ReadWrite.All",
             "DelegatedPermissionGrant.ReadWrite.All",
             "AppRoleAssignment.ReadWrite.All",
+            // Not requested by any flag, and covering part of what one does.
+            "GroupMember.ReadWrite.All",
+            "User.ReadWrite",
+            "User.DeleteRestore.All",
+            "UserAuthMethod-Phone.ReadWrite.All",
+            "Application.ReadUpdate.All",
+            "ServicePrincipal.DeleteRestore.All",
+            "AgentIdentityBlueprint.AddRemoveCreds.All",
+            "RoleAssignmentSchedule.ReadWrite.Directory",
         ] {
             let error = refuse_write_scopes(none, &[scope.to_owned()]).unwrap_err();
             assert!(error.to_string().contains("--"), "{error}");
         }
         // A read permission is still free to ask for.
-        refuse_write_scopes(none, &["Mail.Read".to_owned(), "User.Read.All".to_owned()]).unwrap();
+        for scope in [
+            "Mail.Read",
+            "User.Read",
+            "User.ReadBasic.All",
+            "https://graph.microsoft.com/Directory.Read.All",
+            "User-LifeCycleInfo.Read.All",
+            "RoleManagement.Read.Directory",
+            "offline_access",
+            // It changes nothing this tool can change.
+            "Mail.ReadWrite",
+        ] {
+            refuse_write_scopes(none, &[scope.to_owned()]).unwrap();
+        }
+        // What covers every kind of change is refused with any flag.
+        let every = ScopeFlags {
+            groups_write: true,
+            users_write: true,
+            roles_write: true,
+            sign_in_methods_write: true,
+            apps_write: true,
+            apps_consent: true,
+            ..ScopeFlags::default()
+        };
+        for scope in [
+            "Directory.ReadWrite.All",
+            "directory.accessasuser.all",
+            ".default",
+            "https://graph.microsoft.com/.default",
+        ] {
+            assert!(
+                refuse_write_scopes(every, &[scope.to_owned()]).is_err(),
+                "{scope}"
+            );
+        }
+        refuse_write_scopes(every, &["GroupMember.ReadWrite.All".to_owned()]).unwrap();
         // With the flag, naming its permission again changes nothing.
         let groups = ScopeFlags {
             groups_write: true,

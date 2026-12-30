@@ -427,6 +427,20 @@ mod tests {
         assert!(LogCommand::Audit(args()).validate().is_ok());
     }
 
+    #[test]
+    fn an_unsupported_role_names_the_role_and_not_consent() {
+        let error = EntraError::Graph {
+            status: 403,
+            code: "Authentication_RequestFromUnsupportedUserRole".into(),
+            message: "User is not in the allowed roles".into(),
+        }
+        .access_refused(READ.action, READ.scope, READ.remedy);
+        assert!(matches!(error, EntraError::AccountNotAllowed { .. }));
+        let text = error.to_string();
+        assert!(text.contains("Reports Reader"), "{text}");
+        assert!(!text.contains("administrator consent"), "{text}");
+    }
+
     #[tokio::test]
     async fn records_name_the_actor_and_the_targets_and_keep_what_changed() {
         let server = MockServer::start().await;

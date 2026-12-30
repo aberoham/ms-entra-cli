@@ -507,6 +507,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bare_access_denied_names_the_permission_or_the_role() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/users/{PERSON}/authentication/methods")))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {"code": "accessDenied", "message": "Request Authorization failed"}
+            })))
+            .mount(&server)
+            .await;
+        let graph = graph_for(&server);
+        let missing = graph.explain_refusal(methods(&graph, PERSON).await.unwrap_err());
+        assert!(
+            missing.to_string().contains("--sign-in-methods"),
+            "{missing}"
+        );
+        let graph = graph_for(&server).with_granted_scopes(READ.scope);
+        let held = graph.explain_refusal(methods(&graph, PERSON).await.unwrap_err());
+        assert!(
+            matches!(held, EntraError::AccountNotAllowed { .. }),
+            "{held}"
+        );
+        assert_eq!(held.metadata(), ("accessDenied", 403));
+    }
+
+    #[tokio::test]
     async fn a_method_is_removed_once_from_its_own_collection_after_yes() {
         let server = MockServer::start().await;
         mount(&server, PERSON).await;

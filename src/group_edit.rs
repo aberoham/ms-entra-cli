@@ -24,7 +24,7 @@ const NEEDS: Needs = Needs {
 const READ: Access = Access {
     action: "look for the group",
     scope: "GroupMember.Read.All",
-    remedy: "Sign in again with 'entra auth login --directory'",
+    remedy: "Have an administrator grant it, then run 'entra auth refresh --groups-write' (or sign in again with 'entra auth login --directory --groups-write')",
 };
 
 /// The longest name and description Microsoft Entra takes.

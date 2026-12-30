@@ -881,11 +881,20 @@ repeats, those with any of the findings named. `--kind` and `--source` narrow
 the list as well.
 
 After listing the groups, the command reads the owners and the direct
-members of each cloud group, two requests a group and eight groups at a time,
-so a large directory takes a while. `--kind` and `--source` are applied
-before those reads. Owners are read only for security and Microsoft 365
+members of each cloud group, up to two requests a group and eight groups at a
+time, and prints no row until the last one is read. Allow roughly ten minutes
+for 10,000 cloud groups. `--kind` is applied before those reads and shortens
+the run. So does `--finding` when it names only owner findings, or only member
+findings: the other is then not read, its count shows `-` (`null` in JSON), and
+`FINDINGS` leaves out what was not looked at. `--finding no-owner` also reads
+nothing of a distribution list or mail-enabled security group. `--source cloud`
+and `--flagged` save nothing: groups managed on premises are never read one by
+one, and `--flagged` needs both. Owners are read only for security and Microsoft 365
 groups, and nothing more is read of a group managed on premises; a count that
-was not read shows `-`.
+was not read shows `-`. When Graph refuses to show the owners or members of
+some groups, as for a group with hidden membership, those groups keep their
+row with `-` and a `notice:` on standard error names them. When it shows none,
+the command fails.
 
 The counts are Graph's own and exact. The reads are advanced queries
 (`$count=true` with `ConsistencyLevel: eventual`), because only those count
@@ -986,7 +995,10 @@ Each command works in this order:
    `remove-member`, a group whose membership follows a rule. `restore` reads
    the group from the deleted items instead.
 3. It resolves the member or owner and shows what it is about to do.
-   `--dry-run` stops here, prints that, and sends nothing.
+   `--dry-run` stops here, prints that, and sends nothing. It does not read
+   whether the person already is a member or owner, and says so
+   (`membershipChecked` is `false`), because those lists lag behind changes;
+   Graph refuses an add or a removal that does not fit.
 4. Without `--yes` it asks on standard error: type the group's object id
    for a delete, and `yes` for everything else. Anything else sends nothing.
    When standard input is not a terminal, `--yes` is required.
@@ -1169,6 +1181,10 @@ phone or a retired passkey. It changes the directory; see
 signed in with. A person manages their own methods at
 <https://mysignins.microsoft.com/security-info>.
 
+Graph refuses both commands with `accessDenied` when the sign-in lacks the
+permission or the account lacks the role, and also for a short while after
+the person's account is created.
+
 `entra` does not add methods and does not create a Temporary Access Pass.
 
 ## Directory roles
@@ -1337,7 +1353,7 @@ application registered in another organisation.
   people sign in.
 
 `delete` and `disable` refuse the application `entra` is itself signed in
-through, and `require-assignment --on` warns before it restricts that
+through, and `require-assignment --on` warns when it restricts that
 application.
 
 ```bash
@@ -1583,7 +1599,7 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 | `--results-only` | Drop the JSON envelope, leaving the result value |
 | `--account ADDRESS` | Pin execution to a stored identity, selected by primary email, UPN or proxy address. A command that changes the directory, and the `audit` commands, take only the account's name exactly as `entra auth list` shows it |
 | `--timeout N` | Request timeout in seconds; 0 means 60, and values above 600 are clamped to 600 |
-| `-v`, `--verbose` | Underlying request detail on stderr |
+| `-v`, `--verbose` | Underlying request detail on stderr, with each read that is sent again, why and after what wait |
 | `--no-write` | Refuse any command that creates or changes anything in the tenant, before sign-in: `audit query create`, and every command listed under [Changing the directory](#changing-the-directory) |
 | `--no-input` | Fail rather than prompt; use in automation. Refuses `auth login` and the `audit` commands, which ask for Touch ID, and every command that changes the directory unless it carries `--yes` or `--dry-run` |
 | `--wrap-untrusted` | With `--json`, or with `audit records --jsonl` or `user get --jsonl`, mark directory free text as untrusted content, in results and in error messages (see below) |

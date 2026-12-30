@@ -331,7 +331,7 @@ or on any single record's --plain lines. It does apply to the 'user get --sign-i
         global = true,
         env = "ENTRA_NO_WRITE",
         hide_short_help = true,
-        help = "Refuse any command that would create or change anything in the tenant: 'audit query create', and every command whose help says it changes the directory, under 'group', 'user', 'role' and 'mfa'"
+        help = "Refuse any command that would create or change anything in the tenant: 'audit query create', and every command whose help says it changes the directory, under 'group', 'user', 'role', 'mfa' and 'app'"
     )]
     no_write: bool,
     #[arg(
@@ -3043,8 +3043,14 @@ async fn run_directory_with_fallback<'a>(
 ) -> Result<()> {
     let first = &accounts[0];
     let first_graph = client_for(first).await?;
+    let can_omit_activity = matches!(&command, DirectoryCommand::User(user) if user_command_can_omit_sign_in_activity(user));
     let mut refusal = match run_directory(output, &first_graph, command.clone(), false).await {
         Err(error) if error.is_authorization_failure() => error,
+        // The tenant has no licence for sign-in activity, which no other
+        // account would change: the record is read again without it.
+        Err(error) if error.is_premium_licence_refusal() && can_omit_activity => {
+            return run_directory(output, &first_graph, command, true).await;
+        }
         outcome => return outcome,
     };
     let mut refused_accounts = vec![first.email.clone()];
@@ -3120,12 +3126,14 @@ async fn run_directory_with_fallback<'a>(
                 refused_accounts.push(account.email.clone());
                 refusal = error;
             }
+            Err(error) if error.is_premium_licence_refusal() && can_omit_activity => {
+                return run_directory(&answered, &graph, command, true).await;
+            }
             outcome => return outcome,
         }
     }
 
-    if matches!(&command, DirectoryCommand::User(user) if user_command_can_omit_sign_in_activity(user))
-    {
+    if can_omit_activity {
         return run_directory(output, &first_graph, command, true).await;
     }
 
@@ -8458,6 +8466,75 @@ mod tests {
         // The account in the other directory could have answered and was
         // never even opened.
         assert_eq!(opened, ["a@example.test", "c@example.test"]);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_without_a_premium_licence_still_gives_the_full_record() {
+        use wiremock::matchers::{method, path_regex, query_param_contains};
+        let directory = Directory::new(&[]).await;
+        // Any read that asks for sign-in activity is refused for the
+        // tenant's licence; the same read without it is answered.
+        wiremock::Mock::given(method("GET"))
+            .and(query_param_contains("$select", "signInActivity"))
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(json!({
+                "error": {
+                    "code": "Authentication_RequestFromNonPremiumTenantOrB2CTenant",
+                    "message": "no licence"
+                }
+            })))
+            .with_priority(1)
+            .mount(&directory.server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path_regex("^/v1.0/users/"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "id": "00000000-0000-4000-8000-0000000000e1",
+                "displayName": "Some One",
+                "userPrincipalName": "someone@example.test"
+            })))
+            .mount(&directory.server)
+            .await;
+        directory
+            .answers(
+                "a@example.test",
+                "users",
+                200,
+                json!({"value": [{
+                    "id": "00000000-0000-4000-8000-0000000000e1",
+                    "userPrincipalName": "someone@example.test"
+                }]}),
+            )
+            .await;
+        let accounts = [
+            account_in("a@example.test", DIRECTORY_A),
+            account_in("b@example.test", DIRECTORY_A),
+        ];
+        let line = [
+            "entra",
+            "user",
+            "get",
+            "someone@example.test",
+            "--all",
+            "--sign-in-activity",
+        ];
+        let (outcome, opened) = directory.run_command(&line, &accounts).await;
+        outcome.unwrap();
+        assert_eq!(opened, ["a@example.test"]);
+        // An account the command falls back to is treated the same way.
+        let denied = json!({"error": {"code": "Authorization_RequestDenied", "message": "no"}});
+        directory
+            .answers("r@example.test", "users", 403, denied)
+            .await;
+        let accounts_after_refusal = [
+            account_in("r@example.test", DIRECTORY_A),
+            account_in("a@example.test", DIRECTORY_A),
+        ];
+        let (outcome, _) = directory.run_command(&line, &accounts_after_refusal).await;
+        outcome.unwrap();
+        // Asked for by itself there is nothing to fall back to.
+        let focused = [&line[..4], &["--sign-in-activity"]].concat();
+        let (outcome, _) = directory.run_command(&focused, &accounts).await;
+        assert!(outcome.unwrap_err().is_premium_licence_refusal());
     }
 
     #[tokio::test]
