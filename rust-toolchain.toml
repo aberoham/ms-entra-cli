@@ -2,6 +2,6 @@
 # in CI. Raise it in its own pull request and fix any new lints there.
 # Keep rust-version in Cargo.toml equal to it.
 [toolchain]
-channel = "1.100.0"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 profile = "minimal"
