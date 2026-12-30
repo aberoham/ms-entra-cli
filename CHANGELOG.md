@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## v0.20.0 - 2026-12-30
 
+This release follows v0.10.0, which added the commands that change the directory, with what two rounds of review and a test in a large directory found. It also tightens what `--scope` accepts.
+
+- **Breaking:** `--scope` refuses every permission that can change what the change commands cover, unless the flag for that kind of change is given: `GroupMember.ReadWrite.All` and `User.ReadWrite` now, beside the permissions the flags request. It always refuses `Directory.ReadWrite.All`, `Directory.AccessAsUser.All` and `.default`. A sign-in that already holds one keeps working.
 - Name the missing permission, or the role the account lacks, when Graph refuses `mfa methods` or `mfa remove-method` with `accessDenied`, and say that Graph also refuses it for a short while after an account is created.
 - Name the role when Graph refuses `log audit` because the account does not hold one that may read the logs.
 - Say in a `--dry-run` of `group add-member`, `add-owner`, `remove-member` and `remove-owner` that the present membership was not checked, with `membershipChecked` in JSON and `--plain`. A dry run could read as if the person were in the group.
@@ -14,8 +17,8 @@
 - Report `confirmedByReading` when a read settles the lost answer to an `app` change, as the other changes do.
 - Let `app update --name` rename an application whose redirect addresses Graph left out of its answer, and name a role without a value by its display name or id in `app assign`.
 - Correct two remedies: the one after a lost answer to `user add-licence` or `remove-licence` named an option that does not exist, and the one after a refused nickname lookup in `group create` named a sign-in without the permission.
-- **Breaking:** `--scope` refuses every permission that can change what the change commands cover, unless the flag for that kind of change is given: `GroupMember.ReadWrite.All` and `User.ReadWrite` now, beside the permissions the flags request. It always refuses `Directory.ReadWrite.All`, `Directory.AccessAsUser.All` and `.default`. A sign-in that already holds one keeps working.
 - Read only the owners, or only the members, in `group list --finding` when no finding named needs the other. `--finding no-owner` sends about half the requests; the member count of its rows is `-`, and `null` in JSON.
+- Add package metadata for `cargo binstall` on Linux and Windows, and Scoop and winget manifests under `contrib/`. The agent skill is also at `.agents/skills/entra-cli/SKILL.md`, where skill-aware agents look for it.
 
 ## v0.10.0 - 2026-12-30
 
