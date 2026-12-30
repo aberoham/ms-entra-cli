@@ -8028,6 +8028,14 @@ mod tests {
             columns_of(&["reports", "copilot-usage", "--by-company"], true),
             Some(columns::COMPANY_USAGE)
         );
+        assert_eq!(
+            columns_of(&["group", "list"], true),
+            Some(columns::GROUP_LIST)
+        );
+        assert_eq!(
+            columns_of(&["group", "list", "--activity"], true),
+            Some(columns::GROUP_LIST_ACTIVITY)
+        );
         assert_eq!(columns_of(&["auth", "status"], false), None);
         // A table of labels and values, but one record with --plain.
         for (args, headers) in [

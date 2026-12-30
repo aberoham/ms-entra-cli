@@ -448,6 +448,7 @@ impl GroupCommand {
             Self::Members { .. } => Some(columns::GROUP_MEMBERS),
             Self::Owners { .. } => Some(columns::GROUP_OWNERS),
             Self::Search { .. } => Some(columns::GROUPS),
+            Self::List(list) if list.activity => Some(columns::GROUP_LIST_ACTIVITY),
             Self::List(_) => Some(columns::GROUP_LIST),
             Self::Deleted => Some(columns::GROUP_DELETED),
             Self::AddMember { .. }

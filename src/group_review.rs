@@ -94,15 +94,9 @@ pub struct Activity {
     pub report_refresh_date: Option<String>,
 }
 
-/// The report by object id, in lower case. A report that conceals names
-/// conceals the ids as well, so one that matches none of the directory's
-/// Microsoft 365 groups is refused: every group would look unreported.
-fn activity_by_group(
-    report: Vec<ReportedGroup>,
-    groups: &[ListedGroup],
-) -> Result<HashMap<String, Activity>> {
+/// The report by object id, in lower case.
+fn activity_by_group(report: Vec<ReportedGroup>) -> HashMap<String, Activity> {
     let day = |date: Option<String>| date.filter(|date| !date.trim().is_empty());
-    let reported = !report.is_empty();
     let mut found: HashMap<String, Activity> = HashMap::new();
     for row in report {
         let Some(id) = row.group_id.filter(|id| !id.trim().is_empty()) else {
@@ -119,19 +113,53 @@ fn activity_by_group(
             .take()
             .max(day(row.report_refresh_date));
     }
+    found
+}
+
+/// Whether the directory has Microsoft 365 groups and `activity` has none of
+/// them.
+fn matches_no_group(activity: &HashMap<String, Activity>, groups: &[ListedGroup]) -> bool {
     let mut m365 = groups
         .iter()
         .filter(|group| group.group.kind() == GroupKind::M365)
         .peekable();
-    if reported
-        && m365.peek().is_some()
-        && !m365.any(|group| found.contains_key(&group.group.id.to_lowercase()))
-    {
-        return Err(EntraError::message(
-            "the activity report matches none of the directory's Microsoft 365 groups, most likely because the tenant conceals names in usage reports; 'entra reports settings' shows that setting. Run the command without --activity to list the groups",
-        ));
+    m365.peek().is_some()
+        && !m365.any(|group| activity.contains_key(&group.group.id.to_lowercase()))
+}
+
+/// Reads the activity report's rows against the listed groups. A report that
+/// conceals names conceals the ids as well, and every group would then look
+/// unreported, so one that matches no group is refused unless the tenant's
+/// setting says that names are shown: the report lags, and may hold only
+/// groups deleted since.
+async fn join_activity(
+    graph: &GraphClient,
+    report: Vec<ReportedGroup>,
+    groups: &[ListedGroup],
+) -> Result<HashMap<String, Activity>> {
+    if report.is_empty() {
+        eprintln!(
+            "notice: Microsoft's activity report holds no groups, so no activity is shown; a new tenant's reports can take some days"
+        );
+        return Ok(HashMap::new());
     }
-    Ok(found)
+    let activity = activity_by_group(report);
+    if matches_no_group(&activity, groups) {
+        let why = match graph.report_settings().await {
+            Ok(settings) if !settings.display_concealed_names => {
+                eprintln!(
+                    "notice: Microsoft's activity report has none of the directory's Microsoft 365 groups yet, so no activity is shown; it lags by some days"
+                );
+                return Ok(activity);
+            }
+            Ok(_) => "because the tenant conceals names in usage reports",
+            Err(_) => "most likely because the tenant conceals names in usage reports; that setting could not be read",
+        };
+        return Err(EntraError::message(format!(
+            "the activity report matches none of the directory's Microsoft 365 groups, {why}. An administrator can show names in the Microsoft 365 admin centre, under Settings > Org settings > Services > Reports. Run the command without --activity to list the groups"
+        )));
+    }
+    Ok(activity)
 }
 
 /// A reason a cloud group may be a candidate for pruning. A finding is a
@@ -548,14 +576,10 @@ pub async fn run_group_list(
         None
     };
     let mut groups: Vec<ListedGroup> = graph.list_groups(LIST_FIELDS).await?;
-    let activity = report
-        .map(|report| activity_by_group(report, &groups))
-        .transpose()?;
-    if activity.as_ref().is_some_and(HashMap::is_empty) {
-        eprintln!(
-            "notice: Microsoft's activity report holds no groups, so no activity is shown; a new tenant's reports can take some days"
-        );
-    }
+    let activity = match report {
+        Some(report) => Some(join_activity(graph, report, &groups).await?),
+        None => None,
+    };
     groups.retain(|group| list.selects(group));
     let (mut rows, refused) = review(graph, groups, list.needs()).await?;
     if !refused.is_empty() {
@@ -789,8 +813,9 @@ mod tests {
             )
             .await;
             let (error, requests) = run(server).await;
-            assert!(error.to_string().contains("conceals names"), "{error}");
-            assert_eq!(requests, 2);
+            // The setting could not be read here, which is not a "no".
+            assert!(error.to_string().contains("most likely"), "{error}");
+            assert_eq!(requests, 3);
         }
         // Refused: the reports sign-in is named, and nothing else was read.
         let server = MockServer::start().await;
@@ -804,6 +829,46 @@ mod tests {
         assert!(error.is_permission());
         assert!(error.to_string().contains("--reports"), "{error}");
         assert_eq!(requests, 1);
+    }
+
+    // The report lags, so a genuine one can hold only groups deleted since.
+    #[tokio::test]
+    async fn a_report_that_matches_no_group_is_refused_only_when_names_are_concealed() {
+        for concealed in [true, false] {
+            let server = MockServer::start().await;
+            mount_list(&server, json!([m365(1, "new")])).await;
+            mount_report(&server, json!([{"groupId": id(77)}])).await;
+            Mock::given(method("GET"))
+                .and(path("/v1.0/admin/reportSettings"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"displayConcealedNames": concealed})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            if !concealed {
+                mount_related(&server, 1, "owners", json!([])).await;
+                mount_related(&server, 1, "members", json!([])).await;
+            }
+            let list = GroupList {
+                activity: true,
+                ..all()
+            };
+            let mut written = Vec::new();
+            let output = options(OutputFormat::Json);
+            let outcome = run_group_list(&mut written, &output, &graph_for(&server), &list).await;
+            if concealed {
+                let error = outcome.unwrap_err().to_string();
+                assert!(error.contains("because the tenant conceals"), "{error}");
+                assert!(!error.contains("most likely"), "{error}");
+                assert!(written.is_empty());
+            } else {
+                outcome.unwrap();
+                let rows: Value = serde_json::from_slice(&written).unwrap();
+                assert_eq!(rows["results"][0].get("activity"), Some(&Value::Null));
+            }
+        }
     }
 
     #[test]

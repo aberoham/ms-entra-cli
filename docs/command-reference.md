@@ -909,20 +909,20 @@ members, so a larger group never gets a `no-enabled-owner` or
 nested group counts as one member.
 
 `--activity` adds a `LAST ACTIVITY` column after `CREATED`: the day each
-Microsoft 365 group was last active, from Microsoft's usage report for the
-last 180 days. `none` means that the report has the group and gives no date;
-`-` means that the report does not have it, as for every other kind of group.
-Microsoft counts mail to the group, files and pages in its SharePoint site,
-and Yammer messages. It does not say that Teams messages count towards the
-date, so an old one is not proof that a team is unused. The report lags by some days. The activity is not
-a finding and changes none. `--activity` needs `Reports.Read.All`, from
-`entra auth refresh --reports`, and a role such as Reports Reader. The report
-is read first, so a refusal comes before the other reads. When the tenant
-conceals names in usage reports, the groups cannot be matched and the command
-fails; `entra reports settings` shows that setting. A report with no groups at
-all, as in a new tenant, gives a `notice:` on standard error and no activity.
-`--activity` is refused
-with a `--kind` other than `m365`.
+Microsoft 365 group was last active, from Microsoft's usage report for the last
+180 days. `none` means that the report has the group and gives no date; `-`
+means that the report does not have it, as for every other kind of group.
+Microsoft counts mail to the group, files and pages in its SharePoint site, and
+Yammer messages. It does not say that Teams messages count towards the date, so
+an old one is not proof that a team is unused. The report lags by some days.
+The activity is not a finding and changes none. `--activity` needs
+`Reports.Read.All`, from `entra auth refresh --reports`, and a role such as
+Reports Reader. The report is read first, so a refusal comes before the other
+reads. When the tenant conceals names in usage reports, the groups cannot be
+matched and the command fails; `entra reports settings` shows that setting.
+When names are shown and the report still has none of the groups, or no groups
+at all, as in a new tenant, a `notice:` on standard error says so and no
+activity is shown. `--activity` is refused with a `--kind` other than `m365`.
 
 In JSON each row holds `id`, `displayName`, `mail`, `kind`, `source`,
 `createdDateTime`, `renewedDateTime`, `expirationDateTime`, `dynamic` (the
