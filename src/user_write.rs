@@ -757,7 +757,16 @@ struct Held {
 impl Held {
     /// The person has the licence, and no assignment that works explains it.
     fn unexplained(&self) -> bool {
-        self.assigned && self.directly.max(self.through_group) <= Some(Works::Not)
+        self.assigned && !self.some_works()
+    }
+
+    /// An assignment works, and yet the licence is not listed as theirs.
+    fn unlisted(&self) -> bool {
+        !self.assigned && self.some_works()
+    }
+
+    fn some_works(&self) -> bool {
+        self.directly.max(self.through_group) > Some(Works::Not)
     }
 }
 
@@ -1506,12 +1515,19 @@ async fn licence(
         .report(action)
         .field("skuId", sku_id.to_string())
         .field("skuPartNumber", name.clone());
+    // Two lists that contradict each other prove nothing about what a
+    // removal takes away or what an addition costs.
+    if held.unlisted() {
+        return Err(who.refuse(
+            "Graph reports a working assignment of this licence but does not list the licence as theirs; look at their licences in the Microsoft 365 admin center, or try again later",
+        ));
+    }
+    if !add && held.unexplained() {
+        return Err(who.refuse(
+            "the person has this licence, but Graph does not say whether directly or through a group; look at their licences in the Microsoft 365 admin center, or try again later",
+        ));
+    }
     if !add && held.directly.is_none() {
-        if held.unexplained() {
-            return Err(who.refuse(
-                "the person has this licence, but Graph does not say whether directly or through a group; look at their licences in the Microsoft 365 admin center, or try again later",
-            ));
-        }
         match held.through_group {
             None => {}
             Some(Works::Not) => {
@@ -1525,11 +1541,6 @@ async fn licence(
                 ))
             }
         }
-    }
-    if add && held.directly == Some(Works::InFull) && !held.assigned {
-        return Err(who.refuse(
-            "Graph reports a working assignment of this licence but does not list the licence as theirs; look at their licences in the Microsoft 365 admin center, or try again later",
-        ));
     }
     let nothing_to_do = if add {
         held.directly == Some(Works::InFull)
@@ -2716,6 +2727,8 @@ mod tests {
         let group_failed = assignment(Some(GROUP), &[], "Error");
         let direct_failed = assignment(None, &[], "Error");
         let direct = assignment(None, &[], "Active");
+        let partial = assignment(None, &[SKU], "Active");
+        let group = assignment(Some(GROUP), &[], "Active");
         // The licences listed, the state rows, whether it is added, whether
         // there is a plan, and part of the warning or the refusal.
         for (assigned, states, add, planned, said) in [
@@ -2735,7 +2748,27 @@ mod tests {
                 true,
                 "does not say whether",
             ),
+            (
+                has.clone(),
+                json!([direct_failed]),
+                false,
+                false,
+                "does not say whether",
+            ),
             (json!([]), json!([direct]), true, false, "does not list"),
+            (json!([]), json!([direct]), false, false, "does not list"),
+            (json!([]), json!([group]), true, false, "does not list"),
+            (json!([]), json!([group]), false, false, "does not list"),
+            (json!([]), json!([partial]), true, false, "does not list"),
+            (
+                json!([]),
+                json!([direct_failed, group]),
+                false,
+                false,
+                "does not list",
+            ),
+            // A failed direct assignment of a licence they do not have can go.
+            (json!([]), json!([direct_failed]), false, true, ""),
             (Value::Null, json!([]), true, false, "did not say which"),
             (Value::Null, json!([]), false, false, "did not say which"),
             (json!([{}]), json!([]), false, false, "did not say which"),
@@ -2760,7 +2793,7 @@ mod tests {
                 Ok(()) => {
                     let report = results(&written);
                     assert_eq!(report["outcome"], "dry-run", "{case}");
-                    let warning = report["warning"].as_str().unwrap();
+                    let warning = report["warning"].as_str().unwrap_or_default();
                     assert!(warning.contains(said), "{case}: {warning}");
                 }
                 Err(error) => {

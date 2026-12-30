@@ -502,8 +502,9 @@ Preserve these rules:
   or a row of the licence that lacks that property, refuses: it is not "not
   held". `assignedLicenses`, read with it, says whether the person has the
   licence at all. A tenant showed the two disagreeing both ways, so a licence
-  held with no working row is never `unchanged`: a removal refuses and an
-  addition warns. A licence held only through a group is never removed from
+  held with no working row is never `unchanged`: a removal refuses, also
+  beside a failed direct row, and an addition warns. A working row for a
+  licence not listed refuses both. A licence held only through a group is never removed from
   the person.
 - The request is sent once through its own HTTP client with no idle
   connections, and never goes through the retrying GET loop or the 401
