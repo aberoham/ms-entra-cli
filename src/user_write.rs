@@ -778,10 +778,11 @@ async fn held(graph: &GraphClient, who: &Person, sku_id: Uuid) -> Result<Held> {
         .ok_or_else(|| who.refuse(NOT_SAID))?;
     let mut held = Held::default();
     for row in states {
-        let Some(sku) = row.sku_id else {
+        let is_id = |text: &str| Uuid::parse_str(text).ok();
+        let Some(sku) = row.sku_id.as_deref().and_then(is_id) else {
             return Err(who.refuse(NOT_SAID));
         };
-        if !sku.eq_ignore_ascii_case(&sku_id.to_string()) {
+        if sku != sku_id {
             continue;
         }
         let (Some(by_group), Some(plans_off), Some(state)) =
@@ -789,6 +790,9 @@ async fn held(graph: &GraphClient, who: &Person, sku_id: Uuid) -> Result<Held> {
         else {
             return Err(who.refuse(NOT_SAID));
         };
+        if by_group.as_deref().is_some_and(|id| is_id(id).is_none()) {
+            return Err(who.refuse(NOT_SAID));
+        }
         let active = state.eq_ignore_ascii_case("active");
         held.active |= active || state.eq_ignore_ascii_case("activewitherror");
         let in_full = active && plans_off.is_empty();
@@ -1376,6 +1380,7 @@ async fn set_enabled(
 
 /// Whether every unit the tenant pays for is in use, as far as the counts
 /// say. Several subscriptions can carry one product, so they are added up.
+/// A count Graph left out reads as 0, so no paid units proves nothing.
 fn used_up(skus: &[crate::model::SubscribedSku], sku_id: Uuid) -> bool {
     let id = sku_id.to_string();
     let (used, paid) = skus
@@ -1387,7 +1392,7 @@ fn used_up(skus: &[crate::model::SubscribedSku], sku_id: Uuid) -> bool {
                 paid.saturating_add(sku.prepaid_units.enabled),
             )
         });
-    used >= paid
+    paid > 0 && used >= paid
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2501,6 +2506,11 @@ mod tests {
             row.as_object_mut().unwrap().remove(property);
             json!([row])
         };
+        let blank = |property: &str| {
+            let mut row = direct();
+            row[property] = json!("");
+            json!([row])
+        };
         let group_failed = || assignment(Some(GROUP), &[], "Error");
         let group_partial = || assignment(Some(GROUP), &[SKU], "Active");
         // What the person holds, whether it is added, the outcome (or part of
@@ -2543,6 +2553,8 @@ mod tests {
             (without("disabledPlans"), true, "did not say which", ""),
             (without("state"), true, "did not say which", ""),
             (without("skuId"), true, "did not say which", ""),
+            (blank("skuId"), false, "did not say which", ""),
+            (blank("assignedByGroup"), false, "did not say which", ""),
             (Value::Null, true, "did not say which", ""),
             (Value::Null, false, "did not say which", ""),
         ] {
@@ -2666,6 +2678,7 @@ mod tests {
         assert!(!used_up(&[row(5, 5), row(0, 20)], id));
         assert!(!used_up(&[row(0, 20), row(6, 5)], id));
         assert!(used_up(&[row(5, 5), row(20, 20)], id));
+        assert!(!used_up(&[row(0, 0)], id));
     }
 
     #[tokio::test]
