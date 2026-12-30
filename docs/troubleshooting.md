@@ -409,7 +409,7 @@ refused. Nothing was sent. The message gives the reason:
 
 | Reason | Where to make the change instead |
 |---|---|
-| A person or group synchronised from on-premises Active Directory | In Active Directory; the change arrives with the next synchronisation |
+| A person or group synchronised from on-premises Active Directory | In Active Directory; the change arrives with the next synchronisation. `entra user update --usage-location`, on its own, works for a synchronised person |
 | A distribution list or mail-enabled security group | In Exchange Online, through the Exchange admin centre or Exchange Online PowerShell. Microsoft Graph cannot change these groups |
 | A group that can be assigned to directory roles | In the Entra admin centre, by a Privileged Role Administrator. `entra` leaves these groups alone because their members hold directory roles |
 | Membership follows a rule (`add-member` and `remove-member` only) | Change the rule, or the property of the person that the rule reads |
@@ -467,7 +467,7 @@ Nothing was changed, and the request was not sent again.
 | 404 `Request_ResourceNotFound` on a removal | The object is not a direct member or owner. Someone who belongs through a nested group is removed from that group |
 | 400 `Request_BadRequest` on `add-member` or `add-owner` | The object is already a member or owner; Graph's message says the reference already exists |
 | 400 `Request_BadRequest` on `remove-owner` | Graph refuses to remove a group's last owner. Add another owner first with `entra group add-owner`, or delete the group |
-| 400 on `user add-licence` | Usually no unit of the licence is free, or the person has no usage location; Graph's message says which. See `entra licences list` and `entra user update --usage-location`, or set the location in the Microsoft 365 admin center for a synchronised account |
+| 400 on `user add-licence` | Usually no unit of the licence is free, or the person has no usage location; Graph's message says which. See `entra licences list` and `entra user update --usage-location` |
 | 400 on `user create` | Usually the sign-in name is on a domain the tenant does not own, or the password policy refused something; Graph's message says which |
 
 ## A role shows as `(unlisted role)`

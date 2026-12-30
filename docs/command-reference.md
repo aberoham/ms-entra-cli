@@ -1125,7 +1125,9 @@ Where a human-resources system or on-premises Active Directory feeds the
 directory, make these changes there. `entra` refuses a person synchronised
 from on-premises for `update`, `disable`, `enable`, `reset-password`,
 `set-manager`, `remove-manager` and `delete`, because those are changed in
-Active Directory. A change made here to a cloud account that another system
+Active Directory. The exception is `update` with `--usage-location` alone,
+which a licence needs; if your organisation synchronises that property too,
+the next synchronisation can replace it, and the report says so in `warning`. A change made here to a cloud account that another system
 also writes is put back by that system's next run.
 
 | Command | What it does | Notes |
@@ -1136,7 +1138,7 @@ also writes is put back by that system's next run.
 | `revoke-sessions` | Makes every refresh token and session cookie invalid | Access tokens already issued last until they expire, usually within an hour. Fails when Graph answers that it did not end them, and is `WriteOutcomeUnknown` when the answer does not say |
 | `reset-password` | Sets a random temporary password and prints it once | The person must change it at next sign-in. Refuses your own account |
 | `set-manager`, `remove-manager` | Sets or clears who the person reports to | |
-| `add-licence`, `remove-licence` | Assigns or removes one directly assigned licence | The licence is a name from `entra licences list` or a SKU id. A licence costs money. Assigning needs a usage location on the person, which for a synchronised account is set in the Microsoft 365 admin center, or on-premises if your organisation synchronises it from there. The command reads how the person holds the licence now: `unchanged` when they already have it directly with every plan on, or, for a removal, do not have it. An answer from Graph that does not say is refused. A removal is refused when they have it only through a group. `warning` in the report, also with `--dry-run`, says when they hold it in part or through a group as well, and before an assignment when no unit is free |
+| `add-licence`, `remove-licence` | Assigns or removes one directly assigned licence | The licence is a name from `entra licences list` or a SKU id. A licence costs money. Assigning needs a usage location on the person; set one with `update`. The command reads how the person holds the licence now: `unchanged` when they already have it directly with every plan on, or, for a removal, do not have it. An answer from Graph that does not say is refused. A removal is refused when they have it only through a group. `warning` in the report, also with `--dry-run`, says when they hold it in part or through a group as well, and before an assignment when no unit is free |
 | `delete` | Deletes the account | Asks for the person's sign-in name. Microsoft Entra keeps it for 30 days. Refuses your own account |
 | `restore` | Restores a deleted account by object id | With its group memberships and licences |
 | `invite` | Invites a guest from another organisation | A guest account is created at once. The link that redeems the invitation is reported as `inviteRedeemUrl`. The confirmation and the report show the guest's name, where they are sent after accepting (`inviteRedirectUrl`) and whether an email goes out |

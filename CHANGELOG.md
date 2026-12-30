@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Read how the person holds the licence in `user add-licence` and `remove-licence`. The commands report `unchanged` when there is nothing to do, refuse to remove a licence held only through a group, and warn when no unit is free or the licence is held in part or through a group. A dry run showed the same plan for all of these.
-- Say in `user add-licence` where to set the usage location of a synchronised person: the Microsoft 365 admin center, or on-premises where it is synchronised from. The advice named `user update`, which refuses them.
+- Let `user update` set `--usage-location`, on its own, for a person synchronised from on-premises. A licence needs one, synchronised accounts have none by default, and the advice in `user add-licence` led to a refusal.
 - Say in the help of `group list --finding` that the findings shown leave out the side that was not read.
 - Mark a disabled account as `(disabled)` when a name lookup names the people it found. An exact name could choose one over a colleague with a longer name without saying so.
 

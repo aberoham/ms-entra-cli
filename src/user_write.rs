@@ -277,7 +277,8 @@ alone. An empty value, such as --job-title \"\", clears the property.
 
 This changes the directory, with the same confirmation, --yes, --dry-run and \
 --no-write as the other user changes. It refuses a person synchronised from \
-on-premises Active Directory, whose properties are changed there.",
+on-premises Active Directory, whose properties are changed there, except to \
+set --usage-location on its own.",
         after_help = "\
 Examples:
   entra user update alex@example.com --job-title \"Analyst\" --department Finance
@@ -296,9 +297,7 @@ Examples:
         long_about = "\
 Assign one of the tenant's licences to a person, with every service plan \
 on. Name the licence as 'entra licences list' shows it, or by SKU id. The \
-person needs a usage location; set one with 'entra user update', or \
-in the Microsoft 365 admin center for an account synchronised from \
-on-premises. Nothing is sent when the person \
+person needs a usage location; set one with 'entra user update'. Nothing is sent when the person \
 already has the licence directly with every plan on.
 
 This changes the directory, with the same confirmation, --yes, --dry-run and \
@@ -618,6 +617,8 @@ fn check_alias(alias: &str) -> Result<()> {
         ))
     }
 }
+
+const LOCATION_CAN_BE_SYNCHRONISED: &str = "The account is synchronised from on-premises Active Directory. If your organisation synchronises the usage location too, the next synchronisation can replace this value.";
 
 /// What is read of a person before a change is sent.
 const PERSON_FIELDS: &[&str] = &[
@@ -1037,8 +1038,22 @@ pub async fn run_user_change(
         } => {
             let who = person(graph, key).await?;
             let id = who.uuid()?;
-            who.cloud_only()?;
             let properties = properties.graph()?;
+            // Microsoft leaves the usage location of a synchronised account
+            // to the cloud unless the organisation synchronises it.
+            let synchronised = who.is_synchronised();
+            if synchronised {
+                let sets_location = properties
+                    .get("usageLocation")
+                    .is_some_and(Value::is_string);
+                if properties.len() != 1 || !sets_location {
+                    return Err(who.refuse(
+                        "the account is synchronised from on-premises Active Directory and is changed there; only --usage-location, on its own and not empty, can be set here",
+                    ));
+                }
+            } else {
+                who.cloud_only()?;
+            }
             let names: Vec<&str> = properties.keys().map(String::as_str).collect();
             let mut report = who
                 .report("update")
@@ -1049,10 +1064,25 @@ pub async fn run_user_change(
                 who.label(),
                 described(&properties, &[]).replacen(", with ", ": ", 1)
             );
+            let note = if synchronised {
+                report.set("warning", LOCATION_CAN_BE_SYNCHRONISED);
+                LOCATION_CAN_BE_SYNCHRONISED
+            } else {
+                ""
+            };
+            let noted = if synchronised {
+                format!(" {note}")
+            } else {
+                String::new()
+            };
             if flags.dry_run {
-                return report.write(writer, output, &format!("Would {plan}. Nothing was sent."));
+                return report.write(
+                    writer,
+                    output,
+                    &format!("Would {plan}.{noted} Nothing was sent."),
+                );
             }
-            confirm(asker, *flags, &plan, "", "yes", "yes")?;
+            confirm(asker, *flags, &plan, note, "yes", "yes")?;
             settle(
                 graph.update_user(id, &properties).await,
                 "change a person's properties",
@@ -1062,7 +1092,7 @@ pub async fn run_user_change(
             report.write(
                 writer,
                 output,
-                &format!("Changed {} of {}.", names.join(", "), who.label()),
+                &format!("Changed {} of {}.{noted}", names.join(", "), who.label()),
             )
         }
         UserChange::AddLicence { key, sku, flags } => {
@@ -1456,11 +1486,9 @@ async fn licence(
         return report.write(writer, output, &format!("{sentence} Nothing was sent."));
     }
     if add && who.usage_location.as_deref().unwrap_or_default().is_empty() {
-        return Err(who.refuse(if who.is_synchronised() {
-            "the person has no usage location, which a licence needs; the account is synchronised from on-premises Active Directory, and 'entra user update' refuses those, so set the location in the Microsoft 365 admin center, or on-premises if your organisation synchronises it from there"
-        } else {
-            "the person has no usage location, which a licence needs; set one with 'entra user update <USER> --usage-location <CC>'"
-        }));
+        return Err(who.refuse(
+            "the person has no usage location, which a licence needs; set one with 'entra user update <USER> --usage-location <CC>'",
+        ));
     }
     let plan = if add {
         format!("assign the licence {name} to {}", who.label())
@@ -2683,24 +2711,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_synchronised_person_is_not_sent_to_a_command_that_refuses_them() {
-        let server = MockServer::start().await;
-        mount_person(&server, PERSON, "Alex Example", |person| {
-            person["usageLocation"] = Value::Null;
-            person["onPremisesSyncEnabled"] = json!(true);
-        })
-        .await;
-        mount_skus(&server).await;
-        let add = UserChange::AddLicence {
+    async fn a_synchronised_person_gets_a_usage_location_and_nothing_else() {
+        let update = |properties: Properties, flags| UserChange::Update {
             key: PERSON.into(),
-            sku: SKU.into(),
-            flags: DRY,
+            properties,
+            flags,
         };
-        let (outcome, _) = run(&server, &add, &mut nobody(), OutputFormat::Json).await;
-        let message = outcome.unwrap_err().to_string();
-        assert!(message.contains("on-premises"), "{message}");
-        assert!(message.contains("admin center"), "{message}");
-        assert!(!message.contains("--usage-location"), "{message}");
+        let location = |value: &str| Properties {
+            usage_location: Some(value.into()),
+            ..Properties::default()
+        };
+        let mount = |synchronised: Value| async move {
+            let server = MockServer::start().await;
+            mount_person(&server, PERSON, "Alex Example", |person| {
+                person["onPremisesSyncEnabled"] = synchronised.clone();
+            })
+            .await;
+            server
+        };
+
+        let server = mount(json!(true)).await;
+        Mock::given(method("PATCH"))
+            .and(path(format!("/v1.0/users/{PERSON}")))
+            .and(body_json(json!({ "usageLocation": "GB" })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (outcome, written) = run(
+            &server,
+            &update(location("gb"), YES),
+            &mut nobody(),
+            OutputFormat::Json,
+        )
+        .await;
+        outcome.unwrap();
+        assert_eq!(results(&written)["outcome"], "updated");
+        let warning = results(&written)["warning"].as_str().unwrap().to_owned();
+        assert!(warning.contains("next synchronisation"), "{warning}");
+
+        // Another property beside it, one alone, or clearing it.
+        let both = Properties {
+            department: Some("Finance".into()),
+            ..location("GB")
+        };
+        let department = Properties {
+            department: Some("Finance".into()),
+            ..Properties::default()
+        };
+        for refused in [both, department, location("")] {
+            let server = mount(json!(true)).await;
+            let (outcome, _) = run(
+                &server,
+                &update(refused, YES),
+                &mut nobody(),
+                OutputFormat::Json,
+            )
+            .await;
+            let message = outcome.unwrap_err().to_string();
+            assert!(message.contains("--usage-location"), "{message}");
+            assert!(sent_changes(&server).await.is_empty());
+        }
+
+        // A cloud account gets no such warning.
+        let server = mount(Value::Null).await;
+        let (outcome, written) = run(
+            &server,
+            &update(location("GB"), DRY),
+            &mut nobody(),
+            OutputFormat::Json,
+        )
+        .await;
+        outcome.unwrap();
+        assert!(results(&written).get("warning").is_none(), "{written}");
     }
 
     fn new_person(flags: WriteFlags) -> UserChange {
