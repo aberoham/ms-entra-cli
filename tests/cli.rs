@@ -1085,3 +1085,373 @@ fn user_get_jsonl_refuses_an_empty_entra_select_and_reports_invalid_keys_without
         .stdout(predicate::str::contains("\"InvalidKey\""))
         .stderr(predicate::str::contains("no authenticated accounts").not());
 }
+
+const SOME_GROUP: &str = "00000000-0000-4000-8000-000000000001";
+
+/// The commands that change a group, with valid arguments.
+fn group_writes() -> [Vec<&'static str>; 6] {
+    [
+        vec!["group", "add-member", SOME_GROUP, "alex@example.test"],
+        vec!["group", "add-owner", SOME_GROUP, "alex@example.test"],
+        vec!["group", "restore", SOME_GROUP],
+        vec!["group", "remove-member", SOME_GROUP, "alex@example.test"],
+        vec!["group", "remove-owner", SOME_GROUP, "alex@example.test"],
+        vec!["group", "delete", SOME_GROUP],
+    ]
+}
+
+#[test]
+fn no_write_refuses_every_group_change_before_any_account_lookup() {
+    let temporary = tempfile::tempdir().unwrap();
+    for arguments in group_writes() {
+        // Neither --yes nor --dry-run gets a write past --no-write.
+        for extra in [vec![], vec!["--yes"], vec!["--dry-run"]] {
+            let output = entra(temporary.path())
+                .args(["--no-write", "--json"])
+                .args(&arguments)
+                .args(&extra)
+                .assert()
+                .failure()
+                .get_output()
+                .clone();
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["error"]["code"], "WriteRefused", "{arguments:?}");
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(message.contains(arguments[1]), "{message}");
+            assert!(output.stderr.is_empty());
+        }
+    }
+    // The group commands that only read are not refused by it.
+    entra(temporary.path())
+        .args(["--no-write", "group", "list"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--no-write").not());
+    entra(temporary.path())
+        .args(["--no-write", "group", "deleted"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--no-write").not());
+}
+
+#[test]
+fn group_change_arguments_are_checked_before_no_write_and_sign_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    entra(temporary.path())
+        .args([
+            "--no-write",
+            "group",
+            "remove-member",
+            SOME_GROUP,
+            "Alex Example",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("never by name"));
+    entra(temporary.path())
+        .args([
+            "--no-write",
+            "group",
+            "add-owner",
+            SOME_GROUP,
+            "Alex Example",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("never by name"));
+    entra(temporary.path())
+        .args(["--no-write", "group", "restore", "old@example.test"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("entra group deleted"));
+    entra(temporary.path())
+        .args(["--no-write", "group", "delete", "Old Project"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("entra group search"));
+}
+
+const SOME_USER: &str = "alex@example.test";
+
+/// Every command that changes the directory, with valid arguments.
+fn directory_changes() -> Vec<Vec<&'static str>> {
+    let mut changes: Vec<Vec<&'static str>> = group_writes().into();
+    changes.extend([
+        vec!["group", "create", "--name", "Project Falcon"],
+        vec!["group", "update", SOME_GROUP, "--description", "Closed"],
+        vec!["user", "disable", SOME_USER],
+        vec!["user", "enable", SOME_USER],
+        vec!["user", "revoke-sessions", SOME_USER],
+        vec!["user", "reset-password", SOME_USER],
+        vec!["user", "set-manager", SOME_USER, "sam@example.test"],
+        vec!["user", "remove-manager", SOME_USER],
+        vec!["user", "update", SOME_USER, "--job-title", "Engineer"],
+        vec!["user", "add-licence", SOME_USER, SOME_GROUP],
+        vec!["user", "remove-licence", SOME_USER, SOME_GROUP],
+        vec![
+            "user",
+            "create",
+            "--upn",
+            "new.person@example.test",
+            "--display-name",
+            "New Person",
+        ],
+        vec!["user", "delete", SOME_USER],
+        vec!["user", "restore", SOME_GROUP],
+        vec!["user", "invite", "guest@example.com"],
+        vec!["role", "assign", "Helpdesk Administrator", SOME_USER],
+        vec!["role", "remove", "Helpdesk Administrator", SOME_USER],
+        vec!["mfa", "remove-method", SOME_USER, "AbC-_dEf="],
+    ]);
+    changes
+}
+
+/// The subcommands of `group` whose one-line help says the command changes
+/// the directory.
+fn commands_marked_as_changes(temporary: &std::path::Path, group: &str) -> Vec<String> {
+    let output = entra(temporary)
+        .args([group, "--help"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("(changes the directory)"))
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn no_write_refuses_every_command_whose_help_says_it_changes_the_directory() {
+    let temporary = tempfile::tempdir().unwrap();
+    let changes = directory_changes();
+    // The list above is every command the help marks, so a new change
+    // cannot be added without being refused here.
+    let mut marked = Vec::new();
+    for group in [
+        "user", "group", "role", "mfa", "app", "device", "log", "licences", "reports", "domains",
+        "policy", "auth",
+    ] {
+        for command in commands_marked_as_changes(temporary.path(), group) {
+            marked.push(format!("{group} {command}"));
+        }
+    }
+    let mut listed: Vec<String> = changes
+        .iter()
+        .map(|arguments| format!("{} {}", arguments[0], arguments[1]))
+        .collect();
+    marked.sort();
+    listed.sort();
+    assert_eq!(marked, listed);
+    assert_eq!(listed.len(), 24);
+
+    for arguments in &changes {
+        for extra in [vec![], vec!["--yes"], vec!["--dry-run"]] {
+            let output = entra(temporary.path())
+                .args(["--no-write", "--json"])
+                .args(arguments)
+                .args(&extra)
+                .assert()
+                .failure()
+                .get_output()
+                .clone();
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|_| panic!("{arguments:?} printed no JSON error"));
+            assert_eq!(value["error"]["code"], "WriteRefused", "{arguments:?}");
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("{} {}", arguments[0], arguments[1])),
+                "{message}"
+            );
+            assert!(output.stderr.is_empty());
+        }
+        // Under --no-input the command needs --yes or --dry-run, before
+        // any sign-in; with --yes it stops at the missing sign-in instead.
+        entra(temporary.path())
+            .arg("--no-input")
+            .args(arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("pass --yes to confirm"));
+        entra(temporary.path())
+            .arg("--no-input")
+            .args(arguments)
+            .arg("--yes")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--no-input").not());
+    }
+}
+
+#[test]
+fn the_new_read_commands_are_not_refused_by_no_write_and_check_arguments_first() {
+    let temporary = tempfile::tempdir().unwrap();
+    for arguments in [
+        vec!["role", "list"],
+        vec!["role", "assignments"],
+        vec!["app", "list"],
+        vec!["app", "credentials", "--within", "30"],
+        vec!["app", "grants"],
+        vec!["app", "assignments", SOME_GROUP],
+        vec!["device", "list", "--stale-days", "90"],
+        vec!["log", "audit", "--days", "7"],
+        vec!["mfa", "methods", SOME_USER],
+        vec!["user", "guests"],
+        vec!["user", "deleted"],
+    ] {
+        entra(temporary.path())
+            .arg("--no-write")
+            .args(&arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--no-write").not())
+            .stderr(predicate::str::contains("auth login"));
+    }
+    // A bad argument is reported before the missing sign-in, and before
+    // --no-write for a change.
+    for (arguments, expected) in [
+        (
+            vec!["app", "assignments", "Payroll"],
+            "application (client) id",
+        ),
+        (vec!["device", "list", "--stale-days", "0"], "--stale-days"),
+        (vec!["log", "audit", "--days", "0"], "--days takes 1 to 30"),
+        (vec!["log", "audit", "--target", "a group"], "object id"),
+        (vec!["mfa", "methods", "Alex Example"], "never by name"),
+        (
+            vec![
+                "--no-write",
+                "role",
+                "assign",
+                "Helpdesk Administrator",
+                "Alex Example",
+            ],
+            "never a name",
+        ),
+        (
+            vec!["--no-write", "mfa", "remove-method", SOME_USER, "a/b"],
+            "method id",
+        ),
+        (
+            vec!["--no-write", "group", "create", "--name", " "],
+            "--name is empty",
+        ),
+        (
+            vec!["--no-write", "group", "update", SOME_GROUP],
+            "nothing to change",
+        ),
+    ] {
+        entra(temporary.path())
+            .args(&arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(expected))
+            .stderr(predicate::str::contains("auth login").not());
+    }
+}
+
+#[test]
+fn a_group_change_under_no_input_needs_yes_or_dry_run_before_sign_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    for arguments in group_writes() {
+        entra(temporary.path())
+            .arg("--no-input")
+            .args(&arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("pass --yes to confirm"));
+        // With --yes the refusal is gone, and the command stops at the
+        // missing sign-in instead.
+        entra(temporary.path())
+            .args(["--no-input"])
+            .args(&arguments)
+            .arg("--yes")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--no-input").not());
+    }
+}
+
+#[test]
+fn a_change_never_runs_under_an_account_nobody_chose() {
+    // The default names an account that is no longer stored. A read would
+    // go on to the next account; a change must not.
+    let stale = config_with_account(
+        "amy@example.test",
+        serde_json::json!({"default_account": "gone@example.test"}),
+    );
+    for arguments in [
+        vec!["user", "disable", SOME_USER, "--yes"],
+        vec!["group", "delete", SOME_GROUP, "--dry-run"],
+        vec!["role", "assign", "Global Reader", SOME_USER, "--yes"],
+        vec!["mfa", "remove-method", SOME_USER, "method-1", "--yes"],
+        vec!["group", "create", "--name", "Project Falcon", "--yes"],
+    ] {
+        entra(stale.path())
+            .args(&arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("will not choose another"))
+            .stderr(predicate::str::contains("--account"));
+    }
+
+    // --account must be the stored name for a change: an alias would be
+    // resolved by asking each stored sign-in who it is.
+    let stored = config_with_account(
+        "amy@example.test",
+        serde_json::json!({"default_account": "amy@example.test"}),
+    );
+    entra(stored.path())
+        .args(["--account", "amy.alias@example.test"])
+        .args(["user", "disable", SOME_USER, "--yes"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "exactly as 'entra auth list' shows it",
+        ));
+    // An empty --account names nobody, for a read as well.
+    entra(stored.path())
+        .args(["--account", "", "user", "get", SOME_USER])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--account is empty"));
+}
+
+#[test]
+fn a_write_permission_is_requested_only_through_its_own_flag() {
+    let temporary = tempfile::tempdir().unwrap();
+    for arguments in [
+        vec!["auth", "login", "--scope", "Group.ReadWrite.All"],
+        vec![
+            "auth",
+            "refresh",
+            "--scope",
+            "RoleManagement.ReadWrite.Directory",
+        ],
+        vec![
+            "auth",
+            "login",
+            "--groups-write",
+            "--scope",
+            "User.ReadWrite.All",
+        ],
+    ] {
+        entra(temporary.path())
+            .args(&arguments)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "--scope does not take a permission that changes the directory",
+            ));
+    }
+    // The audit sign-in takes none of the everyday flags.
+    entra(temporary.path())
+        .args(["auth", "login", "--audit", "--roles-write"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "takes no everyday permission flag",
+        ));
+}

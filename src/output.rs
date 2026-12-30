@@ -234,8 +234,47 @@ pub mod columns {
     ];
     pub const GROUP_MEMBERSHIPS: &[&str] = &["NAME", "EMAIL", "KIND", "SOURCE", "MEMBERSHIP"];
     pub const GROUPS: &[&str] = &["NAME", "EMAIL", "KIND", "SOURCE", "ID"];
+    pub const APPS: &[&str] = &[
+        "NAME",
+        "AUDIENCE",
+        "SECRETS",
+        "CERTS",
+        "NEXT EXPIRY",
+        "APP ID",
+    ];
+    pub const APP_CREDENTIALS: &[&str] = &["APP", "KIND", "NAME", "EXPIRES", "DAYS LEFT", "APP ID"];
+    pub const APP_GRANTS: &[&str] = &["APP", "API", "CONSENT", "PRINCIPAL ID", "SCOPES"];
+    pub const APP_ASSIGNMENTS: &[&str] = &["NAME", "TYPE", "ASSIGNED", "PRINCIPAL ID"];
+    pub const DEVICES: &[&str] = &[
+        "NAME",
+        "OS",
+        "VERSION",
+        "JOIN",
+        "ENABLED",
+        "LAST SIGN-IN",
+        "DAYS AGO",
+        "ID",
+    ];
+    pub const DIRECTORY_AUDIT: &[&str] =
+        &["TIME", "ACTIVITY", "RESULT", "ACTOR", "TARGET", "CATEGORY"];
+    pub const SIGN_IN_METHODS: &[&str] = &["METHOD", "DETAIL", "CREATED", "ID"];
+    pub const ROLES: &[&str] = &["ROLE", "HOLDERS", "BUILT-IN", "ID"];
+    pub const ROLE_ASSIGNMENTS: &[&str] = &[
+        "ROLE",
+        "NAME",
+        "SIGN-IN NAME",
+        "TYPE",
+        "SCOPE",
+        "PRINCIPAL ID",
+    ];
+    pub const USERS_DELETED: &[&str] = &["NAME", "SIGN-IN NAME", "TYPE", "DELETED", "ID"];
+    pub const GUESTS: &[&str] = &["NAME", "EMAIL", "STATE", "ENABLED", "CREATED", "ID"];
+    pub const GROUP_DELETED: &[&str] = &["NAME", "EMAIL", "DELETED", "ID"];
     pub const GROUP_MEMBERS: &[&str] = &["NAME", "EMAIL", "TYPE", "MEMBERSHIP", "ID"];
     pub const GROUP_OWNERS: &[&str] = &["NAME", "EMAIL", "TYPE", "ID"];
+    pub const GROUP_LIST: &[&str] = &[
+        "NAME", "EMAIL", "KIND", "SOURCE", "OWNERS", "MEMBERS", "CREATED", "FINDINGS", "ID",
+    ];
     pub const SKUS: &[&str] = &["SKU", "ID", "ASSIGNED", "ENABLED"];
     pub const LICENCE_HOLDERS: &[&str] = &["NAME", "SIGN-IN NAME", "COMPANY", "DEPARTMENT"];
     pub const COMPANY_COUNTS: &[&str] = &["COMPANY", "HOLDERS"];

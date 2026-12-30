@@ -34,8 +34,10 @@ set -f
 #                    User-LifeCycleInfo.Read.All, GroupMember.Read.All,
 #                    LicenseAssignment.Read.All, Reports.Read.All,
 #                    ReportSettings.Read.All, Domain.Read.All,
-#                    Domain-InternalFederation.Read.All and Policy.Read.All;
-#                    see docs/auth.md)
+#                    Domain-InternalFederation.Read.All and Policy.Read.All.
+#                    Name others to add them to a registration, such as
+#                    Application.Read.All or the permissions that let
+#                    entra change the directory; see docs/auth.md)
 #   GROUP_OBJECT_ID  group object ID to assign
 #   ASSIGN_USERS     space-separated user UPNs (or object IDs) to assign
 #   ALLOW_ALL_TENANT_USERS=1 to intentionally allow any tenant user to sign in
@@ -302,7 +304,7 @@ audit_mode() {
 
   GRAPH_SP_ID=$(az ad sp show --id "$GRAPH_SP" --query id -o tsv)
   require_guid "Microsoft Graph service principal id" "$GRAPH_SP_ID"
-  local wanted_ids=() scope perm_id
+  local requested_scope_ids=() scope perm_id
   for scope in $AUDIT_SCOPES; do
     perm_id=$(az ad sp show --id "$GRAPH_SP" \
       --query "oauth2PermissionScopes[?value=='$scope'].id | [0]" -o tsv)
@@ -310,7 +312,7 @@ audit_mode() {
       echo "error: could not resolve Graph delegated scope '$scope'" >&2
       exit 1
     fi
-    wanted_ids+=("$perm_id")
+    requested_scope_ids+=("$perm_id")
   done
 
   AUDIT_SP_ID=""
@@ -341,13 +343,13 @@ audit_mode() {
       --query "requiredResourceAccess[?resourceAppId=='$GRAPH_SP'].resourceAccess[] | [].[id, type]" -o tsv)
     while read -r perm_id kind; do
       [ -z "$perm_id" ] && continue
-      if [ "$kind" != Scope ] || ! printf '%s\n' "${wanted_ids[@]}" | grep -qixF -- "$perm_id"; then
+      if [ "$kind" != Scope ] || ! printf '%s\n' "${requested_scope_ids[@]}" | grep -qixF -- "$perm_id"; then
         echo "error: registration $audit_client requests Graph permission $perm_id ($kind), which is" >&2
         echo "not one of $AUDIT_SCOPES. Remove it, or use a new registration." >&2
         exit 1
       fi
     done <<<"$held"
-    for perm_id in "${wanted_ids[@]}"; do
+    for perm_id in "${requested_scope_ids[@]}"; do
       printf '%s\n' "$held" | grep -qiF -- "$perm_id" || missing_ids+=("$perm_id")
     done
     # A failed lookup stops the script: treating it as "no service
@@ -368,7 +370,7 @@ audit_mode() {
       fi
     fi
   else
-    missing_ids=("${wanted_ids[@]}")
+    missing_ids=("${requested_scope_ids[@]}")
   fi
 
   local user_ids=() user_names=() upn
@@ -574,6 +576,7 @@ existing=$(az ad app show --id "$APP_ID" \
 
 echo "==> Resolving Graph delegated-permission IDs for: $SCOPES"
 perms=()
+scope_ids_asked=" "
 for scope in $SCOPES; do
   perm_id=$(az ad sp show --id "$GRAPH_SP" \
     --query "oauth2PermissionScopes[?value=='$scope'].id | [0]" -o tsv)
@@ -581,6 +584,7 @@ for scope in $SCOPES; do
     echo "error: could not resolve Graph delegated scope '$scope'" >&2
     exit 1
   fi
+  scope_ids_asked="$scope_ids_asked$perm_id "
   if printf '%s\n' "$existing" | grep -qixF -- "$perm_id"; then
     echo "    $scope = $perm_id (already present)"
     continue
@@ -622,14 +626,84 @@ if [ "$restrict" = true ]; then
   az ad sp update --id "$APP_ID" --set appRoleAssignmentRequired=true
 fi
 
+# consent_through_graph grants tenant-wide consent for $SCOPES by writing the
+# delegated permission grant itself, keeping any scope the grant already
+# holds. `az ad app permission admin-consent` asks for a token for another
+# service, and a tenant with Security Defaults can refuse that renewal with
+# AADSTS530035 while az's Microsoft Graph token still works; seen live.
+consent_through_graph() {
+  local graph_sp_id grant held merged scope
+  graph_sp_id=$(az ad sp show --id "$GRAPH_SP" --query id -o tsv --only-show-errors) || return 1
+  # The filter names the one grant, so it is on the first page however many
+  # grants the tenant holds.
+  grant=$(az rest --method GET \
+    --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants?\$filter=clientId%20eq%20'$SP_ID'%20and%20resourceId%20eq%20'$graph_sp_id'%20and%20consentType%20eq%20'AllPrincipals'" \
+    --query "value | [0].[id, scope]" \
+    -o tsv --only-show-errors) || return 1
+  if [ -z "$grant" ] || [ "$grant" = None ]; then
+    az rest --method POST --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants" \
+      --body "{\"clientId\":\"$SP_ID\",\"consentType\":\"AllPrincipals\",\"resourceId\":\"$graph_sp_id\",\"scope\":\"$SCOPES\"}" \
+      --only-show-errors >/dev/null || return 1
+    return 0
+  fi
+  # az prints the id on one line and the scope list on the next.
+  held=$(sed -n 2p <<<"$grant")
+  merged=$held
+  for scope in $SCOPES; do
+    case " $merged " in
+      *" $scope "*) ;;
+      *) merged="$merged $scope" ;;
+    esac
+  done
+  az rest --method PATCH --url "https://graph.microsoft.com/v1.0/oauth2PermissionGrants/$(sed -n 1p <<<"$grant")" \
+    --body "{\"scope\":\"$merged\"}" --only-show-errors >/dev/null
+}
+
+# `az ad app permission admin-consent` consents to everything the
+# registration declares. On a registration that already declares a
+# permission outside SCOPES, perhaps one somebody added and never consented
+# to, that would grant more than this run was asked for. Then consent goes
+# through Microsoft Graph, which grants SCOPES and nothing else.
+declared=$(az ad app show --id "$APP_ID" \
+  --query "requiredResourceAccess[].resourceAccess[].id" -o tsv --only-show-errors)
+outside_scopes=false
+while IFS= read -r declared_id; do
+  [ -n "$declared_id" ] || continue
+  case "$scope_ids_asked" in
+    *" $declared_id "*) ;;
+    *) outside_scopes=true ;;
+  esac
+done <<<"$declared"
+
 echo "==> Granting admin consent (requires Cloud Application Administrator or higher)"
+if [ "$outside_scopes" = true ]; then
+  echo "    the registration declares permissions outside SCOPES; consenting to SCOPES only"
+fi
 # Directory writes propagate asynchronously; retry briefly before failing.
 for attempt in 1 2 3 4 5; do
+  if [ "$outside_scopes" = true ]; then
+    if consent_through_graph; then
+      break
+    fi
+    if [ "$attempt" = 5 ]; then
+      echo "error: admin consent through Microsoft Graph failed." >&2
+      echo "The registration declares permissions outside SCOPES, so az's own" >&2
+      echo "consent command, which would grant those too, was not used." >&2
+      exit 1
+    fi
+    echo "    not ready yet (attempt $attempt), retrying in 10s..."
+    sleep 10
+    continue
+  fi
   if az ad app permission admin-consent --id "$APP_ID" --only-show-errors; then
     break
   fi
   if [ "$attempt" = 5 ]; then
-    echo "error: admin consent failed after $attempt attempts." >&2
+    echo "    az could not grant consent after $attempt attempts; granting it through Microsoft Graph"
+    if consent_through_graph; then
+      break
+    fi
+    echo "error: admin consent failed, through az and through Microsoft Graph." >&2
     echo "Retry manually: az ad app permission admin-consent --id $APP_ID" >&2
     exit 1
   fi

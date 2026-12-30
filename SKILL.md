@@ -1,6 +1,6 @@
 ---
 name: entra-cli
-description: Look up people, groups and tenant data in Microsoft Entra ID (Azure Active Directory) from the terminal via the `entra` command-line interface (CLI), including a person's manager, their direct reports, the management chain above them, extended record details including every email alias, group memberships, distribution lists and group members or owners, people whose manager's account is disabled, licence holders, Microsoft 365 Copilot usage reports and Microsoft 365 unified audit log queries. Use whenever a task needs a reporting line, a manager check, a sweep for people left under a disabled manager, resolving which of someone's two addresses is which, confirming whether two addresses are one mailbox or two, group membership or group lookup, licence assignment, Copilot usage or unified audit log queries.
+description: Look up people, groups and tenant data in Microsoft Entra ID (Azure Active Directory) from the terminal via the `entra` command-line interface (CLI), including a person's manager, their direct reports, the management chain above them, extended record details including every email alias, group memberships, distribution lists and group members or owners, people whose manager's account is disabled, licence holders, directory roles and who holds them, a person's sign-in methods, app registrations with expiring secrets and consent grants, stale devices, the directory audit log, Microsoft 365 Copilot usage reports and Microsoft 365 unified audit log queries; and, where the sign-in was given a write permission, common administrator changes to groups, people, roles and sign-in methods. Use whenever a task needs a reporting line, a manager check, a sweep for people left under a disabled manager, resolving which of someone's two addresses is which, confirming whether two addresses are one mailbox or two, group membership or group lookup, licence assignment, Copilot usage or unified audit log queries.
 homepage: https://github.com/aberoham/ms-entra-cli
 ---
 
@@ -9,10 +9,15 @@ homepage: https://github.com/aberoham/ms-entra-cli
 Directory lookups against Microsoft Entra ID through the `entra` command-line
 tool from https://github.com/aberoham/ms-entra-cli.
 
-It never changes the directory. Changing a manager belongs in the systems of
-record that feed the directory, such as a human-resources system, not in a
-lookup tool. The only command that creates anything in the tenant is
-`entra audit query create`; `--no-write` refuses it.
+It reads the directory, and most commands do nothing else. Some commands
+create or change something in the tenant, and `--no-write` refuses all of
+them: `entra audit query create`, and the commands marked CHANGE below,
+which change groups, people, directory roles and sign-in methods. Each kind
+works only for a sign-in made with its own flag (`--groups-write`,
+`--users-write`, `--roles-write`, `--sign-in-methods-write`). Pass
+`--no-write` whenever you were asked only to look something up. Where a
+human-resources system or on-premises Active Directory feeds the directory,
+a manager or an attribute is changed there, not here.
 
 ## Why it exists
 
@@ -20,8 +25,8 @@ Chat and mail tools that call Microsoft Graph usually hold
 `User.ReadBasic.All`, which returns a name, an address and a sign-in name.
 The **manager relationship is not in that set**. It needs `User.Read.All`,
 which covers the whole directory and needs administrator consent. `entra`
-holds that grant on a separate, read-only app registration so that chat and
-mail tools do not need it.
+holds that grant on a separate app registration, read-only unless someone
+adds a write permission to it, so that chat and mail tools do not need it.
 
 Consequence: `GET /users/{someone}/manager` returning
 `Authorization_RequestDenied` from a chat or mail tool is expected and is not a
@@ -86,24 +91,30 @@ entra auth login --browser --directory \
   `policy` commands. Neither adds `User.Read.All`. `mfa registration` needs
   `AuditLog.Read.All` from `--directory`, a role such as Reports Reader and a
   P1 or P2 licence. `mfa coverage` needs all of these; add `--groups` and
-  `--scope RoleManagement.Read.Directory` so policies that target groups and
+  `--roles` (`RoleManagement.Read.Directory`) so policies that target groups and
   roles can be resolved, or those users show as `coverage-unknown`. Its
   classes describe policies and are not a Conditional Access evaluation.
 - Device code is the default and shows an account picker. `--browser` also
   forces Microsoft's account picker rather than reusing the current browser
   session. Check `entra auth list` afterwards.
 
-For `user` and `group` commands, omit `--account` unless a particular identity is required.
+For the `user` and `group` commands that read, omit `--account` unless a particular identity is required.
 The default credential is tried first; a typed Graph permission or role refusal
 makes the tool try the other accounts signed in to the same directory, and
 `--json` then names the one that answered as `"account"` in the envelope
 (deep `user get` records and `--results-only` have no envelope). An account in
 another directory is never tried. `user get --jsonl` is the
-exception: a batch uses one account and stops on a refusal. An ordinary default account
+exception: a batch uses one account and stops on a refusal; `user deleted`
+and `user guests` use one account too. An ordinary default account
 and a separate administrator identity can therefore coexist without making
 every lookup privileged. An explicit `--account` is strict, but may be any
 primary email, sign-in name or proxy alias that Graph reports for that stored
 identity.
+
+A command that changes the directory is stricter: it runs under the default
+account or `--account` only, `--account` must be the account's name exactly
+as `entra auth list` shows it, and a default that is no longer signed in is
+refused, not replaced by another account.
 
 ## Commands
 
@@ -130,6 +141,54 @@ entra group owners <email|id>         Owners Graph returns; empty is not proof
                                       of none (distribution and on-premises
                                       groups keep theirs in Active Directory)
 entra group search <text> [-n 25]     Groups by name or address prefix
+entra group list [--kind KIND] [--source cloud|on-premises] [--flagged]
+                 [--finding no-owner|no-enabled-owner|no-members|no-enabled-member]
+                                      Every group with owner and direct-member
+                                      counts and pruning findings; two reads
+                                      per cloud group, so narrow a large
+                                      directory with --kind and --source
+entra group deleted                   groups deleted in the last 30 days,
+                                      which 'group restore' can bring back
+entra group create --name NAME [--description TEXT] [--m365] [--owner USER]
+entra group update <email|id> [--name NAME] [--description TEXT]
+entra group add-member <email|id> <member> [--yes] [--dry-run]
+entra group add-owner <email|id> <owner> [--yes] [--dry-run]
+entra group remove-member <email|id> <member> [--yes] [--dry-run]
+entra group remove-owner <email|id> <owner> [--yes] [--dry-run]
+entra group delete <email|id> [--yes] [--dry-run]
+entra group restore <id> [--yes] [--dry-run]
+                                      CHANGE the directory (cloud groups only,
+                                      sign-in with --groups-write). Run
+                                      --dry-run first, never pass --yes unless
+                                      the person asked for that exact change,
+                                      and never repeat one after
+                                      WriteOutcomeUnknown without reading
+                                      the group; a second 'group create'
+                                      makes a second group
+entra user guests [--pending]         Guests and their invitation state
+entra user deleted                    People deleted in the last 30 days
+entra user create --upn NAME --display-name TEXT [properties]
+entra user update <user> [--job-title TEXT] [--department TEXT] ...
+entra user disable|enable <user>
+entra user revoke-sessions <user>
+entra user reset-password <user>
+entra user set-manager <user> <manager>
+entra user remove-manager <user>
+entra user add-licence|remove-licence <user> <licence>
+entra user delete <user>
+entra user restore <id>
+entra user invite <email> [--display-name TEXT] [--no-email]
+                                      CHANGE people (sign-in with
+                                      --users-write; each takes --yes and
+                                      --dry-run). A person is a sign-in
+                                      name, address or object id, never a
+                                      name. 'create' and 'reset-password'
+                                      print a temporary password once, as
+                                      temporaryPassword in JSON: hand it to
+                                      the person who asked and do not keep
+                                      it in notes, logs or later messages.
+                                      Accounts synchronised from on-premises
+                                      are refused
 entra user list                       Everyone in the directory
 entra user list --all --manager --json
                                       Every record and its manager, for scripts
@@ -163,6 +222,32 @@ entra policy conditional-access [--state enabled|disabled|report-only] [--requir
                                       Conditional Access policies: scope,
                                       applications and grant controls
 entra policy security-defaults        Whether Security Defaults is on
+entra mfa methods <user>              What one person can sign in with, each
+                                      method with its id (sign-in with
+                                      --sign-in-methods; no premium licence)
+entra mfa remove-method <user> <method-id> [--yes] [--dry-run]
+                                      CHANGE: remove one method, such as a
+                                      lost phone (--sign-in-methods-write)
+entra role list [--all]               Directory roles and how many hold each
+entra role assignments [ROLE] [--user USER]
+                                      Who holds which role (sign-in with
+                                      --roles); active assignments only
+entra role assign|remove <role> <principal> [--yes] [--dry-run]
+                                      CHANGE who holds a directory role
+                                      (--roles-write)
+entra app list                        App registrations, with secret and
+                                      certificate counts and next expiry
+entra app credentials [--within DAYS] Secrets and certificates, soonest to
+                                      expire first (sign-in with --apps)
+entra app grants                      Delegated permissions consented to
+entra app assignments <app-id>        Who is assigned to an enterprise app
+entra device list [--stale-days N] [--disabled]
+                                      Devices and when each last signed in
+                                      (sign-in with --devices)
+entra log audit [--days N] [--category NAME] [--activity TEXT]
+                [--actor SIGN-IN-NAME] [--target ID] [-n N]
+                                      Who changed what in Entra ID, newest
+                                      first; --json keeps old and new values
 entra auth login|refresh|logout|list|status
 entra version                         Version, commit and build date
 ```
@@ -340,10 +425,20 @@ dates.
 - From `mfa`, `domains` and `policy`, a refusal (HTTP 403) names the missing
   permission and a role that may read it, because Graph refuses both the same
   way. The MFA registration report also needs a P1 or P2 licence.
+- `Authentication_RequestFromNonPremiumTenantOrB2CTenant` means the tenant has
+  no Microsoft Entra ID P1 or P2 licence, which the MFA registration report
+  and sign-in activity need. No other account or permission helps.
 - `Authentication_RequestFromUnsupportedUserRole` means the token has the
   audit scope but the signed-in person lacks a reporting role. The focused
   command recommends Reports Reader; a full-record request warns and retries
   without sign-in activity.
+- "the sign-in already holds delegated ..." means the permission is in
+  place and Graph refused the signed-in account itself, which lacks the role
+  the message names. More consent does not help; an administrator must give
+  the role, or `--account` must name an account that has it.
+- `NotWritable` means a change command refused before sending anything, and
+  says why. `WriteOutcomeUnknown` means the answer to a change was lost: read
+  the object before deciding whether to run the command again.
 - A person with **no manager** is not an error: the table says so, `--json`
   returns an empty list and `--plain` prints nothing. An empty
   manager field is a real state, and finding it is often the point.

@@ -2,16 +2,21 @@
 
 ## Repository purpose
 
-This repository builds `entra`, a small read-only Rust CLI for Microsoft Entra
-ID directory lookups through Microsoft Graph. It exists to inspect people,
-addresses, manager relationships and reporting lines without widening the
-permissions of unrelated Teams or Outlook tools.
+This repository builds `entra`, a small Rust CLI for Microsoft Entra ID
+through Microsoft Graph: directory lookups, and the common tasks of a
+directory administrator. It is read-only with the permissions its setup
+script grants. It exists to inspect people, addresses, manager relationships
+and reporting lines without widening the permissions of unrelated Teams or
+Outlook tools, and to make routine changes without the admin centre.
 
-The safety boundary is intentional: there is no directory write path. The one
-reviewed write is `entra audit query create`, which creates a unified audit
-log query object in the tenant and changes no directory data (see "The audit
-query write" below). Add no other write unless a change explicitly
-introduces a reviewed write workflow.
+The safety boundary is intentional: every command reads, except the reviewed
+writes. `entra audit query create` creates a unified audit log query object
+in the tenant and changes no directory data (see "The audit query write"
+below). The commands that change the directory, under `group`, `user`,
+`role` and `mfa`, each need a permission that only their own sign-in flag
+requests, and all follow one design (see "The directory writes" below). A
+new write must follow that design, be marked "(changes the directory)" in
+its help, and be listed in `tests/write_paths.rs` and `tests/cli.rs`.
 
 This is a public repository. Never log or commit access tokens, refresh
 tokens, tenant IDs, application (client) IDs, enterprise application object
@@ -47,6 +52,31 @@ cargo build --release
   before sign-in, one JSON line per input, and which errors stop the batch.
 - `src/group.rs` implements the `group` commands (`get`, `members`, `owners`,
   `search`): key checks, the member and owner rows and their output.
+  `src/group_review.rs` implements `group list`: one listing of the groups,
+  then the owners and direct members of each cloud group, read as advanced
+  queries (`$count=true`, which makes `get_with_token` send
+  `ConsistencyLevel: eventual`) and joined into derived rows with pruning
+  findings. Graph refuses `$expand` of owners or members on the group list
+  under `GroupMember.Read.All`, so do not go back to it.
+  `src/group_write.rs` implements the commands that change a group's
+  members and owners, delete it or restore it, and `src/group_edit.rs`
+  implements `group create` and `group update`.
+- `src/change.rs` holds what every command that changes the directory
+  shares: `WriteFlags` (`--yes`, `--dry-run`), the `Gate` that `--no-write`
+  and `--no-input` read, the confirmation, `sent`, which turns the outcome
+  of the one request into a result, and `ChangeReport`.
+- `src/user_write.rs` implements the `user` commands that change a person
+  (`create`, `update`, `disable`, `enable`, `delete`, `restore`, `invite`,
+  `reset-password`, `revoke-sessions`, `set-manager`, `remove-manager`,
+  `add-licence`, `remove-licence`) and the two listings `user deleted` and
+  `user guests`.
+- `src/role.rs` implements `role list`, `assignments`, `assign` and
+  `remove`; `src/methods.rs` implements `mfa methods` and
+  `mfa remove-method`; `src/app.rs` implements the `app` commands,
+  `src/device.rs` `device list` and `src/dirlog.rs` `log audit`, the
+  directory audit log read with the everyday sign-in. The last three only
+  read. They read through `GraphClient::read_list` and `read_one`, whose
+  `Access` names the permission a refusal needs.
 - `src/mfa.rs` implements `mfa registration`, the MFA registration report;
   `src/coverage.rs` implements `mfa coverage`, which joins that report,
   domain federation, Security Defaults and Conditional Access policies per
@@ -125,10 +155,21 @@ cargo build --release
   `OutputOptions::diagnostic_text` for notices. Addresses, sign-in names,
   aliases and object ids stay unmarked outside audit output, because the next
   command takes them as input.
-- `--no-write` refuses `audit query create` before account lookup, any
-  prompt or any network call; every other command only reads and still runs.
-  Any further mutation needs a new, explicitly reviewed safety design and
-  must be refused by `--no-write` the same way.
+- `--no-write` refuses `audit query create` and every command that changes
+  the directory before account lookup, any prompt or any network call,
+  whatever other flags they carry; every other command only reads and still
+  runs. `pass_gate` in `cli.rs` is the one place it is decided, from the
+  command's `Gate`. A process test in `tests/cli.rs` reads the help of every
+  command group and fails unless each command marked "(changes the
+  directory)" is refused, so mark a new one that way.
+- A refusal names the missing permission (`EntraError::Permission`). The
+  clients of the commands that run under one identity know the scopes their
+  token was granted, and `GraphClient::explain_refusal` turns that error
+  into `AccountNotAllowed` when the sign-in already holds the permission:
+  the account itself was refused, and the message names the usual role
+  instead of asking for consent. Graph sends the same 403 for both, so the
+  scopes decide; with none reported the consent wording stays. Keep
+  `role_hint` in `error.rs` to roles Microsoft documents.
 - `--no-input` must prevent prompts in automation.
 
 ## Graph client behaviour
@@ -141,8 +182,10 @@ All Graph calls go through `GraphClient`. Preserve these transport guarantees:
 - OData literals go through `odata_literal`; keep the length,
   control-character and quote-doubling tests.
 - Reads have a timeout and an 8 MiB response bound.
-- Every request except one is a GET, sent by `get_bytes` or, for audit record
-  pages, `get_bytes_shown`, the same loop with a shorter log line. Network
+- Every read is a GET, sent by `get_bytes` or, for audit record
+  pages, `get_bytes_shown`, the same loop with a shorter log line. The other
+  requests are the audit query POST and the directory changes, each sent
+  once by a method of its own. Network
   failures, 429 and 5xx responses use bounded retries; 429 honours numeric
   `Retry-After`. Only GETs are retried.
 - A 401 on a GET makes the client replace its access token once, through the
@@ -255,7 +298,8 @@ be confirmed and one whose sign-in cannot be opened are skipped with a
 `notice:`; a credential-lock error stops the command instead.
 `run_directory_with_fallback` in `cli.rs` is the one place this is decided.
 The JSON envelope names an account other than the default that answered as
-`account`. `user get --jsonl` is the exception and never falls back.
+`account`. `user get --jsonl` is the exception and never falls back, and neither do
+the listings `user deleted` and `user guests`.
 `licences`, `reports`, `mfa`, `domains` and `policy` commands run under one
 identity, the default or the explicit `--account`, and never fall back; a refusal under the
 default account names `--account`.
@@ -347,11 +391,125 @@ fallback. Preserve these rules:
 - Tests use `MemoryProtectedStore`. They never touch the real keychain or
   create a real lock file.
 
+## The directory writes
+
+The commands that change the directory are `group create`, `update`,
+`add-member`, `add-owner`, `remove-member`, `remove-owner`, `delete` and
+`restore`; the `user` commands in `src/user_write.rs`; `role assign` and
+`remove`; and `mfa remove-method`. Each sends one request through a method
+of `GraphClient` that calls `change`, the only caller of `send_once`.
+Preserve these rules:
+
+- Each kind of change has its own permission and its own sign-in flag on
+  `auth login` and `auth refresh`: `--groups-write` (`Group.ReadWrite.All`),
+  `--users-write` (`SCOPES_USERS_WRITE` in `auth.rs`), `--roles-write`
+  (`RoleManagement.ReadWrite.Directory`) and `--sign-in-methods-write`
+  (`UserAuthenticationMethod.ReadWrite.All`). No other flag requests one of
+  them, `--scope` refuses one whose flag is absent (`refuse_write_scopes`),
+  `auth login --audit` refuses all of the flags, and
+  `contrib/create-entra-app.sh` grants none unless `SCOPES` names it.
+- Check order: arguments, then `--no-write`, then `--no-input` (refused
+  unless `--yes` or `--dry-run`), then the account, then the network.
+- They run under one identity, the default or `--account`, and never
+  through `run_directory_with_fallback`: a write must not happen under an
+  account nobody chose. `chosen_account_for_change`, called by `pass_gate`,
+  therefore refuses a configured default that is not stored, several
+  accounts with no default, and an `--account` that is not the exact name
+  of a stored account: an alias is resolved by asking each stored sign-in
+  who it is, and one that cannot answer would leave the match unproven.
+  It returns the account, and `change_client` builds the client from that
+  account and nothing else, so no later look at the stored accounts can
+  pick another. That client has no token refresher, so the reads and the
+  one request use the token the command started with, and
+  `signed_in_as_saved` refuses a token of another directory object than
+  the account file records, because every `ENTRA_CONFIG_DIR` shares the
+  credential store.
+- A check that cannot be made refuses. `GraphClient::signed_in_id` is an
+  error when `/me` has no object id; a read by object id (`person`,
+  `get_group`, `get_deleted_group`, `get_directory_object`, a deleted
+  person) refuses an answer whose id is not the one asked for, because the
+  confirmation shows that answer and the request goes to the id; `confirm`
+  refuses an empty confirmation word, which Enter or the end of input
+  would match; `refusal` refuses a group whose kind Graph did not return,
+  a `Guard` that is not of this group or lacks a property (`present` in
+  `model.rs` tells an absent property from null, which is what Graph
+  returns for a cloud object), and reads `DynamicMembership` in
+  `groupTypes` as a rule; `cloud_only` refuses a person whose
+  `onPremisesSyncEnabled` is absent; `role assign` and `remove` act only
+  on a row that names the principal and the role, whatever the filter
+  returned, and stop at a row without its scope.
+- A group is named by address or object id, and a person, member, owner or
+  principal by sign-in name, address or object id. A name is refused before
+  sign-in.
+- What is changed is read first, and a refusal is `NotWritable` before
+  anything is sent. For a group, `refusal` in `group_write.rs` refuses one
+  synchronised from on-premises, a distribution list or mail-enabled
+  security group, a role-assignable group, and, for `add-member` and
+  `remove-member`, a group with a membership rule. For a person,
+  `cloud_only` refuses an account synchronised from on-premises wherever
+  the property is mastered there, and `not_self` refuses the signed-in
+  account for `disable`, `delete`, `reset-password` and `mfa remove-method`;
+  `role remove` refuses it too. `mfa remove-method` refuses the password and
+  any kind of method it does not know.
+- `group restore` reads the group from the deleted items, by object id
+  only, and refuses a deleted object that is not a group. Graph returns a
+  deleted security group with `securityEnabled` false, so `group deleted`
+  and `restore` show no kind. Graph returns a deleted person's sign-in name
+  with the object id, without hyphens, in front; `without_deleted_prefix`
+  removes it.
+- A `POST` with no body carries `Content-Length: 0`; Graph answered one
+  without it with 411.
+- One `match` in `run_group_write` turns the command and what it names into
+  a `Step`, and the plan, the request and the report all come from that
+  `Step`. A command whose parts do not fit sends nothing; no arm falls
+  through to a delete.
+- Without `--yes` the command shows what it will do and asks a person:
+  the group's object id for `group delete`, the person's sign-in name for
+  `user delete`, the role's name for `role assign`, and `yes` for everything
+  else. `--dry-run` makes every read and check and sends nothing.
+- A command sends nothing when the directory already is as asked, where one
+  read can tell (`disable`, `enable`, `role assign`, `role remove`,
+  `group update`), and reports `unchanged`.
+- The request is sent once through its own HTTP client with no idle
+  connections, and never goes through the retrying GET loop or the 401
+  token replacement. Outcomes: a failed connection sent nothing; a 4xx, 429
+  included, changed nothing and is reported without resending; no answer, a
+  timeout or a 5xx is unknown.
+- An unknown outcome is settled by one read where a read does not lag: an
+  object read by id after a delete, a restore, an enable or disable or a
+  `group update`, and a new group looked up by the mail nickname
+  the run generated. The read settles it only when it returns the object
+  asked for, by id, with the property in question present in the answer.
+  A new group is settled only as the one group whose own `mailNickname`
+  is the one the run generated, never under one the operator chose. A new
+  person is never settled: nothing in the account says who created it, so
+  a lost `user create` is `WriteOutcomeUnknown`, which names the account
+  that now has exactly that sign-in name, and no password is shown. A 2xx
+  answer that lacks what the command must report (the new object's id,
+  the invitation link, `value: true` from `revokeSignInSessions`) is
+  unknown too, and `{"value": false}` there is an error. After
+  an unknown add or removal of a member or owner
+  nothing is read, because the member lists are advanced queries that lag.
+  What is left is `WriteOutcomeUnknown`, whose advice says whether a second
+  run is safe; a second `group create` is not.
+- `WriteOutcomeUnknown` holds object ids only. Names appear in the
+  confirmation, the report and `NotWritable`, which marks them for
+  `--wrap-untrusted`.
+- A temporary password comes from `temporary_password` (the operating
+  system's randomness), is written to standard output once, as
+  `temporaryPassword` in JSON, and never to `--verbose`, an error or a file.
+  `without_password` replaces Graph's text in a refusal that repeats it.
+- An id of Graph's own making that is not a UUID, such as a role assignment
+  or a sign-in method, goes through `opaque_id` before it reaches a route.
+- The tool does not change Conditional Access, Security Defaults, consent
+  settings, app registrations or devices, and does not add sign-in methods.
+
 ## The audit query write
 
 `src/audit.rs` holds the `audit query` commands. `audit query create` sends
-the tool's only Graph request that is not a GET: `POST
-/security/auditLog/queries`, through `GraphClient::create_audit_query`.
+`POST /security/auditLog/queries` through
+`GraphClient::create_audit_query`, the only request that is not a GET
+besides the directory changes.
 Preserve these rules:
 
 - The audit commands read the audit sign-in through `audit_access_token`,
@@ -394,8 +552,12 @@ Preserve these rules:
 - `tests/write_paths.rs` fails if any file under `src/` other than
   `graph.rs` and `auth.rs` holds an HTTP client, or if the calls in those two
   that send a body or a method other than GET differ from its reviewed list:
-  the audit query POST and the identity-platform POSTs. Change it only together with a reviewed
-  write design.
+  the four verbs of `send_once`, the audit query POST and the
+  identity-platform POSTs. It also fails if `send_once` gains a loop or a
+  method beyond DELETE, POST, PATCH and PUT, if anything but `change` calls
+  it, or if the methods that call `change` differ from `REVIEWED_CHANGES`,
+  which gives each one's verb and the first word of its route. Change it
+  only together with a reviewed write design.
 - The tool never deletes or cancels a query; Graph offers no delete.
 
 ## Reading audit records

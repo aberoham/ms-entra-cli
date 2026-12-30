@@ -105,6 +105,16 @@ and it is worth knowing how.
 This concerns the everyday sign-in. A local build cannot reach the audit
 sign-in, which stays behind Touch ID.
 
+The grant has a limit, seen on macOS 27.3. A keychain item has an access
+list, which "Always Allow" extends to the certificate and identifier, and a
+partition list, which names an Apple team ID or one exact binary. A
+self-signed certificate carries no team ID, so each new build is a new
+partition, and its first read of the stored sign-in asks for the login
+keychain password once more. The certificate still removes the access-list
+prompt, so a rebuild costs one prompt and not two. Only a certificate with a
+team ID, such as an Apple Development certificate for your own team, lets a
+grant outlast a rebuild completely.
+
 After "Always Allow", macOS releases the stored token to any program that is
 signed with the same certificate and carries the same identifier
 (`io.github.aberoham.entra-cli` unless `ENTRA_BUNDLE_ID` says otherwise). It

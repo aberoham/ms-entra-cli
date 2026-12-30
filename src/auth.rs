@@ -26,6 +26,26 @@ pub const SCOPE_USER_READ_BASIC_ALL: &str = "User.ReadBasic.All";
 pub const SCOPE_USER_READ_ALL: &str = "User.Read.All";
 pub const SCOPE_AUDIT_LOG_READ_ALL: &str = "AuditLog.Read.All";
 pub const SCOPE_GROUP_MEMBER_READ_ALL: &str = "GroupMember.Read.All";
+/// The one permission that lets the tool change the directory: removing a
+/// group's members and owners and deleting a group. Requested only by
+/// `--groups-write`.
+pub const SCOPE_GROUP_READ_WRITE_ALL: &str = "Group.ReadWrite.All";
+/// What `--users-write` adds: the permissions that change a person.
+pub const SCOPES_USERS_WRITE: &[&str] = &[
+    "User.ReadWrite.All",
+    "User.EnableDisableAccount.All",
+    "User.RevokeSessions.All",
+    "User-PasswordProfile.ReadWrite.All",
+    "LicenseAssignment.ReadWrite.All",
+    "User.Invite.All",
+];
+pub const SCOPE_AUTH_METHOD_READ_ALL: &str = "UserAuthenticationMethod.Read.All";
+pub const SCOPE_AUTH_METHOD_READ_WRITE_ALL: &str = "UserAuthenticationMethod.ReadWrite.All";
+pub const SCOPE_ROLE_READ_DIRECTORY: &str = "RoleManagement.Read.Directory";
+pub const SCOPE_ROLE_READ_WRITE_DIRECTORY: &str = "RoleManagement.ReadWrite.Directory";
+pub const SCOPE_APPLICATION_READ_ALL: &str = "Application.Read.All";
+pub const SCOPE_DELEGATED_GRANT_READ_ALL: &str = "DelegatedPermissionGrant.Read.All";
+pub const SCOPE_DEVICE_READ_ALL: &str = "Device.Read.All";
 pub const SCOPE_USER_LIFECYCLE_READ_ALL: &str = "User-LifeCycleInfo.Read.All";
 pub const SCOPE_LICENSE_ASSIGNMENT_READ_ALL: &str = "LicenseAssignment.Read.All";
 pub const SCOPE_REPORTS_READ_ALL: &str = "Reports.Read.All";
@@ -111,6 +131,40 @@ pub fn refuse_audit_scopes(scopes: &[String]) -> Result<()> {
     }
 }
 
+/// The sign-in flag that must be given for `scope` to be requested, when
+/// `scope` lets the tool change the directory and `flags` lacks that flag.
+fn write_flag_missing(flags: ScopeFlags, scope: &str) -> Option<&'static str> {
+    let name = scope.trim().rsplit('/').next().unwrap_or_default();
+    let is = |wanted: &str| name.eq_ignore_ascii_case(wanted);
+    if is(SCOPE_GROUP_READ_WRITE_ALL) {
+        return (!flags.groups_write).then_some("--groups-write");
+    }
+    if SCOPES_USERS_WRITE.iter().any(|wanted| is(wanted)) {
+        return (!flags.users_write).then_some("--users-write");
+    }
+    if is(SCOPE_AUTH_METHOD_READ_WRITE_ALL) {
+        return (!flags.sign_in_methods_write).then_some("--sign-in-methods-write");
+    }
+    if is(SCOPE_ROLE_READ_WRITE_DIRECTORY) {
+        return (!flags.roles_write).then_some("--roles-write");
+    }
+    None
+}
+
+/// Refuses `--scope` naming a permission that changes the directory when
+/// the flag of that kind of change is absent, so that each such permission
+/// is asked for only through its own flag.
+pub fn refuse_write_scopes(flags: ScopeFlags, extras: &[String]) -> Result<()> {
+    for scope in extras.iter().flat_map(|scope| scope.split_whitespace()) {
+        if let Some(flag) = write_flag_missing(flags, scope) {
+            return Err(EntraError::message(format!(
+                "--scope does not take a permission that changes the directory; sign in with {flag} to request it"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a granted scope string includes the audit permission that
 /// returns eDiscovery records.
 pub fn grants_audit_permission(scope: &str) -> bool {
@@ -128,10 +182,18 @@ pub struct ScopeFlags {
     pub directory: bool,
     pub lifecycle: bool,
     pub groups: bool,
+    pub groups_write: bool,
     pub licences: bool,
     pub reports: bool,
     pub domains: bool,
     pub policies: bool,
+    pub users_write: bool,
+    pub sign_in_methods: bool,
+    pub sign_in_methods_write: bool,
+    pub roles: bool,
+    pub roles_write: bool,
+    pub apps: bool,
+    pub devices: bool,
 }
 
 impl ScopeFlags {
@@ -140,10 +202,18 @@ impl ScopeFlags {
         self.directory
             || self.lifecycle
             || self.groups
+            || self.groups_write
             || self.licences
             || self.reports
             || self.domains
             || self.policies
+            || self.users_write
+            || self.sign_in_methods
+            || self.sign_in_methods_write
+            || self.roles
+            || self.roles_write
+            || self.apps
+            || self.devices
     }
 }
 
@@ -171,6 +241,16 @@ pub fn requested_scopes(flags: ScopeFlags, extras: &[String]) -> Vec<String> {
     if flags.groups {
         base.extend([SCOPE_USER_READ_ALL, SCOPE_GROUP_MEMBER_READ_ALL].map(str::to_owned));
     }
+    if flags.groups_write {
+        base.extend(
+            [
+                SCOPE_USER_READ_ALL,
+                SCOPE_GROUP_MEMBER_READ_ALL,
+                SCOPE_GROUP_READ_WRITE_ALL,
+            ]
+            .map(str::to_owned),
+        );
+    }
     if flags.licences {
         base.extend([SCOPE_USER_READ_ALL, SCOPE_LICENSE_ASSIGNMENT_READ_ALL].map(str::to_owned));
     }
@@ -195,6 +275,33 @@ pub fn requested_scopes(flags: ScopeFlags, extras: &[String]) -> Vec<String> {
     }
     if flags.policies {
         base.push(SCOPE_POLICY_READ_ALL.to_owned());
+    }
+    // The sets below are each asked for by one flag only. The ones that can
+    // change the directory are `groups_write`, above, `users_write`,
+    // `sign_in_methods_write` and `roles_write`.
+    if flags.users_write {
+        base.push(SCOPE_USER_READ_ALL.to_owned());
+        base.extend(SCOPES_USERS_WRITE.iter().map(|scope| (*scope).to_owned()));
+    }
+    if flags.sign_in_methods || flags.sign_in_methods_write {
+        base.extend([SCOPE_USER_READ_ALL, SCOPE_AUTH_METHOD_READ_ALL].map(str::to_owned));
+    }
+    if flags.sign_in_methods_write {
+        base.push(SCOPE_AUTH_METHOD_READ_WRITE_ALL.to_owned());
+    }
+    if flags.roles || flags.roles_write {
+        base.extend([SCOPE_USER_READ_ALL, SCOPE_ROLE_READ_DIRECTORY].map(str::to_owned));
+    }
+    if flags.roles_write {
+        base.push(SCOPE_ROLE_READ_WRITE_DIRECTORY.to_owned());
+    }
+    if flags.apps {
+        base.extend(
+            [SCOPE_APPLICATION_READ_ALL, SCOPE_DELEGATED_GRANT_READ_ALL].map(str::to_owned),
+        );
+    }
+    if flags.devices {
+        base.push(SCOPE_DEVICE_READ_ALL.to_owned());
     }
     merge_scopes(base, extras)
 }
@@ -1913,6 +2020,114 @@ mod tests {
         );
     }
 
+    // The write permission is asked for by its own flag only: no other
+    // flag, and no combination of the others, requests it.
+    #[test]
+    fn only_the_groups_write_flag_requests_the_write_permission() {
+        let write = ScopeFlags {
+            groups_write: true,
+            ..ScopeFlags::default()
+        };
+        assert!(write.any());
+        assert_eq!(
+            requested_scopes(write, &[]),
+            vec![
+                "offline_access",
+                "User.Read",
+                "User.ReadBasic.All",
+                "User.Read.All",
+                "GroupMember.Read.All",
+                "Group.ReadWrite.All"
+            ]
+        );
+        let every_other = ScopeFlags {
+            directory: true,
+            lifecycle: true,
+            groups: true,
+            groups_write: false,
+            licences: true,
+            reports: true,
+            domains: true,
+            policies: true,
+            users_write: true,
+            sign_in_methods: true,
+            sign_in_methods_write: true,
+            roles: true,
+            roles_write: true,
+            apps: true,
+            devices: true,
+        };
+        assert!(!requested_scopes(every_other, &[])
+            .iter()
+            .any(|scope| scope.eq_ignore_ascii_case(SCOPE_GROUP_READ_WRITE_ALL)));
+    }
+
+    // Each permission that can change the directory is asked for by its
+    // own flag, and by no read flag.
+    #[test]
+    fn write_permissions_are_asked_for_only_by_their_own_flags() {
+        let writes = [
+            "User.ReadWrite.All",
+            "User.EnableDisableAccount.All",
+            "User.RevokeSessions.All",
+            "User-PasswordProfile.ReadWrite.All",
+            "LicenseAssignment.ReadWrite.All",
+            "User.Invite.All",
+            "UserAuthenticationMethod.ReadWrite.All",
+            "RoleManagement.ReadWrite.Directory",
+            "Group.ReadWrite.All",
+        ];
+        let reads = ScopeFlags {
+            directory: true,
+            lifecycle: true,
+            groups: true,
+            licences: true,
+            reports: true,
+            domains: true,
+            policies: true,
+            sign_in_methods: true,
+            roles: true,
+            apps: true,
+            devices: true,
+            ..ScopeFlags::default()
+        };
+        let asked = requested_scopes(reads, &[]);
+        for write in writes {
+            assert!(!asked.iter().any(|scope| scope == write), "{write}");
+        }
+        assert!(
+            !asked.iter().any(|scope| scope.contains("Write")),
+            "{asked:?}"
+        );
+        let one = |flags: ScopeFlags| -> Vec<String> {
+            requested_scopes(flags, &[])
+                .into_iter()
+                .filter(|scope| writes.contains(&scope.as_str()))
+                .collect()
+        };
+        assert_eq!(
+            one(ScopeFlags {
+                users_write: true,
+                ..ScopeFlags::default()
+            }),
+            SCOPES_USERS_WRITE
+        );
+        assert_eq!(
+            one(ScopeFlags {
+                sign_in_methods_write: true,
+                ..ScopeFlags::default()
+            }),
+            ["UserAuthenticationMethod.ReadWrite.All"]
+        );
+        assert_eq!(
+            one(ScopeFlags {
+                roles_write: true,
+                ..ScopeFlags::default()
+            }),
+            ["RoleManagement.ReadWrite.Directory"]
+        );
+    }
+
     #[test]
     fn group_scope_is_opt_in_and_brings_full_profiles() {
         let groups = ScopeFlags {
@@ -3052,5 +3267,30 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.metadata().0, "AuditScopeRefused");
+    }
+
+    #[test]
+    fn a_write_permission_in_scope_needs_the_flag_of_its_kind_of_change() {
+        let none = ScopeFlags::default();
+        for scope in [
+            "Group.ReadWrite.All",
+            "group.readwrite.all",
+            "https://graph.microsoft.com/RoleManagement.ReadWrite.Directory",
+            "User.EnableDisableAccount.All",
+            "UserAuthenticationMethod.ReadWrite.All",
+            "User.Read.All User-PasswordProfile.ReadWrite.All",
+        ] {
+            let error = refuse_write_scopes(none, &[scope.to_owned()]).unwrap_err();
+            assert!(error.to_string().contains("--"), "{error}");
+        }
+        // A read permission is still free to ask for.
+        refuse_write_scopes(none, &["Mail.Read".to_owned(), "User.Read.All".to_owned()]).unwrap();
+        // With the flag, naming its permission again changes nothing.
+        let groups = ScopeFlags {
+            groups_write: true,
+            ..ScopeFlags::default()
+        };
+        refuse_write_scopes(groups, &["Group.ReadWrite.All".to_owned()]).unwrap();
+        assert!(refuse_write_scopes(groups, &["User.ReadWrite.All".to_owned()]).is_err());
     }
 }

@@ -1,6 +1,7 @@
 //! The `entra group` commands: read one group, its members and its owners,
 //! and find groups by the start of a name or address. Every read goes
-//! through `GraphClient`; nothing here changes the directory.
+//! through `GraphClient`. The three commands that change a group are
+//! declared here and run by `group_write.rs`.
 
 use std::io::{self, Write};
 
@@ -9,7 +10,9 @@ use clap::{Args, Subcommand};
 use crate::cli::classify_proxy_address;
 use crate::error::{EntraError, Result};
 use crate::graph::{group_read_permission, is_name_key, odata_literal, GraphClient};
-use crate::model::{GroupMember, GroupRecord, MemberType};
+use crate::group_review::{run_group_list, GroupList};
+use crate::group_write::{Action, GroupWrite, WriteFlags};
+use crate::model::{DeletedGroupRecord, GroupMember, GroupRecord, MemberType};
 use crate::output::{
     columns, sanitize, write_plain_fields, write_pretty_json, write_rows, OutputFormat,
     OutputOptions,
@@ -54,9 +57,9 @@ groups, contacts, devices or service principals.
 
 Graph returns contacts, devices and service principals with only their type \
 and object id unless the sign-in can read that kind of object; those rows \
-have no name, and a notice on stderr counts them. Graph's direct-member list \
-leaves out service principals, so one reached only through the full list is \
-marked 'unknown' rather than direct or nested.
+have no name, and a notice on stderr counts them. The lists are read as \
+advanced queries, because Graph's default lists leave out service principals; \
+a change made in the last few minutes may not show yet.
 
 Needs GroupMember.Read.All and User.Read.All: sign in with 'entra auth login \
 --directory --groups'.",
@@ -77,8 +80,8 @@ Examples:
 List the owners Graph returns for a group. An empty list is not proof that \
 the group has no owner: Graph returns no owner data for some groups, \
 including distribution lists and groups managed on premises, whose owner is \
-Active Directory's managedBy attribute. Graph also leaves out service \
-principals that own a group.
+Active Directory's managedBy attribute. A service principal that owns a \
+group is listed, without its name unless the sign-in may read applications.
 
 Needs GroupMember.Read.All: sign in with 'entra auth login --directory --groups'.",
         after_help = "\
@@ -113,6 +116,257 @@ Examples:
         )]
         top: usize,
     },
+    #[command(
+        about = "List every group with owner and member counts, and findings for pruning",
+        long_about = "\
+List every group in the directory with how many owners and direct members \
+it has, and the findings that make a group managed in the cloud a candidate \
+for pruning:
+
+  no-owner           Graph returned no owner
+  no-enabled-owner   every owner is a person whose account is disabled
+  no-members         the group has no direct member
+  no-enabled-member  every direct member is a person whose account is disabled
+
+A finding is a fact about the directory, not proof that the group is unused: \
+it may still grant access to an application, a site or a licence. Groups \
+synchronised from on-premises Active Directory are listed without findings, \
+because they are changed there and their owner is Active Directory's \
+managedBy. Distribution lists and mail-enabled security groups get no owner \
+finding, because Exchange keeps their owners.
+
+After listing the groups, the command reads the owners and the direct \
+members of each cloud group, two requests a group, so a large directory \
+takes a while; --kind and --source narrow what is read. The counts are \
+exact. Enabled and disabled people are told apart among the first 100 \
+owners and members, so a larger group gets no no-enabled finding. A group \
+nested inside counts as one member. Counts that were not read show '-'.
+
+Needs GroupMember.Read.All and User.Read.All: sign in with 'entra auth login \
+--directory --groups'.",
+        after_help = "\
+Examples:
+  entra group list --source cloud --flagged
+  entra group list --finding no-owner --finding no-enabled-owner
+  entra group list --kind security --json"
+    )]
+    List(GroupList),
+    #[command(
+        about = "List the deleted groups that can still be restored",
+        long_about = "\
+List the groups deleted in the last 30 days, which Microsoft Entra still \
+keeps and 'entra group restore' can bring back, with when each was deleted. \
+Security groups and Microsoft 365 groups are kept; a deleted distribution \
+list is not.
+
+This only reads.",
+        after_help = "\
+Examples:
+  entra group deleted
+  entra group deleted --json"
+    )]
+    Deleted,
+    #[command(
+        about = "Add one member to a cloud group (changes the directory)",
+        long_about = "\
+Add one person, group, device or service principal to a group as a direct \
+member. A member gets whatever the group grants: applications, sites, \
+licences.
+
+This changes the directory. The command reads the group, shows what it is \
+about to do and asks you to type yes; --yes skips the question and --dry-run \
+sends nothing. The request is sent once and never repeated. --no-write \
+refuses the command. Graph refuses someone who is already a member.
+
+It refuses the same groups as 'group remove-member': one synchronised from \
+on-premises Active Directory, a distribution list or mail-enabled security \
+group, a group that can be assigned to directory roles, and a group whose \
+membership follows a rule.
+
+Needs Group.ReadWrite.All: sign in with 'entra auth login --directory \
+--groups-write'. It runs under one account and is never retried with \
+another.",
+        after_help = "\
+Examples:
+  entra group add-member 00000000-0000-4000-8000-000000000000 alex@example.com --dry-run
+  entra group add-member project@example.com alex@example.com"
+    )]
+    AddMember {
+        #[arg(value_name = "EMAIL|ID", help = GROUP_KEY_HELP)]
+        key: String,
+        #[arg(
+            value_name = "MEMBER",
+            help = "The member's sign-in name, email address or object id; a group, device or service principal by object id"
+        )]
+        member: String,
+        #[command(flatten)]
+        flags: WriteFlags,
+    },
+    #[command(
+        about = "Add one owner to a cloud group (changes the directory)",
+        long_about = "\
+Add one owner to a group. An owner can change the group's members and \
+settings. Use it to give an ownerless group an owner before pruning it, or \
+before removing an owner who has left.
+
+This changes the directory, with the same confirmation, --yes, --dry-run, \
+--no-write and refusals as 'group add-member', except that a group whose \
+membership follows a rule can gain an owner.
+
+Needs Group.ReadWrite.All: sign in with 'entra auth login --directory \
+--groups-write'.",
+        after_help = "\
+Examples:
+  entra group add-owner 00000000-0000-4000-8000-000000000000 alex@example.com"
+    )]
+    AddOwner {
+        #[arg(value_name = "EMAIL|ID", help = GROUP_KEY_HELP)]
+        key: String,
+        #[arg(
+            value_name = "OWNER",
+            help = "The owner's sign-in name, email address or object id; a service principal by object id"
+        )]
+        owner: String,
+        #[command(flatten)]
+        flags: WriteFlags,
+    },
+    #[command(
+        about = "Restore a deleted cloud group (changes the directory)",
+        long_about = "\
+Restore a group deleted in the last 30 days, with its members, owners and \
+settings. Find its object id with 'entra group deleted'.
+
+This changes the directory. The command reads the deleted group, shows what \
+it is about to do and asks you to type yes; --yes skips the question and \
+--dry-run sends nothing. The request is sent once and never repeated. \
+--no-write refuses the command.
+
+Needs Group.ReadWrite.All: sign in with 'entra auth login --directory \
+--groups-write'.",
+        after_help = "\
+Examples:
+  entra group deleted
+  entra group restore 00000000-0000-4000-8000-000000000000"
+    )]
+    Restore {
+        #[arg(value_name = "ID", help = "The deleted group's object id")]
+        key: String,
+        #[command(flatten)]
+        flags: WriteFlags,
+    },
+    #[command(
+        about = "Remove one member from a cloud group (changes the directory)",
+        long_about = "\
+Remove one direct member from a group. The member is not deleted, only taken \
+out of the group. Someone who belongs through a nested group is not a direct \
+member and is removed from that group instead.
+
+This changes the directory. The command reads the group, shows what it is \
+about to do and asks you to type yes; --yes skips the question and --dry-run \
+sends nothing. The request is sent once and never repeated. --no-write \
+refuses the command.
+
+It refuses a group synchronised from on-premises Active Directory, a \
+distribution list or mail-enabled security group (Exchange manages those), a \
+group that can be assigned to directory roles, and a group whose membership \
+follows a rule.
+
+Needs Group.ReadWrite.All: sign in with 'entra auth login --directory \
+--groups-write'. The account must own the group or hold a role such as \
+Groups Administrator. It runs under one account and is never retried with \
+another.",
+        after_help = "\
+Examples:
+  entra group remove-member 00000000-0000-4000-8000-000000000000 alex@example.com --dry-run
+  entra group remove-member old-project@example.com alex@example.com --yes --json"
+    )]
+    RemoveMember {
+        #[arg(value_name = "EMAIL|ID", help = GROUP_KEY_HELP)]
+        key: String,
+        #[arg(
+            value_name = "MEMBER",
+            help = "The member's sign-in name, email address or object id; a group, device or service principal by object id"
+        )]
+        member: String,
+        #[command(flatten)]
+        flags: WriteFlags,
+    },
+    #[command(
+        about = "Remove one owner from a cloud group (changes the directory)",
+        long_about = "\
+Remove one owner from a group. The owner's account is not changed. Graph \
+refuses to remove a group's last owner.
+
+This changes the directory, with the same confirmation, --yes, --dry-run, \
+--no-write and refusals as 'group remove-member', except that a group whose \
+membership follows a rule can lose an owner.
+
+Needs Group.ReadWrite.All: sign in with 'entra auth login --directory \
+--groups-write'.",
+        after_help = "\
+Examples:
+  entra group remove-owner 00000000-0000-4000-8000-000000000000 alex@example.com"
+    )]
+    RemoveOwner {
+        #[arg(value_name = "EMAIL|ID", help = GROUP_KEY_HELP)]
+        key: String,
+        #[arg(
+            value_name = "OWNER",
+            help = "The owner's sign-in name, email address or object id; a service principal by object id"
+        )]
+        owner: String,
+        #[command(flatten)]
+        flags: WriteFlags,
+    },
+    #[command(
+        about = "Delete a cloud group (changes the directory)",
+        long_about = "\
+Delete a group. Microsoft Entra keeps a deleted group for 30 days, during \
+which 'entra group restore' brings it back by object id. Whatever the group granted (applications, sites, \
+licences) stops as soon as it is deleted.
+
+This changes the directory. The command reads the group, shows what it is \
+about to do and asks you to type the group's object id; --yes skips the \
+question and --dry-run sends nothing. The request is sent once and never \
+repeated. --no-write refuses the command.
+
+It refuses a group synchronised from on-premises Active Directory, a \
+distribution list or mail-enabled security group, and a group that can be \
+assigned to directory roles.
+
+Needs Group.ReadWrite.All: sign in with 'entra auth login --directory \
+--groups-write'.",
+        after_help = "\
+Examples:
+  entra group delete 00000000-0000-4000-8000-000000000000 --dry-run
+  entra group delete 00000000-0000-4000-8000-000000000000"
+    )]
+    Delete {
+        #[arg(value_name = "EMAIL|ID", help = GROUP_KEY_HELP)]
+        key: String,
+        #[command(flatten)]
+        flags: WriteFlags,
+    },
+    #[command(flatten)]
+    Edit(crate::group_edit::GroupEdit),
+}
+
+/// Refuses a group key that is empty or a name: a group is named by its
+/// address or object id.
+pub(crate) fn check_group_key(key: &str) -> Result<()> {
+    if key.trim().is_empty() {
+        return Err(EntraError::message(
+            "the group to look up is empty; pass its email address or object id",
+        ));
+    }
+    if is_name_key(key) {
+        return Err(EntraError::message(format!(
+            "{:?} is neither an email address nor an object id. Group names are not unique, so find the group with 'entra group search \"<start of name>\"' and pass its address or object id",
+            sanitize(key)
+        )));
+    }
+    odata_literal(key)?;
+    Ok(())
 }
 
 impl GroupCommand {
@@ -120,7 +374,17 @@ impl GroupCommand {
     /// address or an object id; a name could match several groups.
     pub fn validate(&self) -> Result<()> {
         let key = match self {
-            Self::Get { key } | Self::Members { key, .. } | Self::Owners { key } => key,
+            Self::Get { key }
+            | Self::Members { key, .. }
+            | Self::Owners { key }
+            | Self::AddMember { key, .. }
+            | Self::AddOwner { key, .. }
+            | Self::RemoveMember { key, .. }
+            | Self::RemoveOwner { key, .. }
+            | Self::Delete { key, .. }
+            | Self::Restore { key, .. } => key,
+            Self::List(_) | Self::Deleted => return Ok(()),
+            Self::Edit(edit) => return edit.validate(),
             Self::Search { query, .. } => {
                 if query.trim().is_empty() {
                     return Err(EntraError::message(
@@ -131,19 +395,34 @@ impl GroupCommand {
                 return Ok(());
             }
         };
-        if key.trim().is_empty() {
-            return Err(EntraError::message(
-                "the group to look up is empty; pass its email address or object id",
-            ));
+        check_group_key(key)?;
+        match self.write() {
+            Some(write) => write.validate(),
+            None => Ok(()),
         }
-        if is_name_key(key) {
-            return Err(EntraError::message(format!(
-                "{:?} is neither an email address nor an object id. Group names are not unique, so find the group with 'entra group search \"<start of name>\"' and pass its address or object id",
-                sanitize(key)
-            )));
-        }
-        odata_literal(key)?;
-        Ok(())
+    }
+
+    /// The change this command makes to the directory, if it makes one.
+    pub fn write(&self) -> Option<GroupWrite> {
+        let (action, group, target, flags) = match self {
+            Self::AddMember { key, member, flags } => (Action::AddMember, key, Some(member), flags),
+            Self::AddOwner { key, owner, flags } => (Action::AddOwner, key, Some(owner), flags),
+            Self::Restore { key, flags } => (Action::Restore, key, None, flags),
+            Self::RemoveMember { key, member, flags } => {
+                (Action::RemoveMember, key, Some(member), flags)
+            }
+            Self::RemoveOwner { key, owner, flags } => {
+                (Action::RemoveOwner, key, Some(owner), flags)
+            }
+            Self::Delete { key, flags } => (Action::Delete, key, None, flags),
+            _ => return None,
+        };
+        Some(GroupWrite {
+            action,
+            group: group.clone(),
+            target: target.cloned(),
+            flags: *flags,
+        })
     }
 
     /// The columns of the command's table or `--plain` output, for `--select`.
@@ -153,6 +432,15 @@ impl GroupCommand {
             Self::Members { .. } => Some(columns::GROUP_MEMBERS),
             Self::Owners { .. } => Some(columns::GROUP_OWNERS),
             Self::Search { .. } => Some(columns::GROUPS),
+            Self::List(_) => Some(columns::GROUP_LIST),
+            Self::Deleted => Some(columns::GROUP_DELETED),
+            Self::AddMember { .. }
+            | Self::AddOwner { .. }
+            | Self::RemoveMember { .. }
+            | Self::RemoveOwner { .. }
+            | Self::Delete { .. }
+            | Self::Restore { .. }
+            | Self::Edit(_) => None,
         }
     }
 }
@@ -202,6 +490,27 @@ pub async fn run_group(
             let groups: Vec<GroupRecord> = found.into_iter().map(GroupRecord::from).collect();
             write_groups(io::stdout(), output, &groups)
         }
+        GroupCommand::List(list) => run_group_list(io::stdout(), output, graph, &list).await,
+        // The commands that change a group run under one account, through
+        // `run_group_write`, and never reach this runner, which may move to
+        // another account.
+        GroupCommand::Deleted => {
+            let found = graph.list_deleted_groups().await?;
+            let mut groups: Vec<DeletedGroupRecord> =
+                found.into_iter().map(DeletedGroupRecord::from).collect();
+            // The most recently deleted first: that is the one to restore.
+            groups.sort_by(|a, b| b.deleted_date_time.cmp(&a.deleted_date_time));
+            write_deleted_groups(io::stdout(), output, &groups)
+        }
+        GroupCommand::AddMember { .. }
+        | GroupCommand::AddOwner { .. }
+        | GroupCommand::RemoveMember { .. }
+        | GroupCommand::RemoveOwner { .. }
+        | GroupCommand::Delete { .. }
+        | GroupCommand::Restore { .. }
+        | GroupCommand::Edit(_) => Err(EntraError::message(
+            "a command that changes a group does not run with account fallback",
+        )),
     }
 }
 
@@ -328,6 +637,33 @@ fn write_groups(
     write_rows(&mut writer, output, columns::GROUPS, &rows)
 }
 
+fn write_deleted_groups(
+    mut writer: impl Write,
+    output: &OutputOptions,
+    groups: &[DeletedGroupRecord],
+) -> Result<()> {
+    if output.format == OutputFormat::Json {
+        let value = output.wrapped_rows_json_value(groups, DeletedGroupRecord::wrap_untrusted)?;
+        return write_pretty_json(writer, &value);
+    }
+    let rows: Vec<Vec<String>> = groups
+        .iter()
+        .map(|group| {
+            vec![
+                sanitize(&group.display_name),
+                sanitize(&group.mail),
+                sanitize(&group.deleted_date_time),
+                sanitize(&group.id),
+            ]
+        })
+        .collect();
+    if rows.is_empty() && output.format == OutputFormat::Table {
+        writeln!(writer, "No deleted group is kept.")?;
+        return Ok(());
+    }
+    write_rows(&mut writer, output, columns::GROUP_DELETED, &rows)
+}
+
 fn write_members(
     mut writer: impl Write,
     output: &OutputOptions,
@@ -403,6 +739,7 @@ mod tests {
             display_name: name.into(),
             mail: String::new(),
             user_principal_name: format!("{}@example.test", name.to_lowercase()),
+            ..DirectoryObject::default()
         }
     }
 
@@ -516,6 +853,38 @@ mod tests {
             String::from_utf8(owners).unwrap(),
             "Graph returned no owners for Sales.\n"
         );
+    }
+
+    // The shape a live tenant returned for a group's members: people carry
+    // accountEnabled and userType, and a nested group carries null for both.
+    #[test]
+    fn member_json_says_whether_a_person_is_enabled_and_a_guest() {
+        let objects: Vec<DirectoryObject> = serde_json::from_value(serde_json::json!([
+            {
+                "@odata.type": "#microsoft.graph.user",
+                "id": "00000000-0000-4000-8000-000000000001",
+                "displayName": "Morgan Example",
+                "mail": null,
+                "userPrincipalName": "morgan_example.com#EXT#@example.test",
+                "accountEnabled": false,
+                "userType": "Guest"
+            },
+            {
+                "@odata.type": "#microsoft.graph.group",
+                "id": "00000000-0000-4000-8000-000000000002",
+                "displayName": "Nested",
+                "mail": null,
+                "accountEnabled": null,
+                "userType": null
+            }
+        ]))
+        .unwrap();
+        let rows = GroupMember::from_lists(objects.clone(), objects);
+        let value = serde_json::to_value(&rows).unwrap();
+        assert_eq!(value[0]["accountEnabled"], false);
+        assert_eq!(value[0]["userType"], "Guest");
+        let nested = value[1].as_object().unwrap();
+        assert!(!nested.contains_key("accountEnabled") && !nested.contains_key("userType"));
     }
 
     #[test]

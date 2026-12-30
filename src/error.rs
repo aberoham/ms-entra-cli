@@ -77,6 +77,21 @@ pub enum EntraError {
         flags: String,
     },
 
+    /// Graph refused, and the sign-in already holds the permission the
+    /// read or change needs: what is missing is the account's own right.
+    #[error(
+        "not permitted to {action}: the sign-in already holds delegated {held_scope}, so the permission is not what is missing. Graph most likely refused the signed-in account itself, which can do no more through this tool than it may do in the Entra admin centre. {role}Ask an administrator for that, or use another account with --account (underlying error: {source})"
+    )]
+    AccountNotAllowed {
+        action: String,
+        held_scope: String,
+        /// What the account usually needs, as a sentence with a trailing
+        /// space; empty when this tool does not know.
+        role: &'static str,
+        #[source]
+        source: Box<EntraError>,
+    },
+
     #[error(
         "not permitted to {action}: the token lacks delegated {required_scope}, which needs administrator consent. {remedy} (underlying error: {source})"
     )]
@@ -100,6 +115,15 @@ pub enum EntraError {
         "not permitted to read the tenant's licences: the token lacks delegated LicenseAssignment.Read.All, or the signed-in account lacks a role that may read licences, such as Directory Readers or Global Reader; Graph refuses both the same way. Have an administrator grant the permission, then run 'entra auth refresh --licences', and check the account's roles. Passing a SKU id to 'licences holders --sku' skips this read (underlying error: {source})"
     )]
     LicenceAccess {
+        #[source]
+        source: Box<EntraError>,
+    },
+
+    #[error(
+        "cannot {action}: Graph says this tenant has no Microsoft Entra ID P1 or P2 licence, which this read needs. No permission, role or other account changes that; the tenant needs the licence (underlying error: {source})"
+    )]
+    PremiumLicence {
+        action: &'static str,
         #[source]
         source: Box<EntraError>,
     },
@@ -164,9 +188,28 @@ pub enum EntraError {
     ProtectedStoreUnavailable { reason: String },
 
     #[error(
-        "--no-write refuses 'entra audit query create', which creates a query in the tenant. The other audit commands only read"
+        "--no-write refuses 'entra {command}', which {effect}. Commands that only read still run"
     )]
-    WriteRefused,
+    WriteRefused {
+        command: &'static str,
+        effect: &'static str,
+    },
+
+    #[error("{name} ({id}) cannot be changed with this command: {reason}. Nothing was sent")]
+    NotWritable {
+        name: String,
+        id: String,
+        reason: &'static str,
+    },
+
+    #[error(
+        "whether the request to {action} took effect is unknown: {reason}. entra did not send it again. {advice}"
+    )]
+    WriteOutcomeUnknown {
+        action: String,
+        reason: String,
+        advice: &'static str,
+    },
 
     #[error(
         "whether the audit query was created is unknown: {reason}. entra did not send it again. {}Before creating another, look for a query named {name:?} with '{entra} audit query list'",
@@ -342,6 +385,59 @@ fn protected_message(kind: ProtectedFailure, status: i32) -> String {
     }
 }
 
+/// What an account usually needs before Graph lets it use a delegated
+/// permission, as a sentence with a trailing space. These are the roles
+/// Microsoft documents as the usual least-privileged ones; a tenant may
+/// arrange it otherwise, so each is offered as an example.
+fn role_hint(scope: &str) -> &'static str {
+    match scope.to_ascii_lowercase().as_str() {
+        "group.readwrite.all" => {
+            "To change a group, the account must own it or hold a role such as Groups Administrator. "
+        }
+        "user.readwrite.all"
+        | "user.enabledisableaccount.all"
+        | "user.revokesessions.all"
+        | "user-passwordprofile.readwrite.all" => {
+            "To change a person, the account needs a role such as User Administrator; to change an administrator's account, Privileged Authentication Administrator or Global Administrator. "
+        }
+        "user.invite.all" => {
+            "To invite a guest, the account needs a role such as Guest Inviter, unless the tenant lets every member invite. "
+        }
+        "licenseassignment.readwrite.all" => {
+            "To assign licences, the account needs a role such as License Administrator or User Administrator. "
+        }
+        "rolemanagement.readwrite.directory" => {
+            "To change who holds a directory role, the account must be a Privileged Role Administrator or Global Administrator. "
+        }
+        "userauthenticationmethod.read.all" => {
+            "To read another person's sign-in methods, the account needs a role such as Authentication Administrator or Global Reader. "
+        }
+        "userauthenticationmethod.readwrite.all" => {
+            "To change another person's sign-in methods, the account needs a role such as Authentication Administrator; for an administrator's methods, Privileged Authentication Administrator. "
+        }
+        "auditlog.read.all" => {
+            "To read the logs, the account needs a role such as Reports Reader or Security Reader. "
+        }
+        "reports.read.all" | "reportsettings.read.all" => {
+            "To read usage reports, the account needs a role such as Reports Reader. "
+        }
+        "policy.read.all" => {
+            "To read sign-in policies, the account needs a role such as Security Reader or Global Reader. "
+        }
+        "groupmember.read.all"
+        | "user.read.all"
+        | "rolemanagement.read.directory"
+        | "application.read.all"
+        | "delegatedpermissiongrant.read.all"
+        | "device.read.all"
+        | "domain.read.all"
+        | "licenseassignment.read.all" => {
+            "To read this, the account needs a role such as Directory Readers or Global Reader, where the tenant restricts what members may read. "
+        }
+        _ => "",
+    }
+}
+
 impl EntraError {
     /// A suggestion for the person reading a human error, kept out of the
     /// error's own text so JSON messages stay as they were. An address that
@@ -377,6 +473,11 @@ impl EntraError {
             Self::InexactName { key, candidate } => Self::InexactName {
                 key,
                 candidate: mark(candidate),
+            },
+            Self::NotWritable { name, id, reason } => Self::NotWritable {
+                name: mark(name),
+                id,
+                reason,
             },
             Self::Graph {
                 status,
@@ -444,10 +545,25 @@ impl EntraError {
                 remedy,
                 source: inner(source),
             },
+            Self::AccountNotAllowed {
+                action,
+                held_scope,
+                role,
+                source,
+            } => Self::AccountNotAllowed {
+                action,
+                held_scope,
+                role,
+                source: inner(source),
+            },
             Self::SignInActivityRole { source } => Self::SignInActivityRole {
                 source: inner(source),
             },
             Self::LicenceAccess { source } => Self::LicenceAccess {
+                source: inner(source),
+            },
+            Self::PremiumLicence { action, source } => Self::PremiumLicence {
+                action,
                 source: inner(source),
             },
             Self::ReportsAccess { source } => Self::ReportsAccess {
@@ -519,6 +635,40 @@ impl EntraError {
         )
     }
 
+    /// Rewords a refusal for the scopes the sign-in was granted. A
+    /// `Permission` error says the token lacks a permission; when `granted`
+    /// shows that the token holds it, the account's own right is what is
+    /// missing, and the error says that instead. `granted` is the token's
+    /// space-separated scope string; empty means it was not reported, and
+    /// nothing changes.
+    pub fn for_granted_scopes(self, granted: &str) -> Self {
+        let holds = |scope: &str| {
+            granted.split_whitespace().any(|held| {
+                held.rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(scope))
+            })
+        };
+        match self {
+            Self::Permission {
+                action,
+                required_scope,
+                source,
+                ..
+            } if holds(&required_scope) => Self::AccountNotAllowed {
+                action,
+                role: role_hint(&required_scope),
+                held_scope: required_scope,
+                source,
+            },
+            Self::Context { context, source } => Self::Context {
+                context,
+                source: Box::new(source.for_granted_scopes(granted)),
+            },
+            other => other,
+        }
+    }
+
     pub fn permission_with_scope(
         self,
         action: impl Into<String>,
@@ -535,6 +685,14 @@ impl EntraError {
 
     pub fn licence_access(self) -> Self {
         Self::LicenceAccess {
+            source: Box::new(self),
+        }
+    }
+
+    /// A refusal that names the tenant's missing Entra ID P1 or P2 licence.
+    pub fn premium_licence(self, action: &'static str) -> Self {
+        Self::PremiumLicence {
+            action,
             source: Box::new(self),
         }
     }
@@ -580,6 +738,7 @@ impl EntraError {
             Self::Shared(source) => source.is_not_found(),
             Self::Context { source, .. }
             | Self::Permission { source, .. }
+            | Self::AccountNotAllowed { source, .. }
             | Self::SignInActivityRole { source }
             | Self::LicenceAccess { source }
             | Self::ReportsAccess { source }
@@ -591,6 +750,7 @@ impl EntraError {
     pub fn is_permission(&self) -> bool {
         match self {
             Self::Permission { .. }
+            | Self::AccountNotAllowed { .. }
             | Self::ReportsAccess { .. }
             | Self::ScopedAccess { .. }
             | Self::MissingScopes { .. } => true,
@@ -610,6 +770,21 @@ impl EntraError {
         }
     }
 
+    /// Whether Graph refused because the tenant has no Entra ID P1 or P2
+    /// licence. It is not a permission refusal: no other account in the
+    /// tenant would be answered differently.
+    pub fn is_premium_licence_refusal(&self) -> bool {
+        match self {
+            Self::PremiumLicence { .. } => true,
+            Self::Graph { code, .. } => {
+                code.eq_ignore_ascii_case("Authentication_RequestFromNonPremiumTenantOrB2CTenant")
+            }
+            Self::Shared(source) => source.is_premium_licence_refusal(),
+            Self::Context { source, .. } => source.is_premium_licence_refusal(),
+            _ => false,
+        }
+    }
+
     pub fn is_sign_in_activity_role_refusal(&self) -> bool {
         match self {
             Self::Graph { code, .. } => {
@@ -618,6 +793,7 @@ impl EntraError {
             Self::Shared(source) => source.is_sign_in_activity_role_refusal(),
             Self::Context { source, .. }
             | Self::Permission { source, .. }
+            | Self::AccountNotAllowed { source, .. }
             | Self::SignInActivityRole { source }
             | Self::LicenceAccess { source }
             | Self::ReportsAccess { source }
@@ -680,7 +856,9 @@ impl EntraError {
             Self::AuditNeedsEverydaySignIn { .. } => ("AuditNeedsEverydaySignIn", 0),
             Self::AuditAccountMismatch { .. } => ("AuditAccountMismatch", 0),
             Self::ProtectedStoreUnavailable { .. } => ("ProtectedStoreUnavailable", 0),
-            Self::WriteRefused => ("WriteRefused", 0),
+            Self::WriteRefused { .. } => ("WriteRefused", 0),
+            Self::NotWritable { .. } => ("NotWritable", 0),
+            Self::WriteOutcomeUnknown { .. } => ("WriteOutcomeUnknown", 0),
             Self::AuditQueryOutcomeUnknown { .. } => ("AuditQueryOutcomeUnknown", 0),
             Self::AuditQueryEnded { status, .. } => match status.as_str() {
                 "failed" => ("AuditQueryFailed", 0),
@@ -701,12 +879,15 @@ impl EntraError {
             Self::OAuth { status, code, .. } => (code.as_str(), *status),
             // Keep the code and status Graph sent; only a refusal entra found
             // itself, such as group names stripped from a response, has none.
-            Self::Permission { source, .. } => match source.metadata() {
-                (_, 0) => ("Authorization_RequestDenied", 403),
-                graph => graph,
-            },
+            Self::Permission { source, .. } | Self::AccountNotAllowed { source, .. } => {
+                match source.metadata() {
+                    (_, 0) => ("Authorization_RequestDenied", 403),
+                    graph => graph,
+                }
+            }
             Self::SignInActivityRole { source }
             | Self::LicenceAccess { source }
+            | Self::PremiumLicence { source, .. }
             | Self::ReportsAccess { source } => source.metadata(),
             Self::ScopedAccess { source, .. } => match source.metadata() {
                 (_, 0) => ("Authorization_RequestDenied", 403),
@@ -872,6 +1053,83 @@ mod tests {
             message: "Insufficient privileges to complete the operation.".into(),
         };
         assert!(!error.is_permission());
+    }
+
+    // Seen live on a tenant with Microsoft 365 Business Basic only: the MFA
+    // registration report and signInActivity both answer 403 with this code.
+    fn refused(scope: &str) -> EntraError {
+        EntraError::Graph {
+            status: 403,
+            code: "Authorization_RequestDenied".into(),
+            message: "Insufficient privileges to complete the operation.".into(),
+        }
+        .permission_with_scope(
+            "change groups",
+            scope,
+            "Run 'entra auth refresh --groups-write'",
+        )
+    }
+
+    #[test]
+    fn a_refusal_with_the_permission_held_blames_the_account_and_not_consent() {
+        // Graph answers the same 403 whether the sign-in lacks the
+        // permission or the account lacks the right to use it. The granted
+        // scopes tell the two apart.
+        let granted = "openid profile https://graph.microsoft.com/group.readwrite.all User.Read";
+        let error = refused("Group.ReadWrite.All").for_granted_scopes(granted);
+        let message = error.to_string();
+        assert!(
+            message.contains("already holds delegated Group.ReadWrite.All"),
+            "{message}"
+        );
+        assert!(message.contains("Groups Administrator"), "{message}");
+        assert!(!message.contains("administrator consent"), "{message}");
+        assert!(!message.contains("auth refresh"), "{message}");
+        // It stays a permission refusal with Graph's code and status.
+        assert!(error.is_permission() && error.is_authorization_failure());
+        assert_eq!(error.metadata(), ("Authorization_RequestDenied", 403));
+
+        // Inside a context, as the commands return it.
+        let wrapped = refused("Group.ReadWrite.All")
+            .context("refused for the selected account")
+            .for_granted_scopes(granted);
+        assert!(wrapped.to_string().contains("already holds"));
+
+        // The permission is missing, or the token did not say what it
+        // holds: the consent wording stays.
+        for granted in ["openid User.Read GroupMember.Read.All", ""] {
+            let message = refused("Group.ReadWrite.All")
+                .for_granted_scopes(granted)
+                .to_string();
+            assert!(message.contains("administrator consent"), "{message}");
+            assert!(message.contains("auth refresh --groups-write"), "{message}");
+        }
+        // A permission this tool has no role to suggest for still says
+        // which half is missing.
+        let unknown = refused("Other.Read.All").for_granted_scopes("Other.Read.All");
+        assert!(unknown
+            .to_string()
+            .contains("Ask an administrator for that"));
+    }
+
+    #[test]
+    fn missing_premium_licence_is_not_a_permission_refusal() {
+        let error = EntraError::Graph {
+            status: 403,
+            code: "Authentication_RequestFromNonPremiumTenantOrB2CTenant".into(),
+            message: "localized or changing prose".into(),
+        };
+        assert!(error.is_premium_licence_refusal());
+        assert!(!error.is_permission() && !error.is_authorization_failure());
+        let wrapped = error.premium_licence("read the MFA registration report");
+        assert!(wrapped.is_premium_licence_refusal());
+        assert!(!wrapped.is_authorization_failure() && !wrapped.is_not_found());
+        assert_eq!(
+            wrapped.metadata(),
+            ("Authentication_RequestFromNonPremiumTenantOrB2CTenant", 403)
+        );
+        let text = wrapped.to_string();
+        assert!(text.contains("P1 or P2 licence") && !text.contains("--account"));
     }
 
     #[test]

@@ -1,0 +1,886 @@
+//! `entra group list`: every group in the directory with its owner and
+//! member counts, and the findings that make a cloud group a candidate for
+//! pruning. The rows are derived records with no `raw`. Every read goes
+//! through `GraphClient`; nothing here changes the directory.
+//!
+//! The groups are listed in one paged read. Owners and members are then
+//! read per cloud group, because Graph refuses to expand either on the list
+//! for a sign-in that holds `GroupMember.Read.All` (seen live: 403
+//! `Authorization_RequestDenied`).
+
+use std::io::Write;
+
+use clap::{Args, ValueEnum};
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
+
+use crate::error::{EntraError, Result};
+use crate::graph::GraphClient;
+use crate::model::{Group, GroupKind, GroupSource, MemberType};
+use crate::output::{
+    columns, sanitize, write_pretty_json, write_rows, OutputFormat, OutputOptions,
+};
+
+/// How many groups have their owners and members read at once.
+const CONCURRENT_GROUPS: usize = 8;
+
+/// The properties read for each listed group.
+pub const LIST_FIELDS: &[&str] = &[
+    "id",
+    "displayName",
+    "mail",
+    "mailEnabled",
+    "securityEnabled",
+    "groupTypes",
+    "onPremisesSyncEnabled",
+    "createdDateTime",
+    "renewedDateTime",
+    "expirationDateTime",
+    "membershipRule",
+    "isAssignableToRole",
+    "resourceProvisioningOptions",
+    "assignedLicenses",
+];
+/// What is read of each owner and member: enough to count enabled people
+/// and guests, and nothing that names anyone.
+pub const RELATED_FIELDS: &[&str] = &["id", "accountEnabled", "userType"];
+
+#[derive(Debug, Clone, Args)]
+pub struct GroupList {
+    #[arg(long, value_enum, help = "Show only groups of this kind")]
+    pub kind: Option<GroupKind>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Show only groups managed in the cloud, or only those synchronised from on-premises Active Directory"
+    )]
+    pub source: Option<GroupSource>,
+    #[arg(long, help = "Show only groups with at least one finding")]
+    pub flagged: bool,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "FINDING",
+        help = "Show only groups with this finding (repeatable; a group with any of them is shown)"
+    )]
+    pub finding: Vec<Finding>,
+}
+
+/// A reason a cloud group may be a candidate for pruning. A finding is a
+/// fact about the directory, never a verdict: the group may still be in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Finding {
+    /// Graph returned no owner.
+    NoOwner,
+    /// Every owner is a person whose account is disabled.
+    NoEnabledOwner,
+    /// The group has no direct member.
+    NoMembers,
+    /// Every direct member is a person whose account is disabled.
+    NoEnabledMember,
+}
+
+impl Finding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoOwner => "no-owner",
+            Self::NoEnabledOwner => "no-enabled-owner",
+            Self::NoMembers => "no-members",
+            Self::NoEnabledMember => "no-enabled-member",
+        }
+    }
+}
+
+/// One owner or member, as far as it is read.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Related {
+    #[serde(rename = "@odata.type", default)]
+    odata_type: Option<String>,
+    #[serde(default)]
+    account_enabled: Option<bool>,
+    #[serde(default)]
+    user_type: Option<String>,
+}
+
+/// A group as the list returns it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedGroup {
+    #[serde(flatten)]
+    group: Group,
+    #[serde(default)]
+    created_date_time: Option<String>,
+    #[serde(default)]
+    renewed_date_time: Option<String>,
+    #[serde(default)]
+    expiration_date_time: Option<String>,
+    #[serde(default)]
+    membership_rule: Option<String>,
+    #[serde(default)]
+    is_assignable_to_role: Option<bool>,
+    #[serde(default)]
+    resource_provisioning_options: Option<Vec<String>>,
+    #[serde(default)]
+    assigned_licenses: Option<Vec<serde_json::Value>>,
+}
+
+/// A group's owners or direct members. `count` is Graph's exact count. The
+/// other numbers describe the first `listed` of them, which is all of them
+/// unless the group has more than `RELATION_SAMPLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tally {
+    pub count: usize,
+    pub listed: usize,
+    pub enabled_users: usize,
+    pub disabled_users: usize,
+    pub guests: usize,
+    pub groups: usize,
+    /// Objects that are neither people nor groups, such as service
+    /// principals and devices, and people whose enabled state Graph did not
+    /// return.
+    pub other: usize,
+}
+
+impl Tally {
+    fn of(count: usize, related: &[Related]) -> Self {
+        let mut tally = Self {
+            // A count below what was listed would be Graph's index lagging.
+            count: count.max(related.len()),
+            listed: related.len(),
+            enabled_users: 0,
+            disabled_users: 0,
+            guests: 0,
+            groups: 0,
+            other: 0,
+        };
+        for object in related {
+            let kind = MemberType::from_odata_type(object.odata_type.as_deref().unwrap_or(""));
+            match (kind, object.account_enabled) {
+                (MemberType::User, Some(true)) => tally.enabled_users += 1,
+                (MemberType::User, Some(false)) => tally.disabled_users += 1,
+                (MemberType::Group, _) => tally.groups += 1,
+                _ => tally.other += 1,
+            }
+            if kind == MemberType::User
+                && object
+                    .user_type
+                    .as_deref()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("Guest"))
+            {
+                tally.guests += 1;
+            }
+        }
+        tally
+    }
+
+    /// Whether every one is a person with a disabled account. A group with
+    /// more than were listed is never said to be.
+    fn all_disabled(&self) -> bool {
+        self.count > 0 && self.listed == self.count && self.disabled_users == self.count
+    }
+}
+
+/// One row of `group list`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupReview {
+    pub id: String,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mail: String,
+    pub kind: GroupKind,
+    pub source: GroupSource,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub created_date_time: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub renewed_date_time: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub expiration_date_time: String,
+    /// Membership follows a rule, so nobody adds or removes members by hand.
+    pub dynamic: bool,
+    pub role_assignable: bool,
+    /// A Microsoft Teams team is attached.
+    pub team: bool,
+    /// How many licences the group assigns to its members.
+    pub licences: usize,
+    /// `null` when the owners were not read: the group is managed on
+    /// premises, Exchange keeps its owners, or it was deleted meanwhile.
+    pub owners: Option<Tally>,
+    /// `null` when the members were not read: the group is managed on
+    /// premises, or it was deleted meanwhile.
+    pub members: Option<Tally>,
+    pub findings: Vec<Finding>,
+}
+
+impl GroupReview {
+    fn new(listed: ListedGroup, owners: Option<Tally>, members: Option<Tally>) -> Self {
+        let kind = listed.group.kind();
+        let source = listed.group.source();
+        let mut findings = Vec::new();
+        match owners {
+            Some(owners) if owners.count == 0 => findings.push(Finding::NoOwner),
+            Some(owners) if owners.all_disabled() => findings.push(Finding::NoEnabledOwner),
+            _ => {}
+        }
+        match members {
+            Some(members) if members.count == 0 => findings.push(Finding::NoMembers),
+            Some(members) if members.all_disabled() => findings.push(Finding::NoEnabledMember),
+            _ => {}
+        }
+        // The type marks a dynamic group even when no rule came back,
+        // as the commands that change members read it.
+        let dynamic = listed
+            .membership_rule
+            .as_deref()
+            .is_some_and(|rule| !rule.trim().is_empty())
+            || listed
+                .group
+                .group_types
+                .iter()
+                .any(|kind| kind.eq_ignore_ascii_case("DynamicMembership"));
+        Self {
+            kind,
+            source,
+            id: listed.group.id,
+            display_name: listed.group.display_name,
+            mail: listed.group.mail,
+            created_date_time: listed.created_date_time.unwrap_or_default(),
+            renewed_date_time: listed.renewed_date_time.unwrap_or_default(),
+            expiration_date_time: listed.expiration_date_time.unwrap_or_default(),
+            dynamic,
+            role_assignable: listed.is_assignable_to_role == Some(true),
+            team: listed
+                .resource_provisioning_options
+                .unwrap_or_default()
+                .iter()
+                .any(|option| option.eq_ignore_ascii_case("Team")),
+            licences: listed
+                .assigned_licenses
+                .map_or(0, |licences| licences.len()),
+            owners,
+            members,
+            findings,
+        }
+    }
+
+    pub fn wrap_untrusted(&self, id: &str) -> Self {
+        let mut out = self.clone();
+        if !out.display_name.is_empty() {
+            out.display_name = format!("[UNTRUSTED:{id}]{}[/UNTRUSTED:{id}]", out.display_name);
+        }
+        out
+    }
+}
+
+impl ListedGroup {
+    /// A group synchronised from Active Directory is changed there, so
+    /// nothing more is read of it.
+    fn reads_members(&self) -> bool {
+        self.group.source() == GroupSource::Cloud
+    }
+
+    /// Active Directory's managedBy owns a synchronised group, and Exchange
+    /// keeps the owners of distribution lists and mail-enabled security
+    /// groups. Graph returns no owner for either, which would read as none.
+    fn reads_owners(&self) -> bool {
+        self.reads_members() && matches!(self.group.kind(), GroupKind::Security | GroupKind::M365)
+    }
+}
+
+impl GroupList {
+    /// The filters that need only the listed group, applied before its
+    /// owners and members are read.
+    fn selects(&self, group: &ListedGroup) -> bool {
+        self.kind.is_none_or(|kind| group.group.kind() == kind)
+            && self
+                .source
+                .is_none_or(|source| group.group.source() == source)
+    }
+
+    fn keeps(&self, row: &GroupReview) -> bool {
+        (!self.flagged || !row.findings.is_empty())
+            && (self.finding.is_empty()
+                || self
+                    .finding
+                    .iter()
+                    .any(|finding| row.findings.contains(finding)))
+    }
+}
+
+async fn tally(graph: &GraphClient, id: &str, relation: &str) -> Result<Option<Tally>> {
+    let read = graph
+        .group_relation_counted::<Related>(id, relation, RELATED_FIELDS)
+        .await?;
+    Ok(read.map(|(count, related)| Tally::of(count, &related)))
+}
+
+async fn review_one(graph: GraphClient, group: ListedGroup) -> Result<GroupReview> {
+    let owners = if group.reads_owners() {
+        tally(&graph, &group.group.id, "owners").await?
+    } else {
+        None
+    };
+    let members = if group.reads_members() {
+        tally(&graph, &group.group.id, "members").await?
+    } else {
+        None
+    };
+    Ok(GroupReview::new(group, owners, members))
+}
+
+/// Reads the owners and members of each group, at most `CONCURRENT_GROUPS`
+/// groups at a time, into rows ordered by name and then object id, since
+/// group names are not unique. The first failure stops the rest, and every
+/// read has finished before it is returned, so a retry under another account
+/// never overlaps a request still running under this one.
+pub async fn review(graph: &GraphClient, groups: Vec<ListedGroup>) -> Result<Vec<GroupReview>> {
+    if groups.iter().any(|group| group.group.id.is_empty()) {
+        return Err(EntraError::message(
+            "Graph returned a group without its object id",
+        ));
+    }
+    let mut rows = Vec::with_capacity(groups.len());
+    let mut pending = groups.into_iter();
+    let mut running = JoinSet::new();
+    loop {
+        while running.len() < CONCURRENT_GROUPS {
+            let Some(group) = pending.next() else { break };
+            running.spawn(review_one(graph.clone(), group));
+        }
+        let Some(joined) = running.join_next().await else {
+            break;
+        };
+        let outcome = joined
+            .map_err(|error| EntraError::message(format!("reading a group failed: {error}")))
+            .and_then(|row| row);
+        match outcome {
+            Ok(row) => rows.push(row),
+            Err(error) => {
+                running.shutdown().await;
+                return Err(error);
+            }
+        }
+    }
+    rows.sort_by(|left, right| {
+        left.display_name
+            .to_lowercase()
+            .cmp(&right.display_name.to_lowercase())
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Ok(rows)
+}
+
+pub async fn run_group_list(
+    writer: impl Write,
+    output: &OutputOptions,
+    graph: &GraphClient,
+    list: &GroupList,
+) -> Result<()> {
+    let mut groups: Vec<ListedGroup> = graph.list_groups(LIST_FIELDS).await?;
+    groups.retain(|group| list.selects(group));
+    let mut rows = review(graph, groups).await?;
+    rows.retain(|row| list.keeps(row));
+    write_reviews(writer, output, &rows)
+}
+
+fn count_cell(tally: Option<Tally>) -> String {
+    tally.map_or_else(|| "-".to_owned(), |tally| tally.count.to_string())
+}
+
+fn write_reviews(
+    mut writer: impl Write,
+    output: &OutputOptions,
+    rows: &[GroupReview],
+) -> Result<()> {
+    if output.format == OutputFormat::Json {
+        let value = output.wrapped_rows_json_value(rows, GroupReview::wrap_untrusted)?;
+        return write_pretty_json(writer, &value);
+    }
+    if rows.is_empty() && output.format == OutputFormat::Table {
+        writeln!(writer, "No groups match.")?;
+        return Ok(());
+    }
+    let table: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            let findings: Vec<&str> = row.findings.iter().map(|finding| finding.label()).collect();
+            vec![
+                sanitize(&row.display_name),
+                sanitize(&row.mail),
+                row.kind.label().to_owned(),
+                row.source.label().to_owned(),
+                count_cell(row.owners),
+                count_cell(row.members),
+                sanitize(row.created_date_time.get(..10).unwrap_or("")),
+                findings.join(","),
+                sanitize(&row.id),
+            ]
+        })
+        .collect();
+    write_rows(&mut writer, output, columns::GROUP_LIST, &table)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::{json, Value};
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::graph::RELATION_SAMPLE;
+
+    fn options(format: OutputFormat) -> OutputOptions {
+        OutputOptions {
+            format,
+            select: String::new(),
+            results_only: false,
+            wrap_untrusted: false,
+            lookup: None,
+            account: None,
+            announced: Default::default(),
+        }
+    }
+
+    fn all() -> GroupList {
+        GroupList {
+            kind: None,
+            source: None,
+            flagged: false,
+            finding: Vec::new(),
+        }
+    }
+
+    fn id(last: u32) -> String {
+        format!("00000000-0000-4000-8000-{last:012}")
+    }
+
+    fn user(enabled: bool, guest: bool) -> Value {
+        json!({
+            "@odata.type": "#microsoft.graph.user",
+            "id": id(900),
+            "accountEnabled": enabled,
+            "userType": if guest { "Guest" } else { "Member" }
+        })
+    }
+
+    fn service_principal() -> Value {
+        // What a live tenant returned for a service principal member.
+        json!({"@odata.type": "#microsoft.graph.servicePrincipal", "id": id(901), "accountEnabled": true})
+    }
+
+    fn nested() -> Value {
+        json!({"@odata.type": "#microsoft.graph.group", "id": id(902), "accountEnabled": null, "userType": null})
+    }
+
+    /// A security group as a live tenant listed it, ids and names replaced.
+    fn security(last: u32, name: &str) -> Value {
+        json!({
+            "id": id(last),
+            "displayName": name,
+            "mail": null,
+            "mailEnabled": false,
+            "securityEnabled": true,
+            "groupTypes": [],
+            "onPremisesSyncEnabled": null,
+            "createdDateTime": "2026-12-30T10:55:55Z",
+            "renewedDateTime": "2026-12-30T10:55:55Z",
+            "expirationDateTime": null,
+            "membershipRule": null,
+            "isAssignableToRole": null,
+            "resourceProvisioningOptions": [],
+            "assignedLicenses": []
+        })
+    }
+
+    fn tally_of(related: Value) -> Tally {
+        let related: Vec<Related> = serde_json::from_value(related).unwrap();
+        Tally::of(related.len(), &related)
+    }
+
+    fn row(group: Value, owners: Option<Value>, members: Option<Value>) -> GroupReview {
+        GroupReview::new(
+            serde_json::from_value(group).unwrap(),
+            owners.map(tally_of),
+            members.map(tally_of),
+        )
+    }
+
+    fn findings(row: &GroupReview) -> Vec<&'static str> {
+        row.findings.iter().map(|finding| finding.label()).collect()
+    }
+
+    fn graph_for(server: &MockServer) -> GraphClient {
+        GraphClient::new("token", Duration::from_secs(5), false)
+            .unwrap()
+            .with_base_url(format!("{}/v1.0/", server.uri()).parse().unwrap())
+    }
+
+    /// Mounts one group's owners or members as an advanced query answers.
+    async fn mount_related(server: &MockServer, last: u32, relation: &str, related: Value) {
+        let count = related.as_array().unwrap().len();
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{}/{relation}", id(last))))
+            .and(query_param("$count", "true"))
+            .and(query_param("$top", RELATION_SAMPLE.to_string()))
+            .and(query_param("$select", RELATED_FIELDS.join(",")))
+            .and(header("ConsistencyLevel", "eventual"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"@odata.count": count, "value": related})),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_list(server: &MockServer, groups: Value) {
+        Mock::given(method("GET"))
+            .and(path("/v1.0/groups"))
+            .and(query_param("$select", LIST_FIELDS.join(",")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": groups})))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn listed(server: &MockServer, list: &GroupList) -> Value {
+        let mut written = Vec::new();
+        run_group_list(
+            &mut written,
+            &options(OutputFormat::Json),
+            &graph_for(server),
+            list,
+        )
+        .await
+        .unwrap();
+        serde_json::from_slice(&written).unwrap()
+    }
+
+    #[test]
+    fn findings_follow_the_owners_and_members_graph_returned() {
+        let one = || Some(json!([user(true, false)]));
+        let healthy = row(
+            security(1, "healthy"),
+            one(),
+            Some(json!([user(true, false), user(true, true)])),
+        );
+        assert!(healthy.findings.is_empty());
+        assert_eq!(healthy.members.unwrap().guests, 1);
+        assert_eq!(
+            findings(&row(security(2, "ownerless"), Some(json!([])), one())),
+            ["no-owner"]
+        );
+        assert_eq!(
+            findings(&row(security(3, "empty"), one(), Some(json!([])))),
+            ["no-members"]
+        );
+        assert_eq!(
+            findings(&row(
+                security(4, "orphan"),
+                Some(json!([])),
+                Some(json!([]))
+            )),
+            ["no-owner", "no-members"]
+        );
+        let disabled = || Some(json!([user(false, false)]));
+        assert_eq!(
+            findings(&row(security(5, "disabled"), disabled(), disabled())),
+            ["no-enabled-owner", "no-enabled-member"]
+        );
+        // One enabled owner is enough, and a nested group or a service
+        // principal may stand for enabled members nobody counted here.
+        let mixed = row(
+            security(6, "nested"),
+            Some(json!([user(true, false), user(false, false)])),
+            Some(json!([user(false, false), nested()])),
+        );
+        assert!(mixed.findings.is_empty());
+        assert_eq!(mixed.members.unwrap().groups, 1);
+        let robots = row(
+            security(7, "robots"),
+            one(),
+            Some(json!([service_principal()])),
+        );
+        assert!(robots.findings.is_empty());
+        assert_eq!(robots.members.unwrap().other, 1);
+    }
+
+    #[test]
+    fn a_group_larger_than_the_sample_is_never_called_all_disabled() {
+        let sample: Vec<Related> = (0..RELATION_SAMPLE)
+            .map(|_| serde_json::from_value(user(false, false)).unwrap())
+            .collect();
+        let tally = Tally::of(RELATION_SAMPLE + 1, &sample);
+        assert_eq!(
+            (tally.count, tally.listed),
+            (RELATION_SAMPLE + 1, RELATION_SAMPLE)
+        );
+        assert!(!tally.all_disabled());
+        assert!(Tally::of(RELATION_SAMPLE, &sample).all_disabled());
+        // An index that lags behind the list never gives a count below it.
+        assert_eq!(Tally::of(0, &sample[..2]).count, 2);
+    }
+
+    // Seen live: a group whose members are all service principals. The
+    // default member list returned none of them; the advanced query the tool
+    // sends returned all 25 with the count.
+    #[tokio::test]
+    async fn the_list_reads_owners_and_members_of_each_cloud_group_as_an_advanced_query() {
+        let server = MockServer::start().await;
+        mount_list(
+            &server,
+            json!([security(1, "robots"), security(2, "orphan")]),
+        )
+        .await;
+        let robots: Vec<Value> = (0..25).map(|_| service_principal()).collect();
+        mount_related(&server, 1, "owners", json!([user(true, false)])).await;
+        mount_related(&server, 1, "members", json!(robots)).await;
+        mount_related(&server, 2, "owners", json!([])).await;
+        mount_related(&server, 2, "members", json!([])).await;
+
+        let value = listed(&server, &all()).await;
+        assert_eq!(value["count"], 2);
+        // Ordered by name, whatever order the reads finished in.
+        assert_eq!(value["results"][0]["displayName"], "orphan");
+        assert_eq!(
+            value["results"][0]["findings"],
+            json!(["no-owner", "no-members"])
+        );
+        assert_eq!(value["results"][1]["members"]["count"], 25);
+        assert_eq!(value["results"][1]["members"]["other"], 25);
+        assert_eq!(value["results"][1]["findings"], json!([]));
+        let flagged = GroupList {
+            flagged: true,
+            ..all()
+        };
+        server.reset().await;
+        mount_list(
+            &server,
+            json!([security(1, "robots"), security(2, "orphan")]),
+        )
+        .await;
+        mount_related(&server, 1, "owners", json!([user(true, false)])).await;
+        mount_related(&server, 1, "members", json!([user(true, false)])).await;
+        mount_related(&server, 2, "owners", json!([])).await;
+        mount_related(&server, 2, "members", json!([])).await;
+        let value = listed(&server, &flagged).await;
+        assert_eq!(value["count"], 1);
+        assert_eq!(value["results"][0]["displayName"], "orphan");
+    }
+
+    #[tokio::test]
+    async fn groups_administered_elsewhere_are_not_read_for_what_graph_does_not_hold() {
+        let server = MockServer::start().await;
+        let mut synced = security(1, "synced");
+        synced["onPremisesSyncEnabled"] = json!(true);
+        let mut list = security(2, "list");
+        list["mailEnabled"] = json!(true);
+        list["securityEnabled"] = json!(false);
+        let mut team = security(3, "team");
+        team["groupTypes"] = json!(["Unified"]);
+        team["mailEnabled"] = json!(true);
+        team["securityEnabled"] = json!(false);
+        team["resourceProvisioningOptions"] = json!(["Team"]);
+        mount_list(&server, json!([synced, list, team])).await;
+        // Exchange keeps a distribution list's owners; its members are Graph's.
+        mount_related(&server, 2, "members", json!([])).await;
+        mount_related(&server, 3, "owners", json!([])).await;
+        mount_related(&server, 3, "members", json!([user(true, false)])).await;
+
+        let value = listed(&server, &all()).await;
+        let rows = value["results"].as_array().unwrap();
+        assert_eq!(rows[0]["displayName"], "list");
+        assert_eq!(rows[0]["owners"], Value::Null);
+        assert_eq!(rows[0]["findings"], json!(["no-members"]));
+        // On-premises groups are changed in Active Directory: nothing more
+        // is read of them, and the mock server would refuse an unmounted read.
+        assert_eq!(rows[1]["source"], "on-premises");
+        assert_eq!(rows[1]["owners"], Value::Null);
+        assert_eq!(rows[1]["members"], Value::Null);
+        assert_eq!(rows[1]["findings"], json!([]));
+        assert_eq!(rows[2]["findings"], json!(["no-owner"]));
+        assert_eq!(rows[2]["team"], true);
+    }
+
+    #[tokio::test]
+    async fn kind_and_source_filters_apply_before_any_group_is_read() {
+        let server = MockServer::start().await;
+        let mut team = security(2, "team");
+        team["groupTypes"] = json!(["Unified"]);
+        mount_list(&server, json!([security(1, "sec"), team])).await;
+        mount_related(&server, 2, "owners", json!([user(true, false)])).await;
+        mount_related(&server, 2, "members", json!([])).await;
+        // No read is mounted for the security group, so reading it would fail.
+        let only = GroupList {
+            kind: Some(GroupKind::M365),
+            source: Some(GroupSource::Cloud),
+            finding: vec![Finding::NoMembers, Finding::NoEnabledOwner],
+            ..all()
+        };
+        let value = listed(&server, &only).await;
+        assert_eq!(value["count"], 1);
+        assert_eq!(value["results"][0]["displayName"], "team");
+    }
+
+    #[tokio::test]
+    async fn a_group_deleted_between_the_reads_has_unknown_owners_and_members() {
+        let server = MockServer::start().await;
+        mount_list(&server, json!([security(1, "gone")])).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{}/owners", id(1))))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "error": {"code": "Request_ResourceNotFound", "message": "Resource does not exist."}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{}/members", id(1))))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "error": {"code": "Request_ResourceNotFound", "message": "Resource does not exist."}
+            })))
+            .mount(&server)
+            .await;
+        let value = listed(&server, &all()).await;
+        assert_eq!(value["results"][0]["members"], Value::Null);
+        assert_eq!(value["results"][0]["findings"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_names_the_group_permission_and_a_group_without_an_id_is_an_error() {
+        let refused = ResponseTemplate::new(403).set_body_json(json!({
+            "error": {"code": "Authorization_RequestDenied", "message": "Insufficient privileges to complete the operation."}
+        }));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/groups"))
+            .respond_with(refused.clone())
+            .mount(&server)
+            .await;
+        let graph = graph_for(&server);
+        let error = run_group_list(Vec::new(), &options(OutputFormat::Json), &graph, &all())
+            .await
+            .unwrap_err();
+        assert!(error.is_permission());
+        assert!(
+            error.to_string().contains("GroupMember.Read.All"),
+            "{error}"
+        );
+
+        // A refusal part way through is the same typed refusal.
+        server.reset().await;
+        mount_list(&server, json!([security(1, "a")])).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{}/owners", id(1))))
+            .respond_with(refused)
+            .mount(&server)
+            .await;
+        let error = run_group_list(Vec::new(), &options(OutputFormat::Json), &graph, &all())
+            .await
+            .unwrap_err();
+        assert!(error.is_permission(), "{error}");
+
+        server.reset().await;
+        let mut nameless = security(1, "x");
+        nameless["id"] = Value::Null;
+        mount_list(&server, json!([nameless])).await;
+        let error = run_group_list(Vec::new(), &options(OutputFormat::Json), &graph, &all())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("without its object id"));
+    }
+
+    #[test]
+    fn table_and_plain_rows_are_sanitised_and_json_keeps_the_name() {
+        let reviewed = [row(
+            security(1, "evil\u{202e}\tname"),
+            Some(json!([])),
+            Some(json!([user(true, false)])),
+        )];
+        let mut table = Vec::new();
+        write_reviews(&mut table, &options(OutputFormat::Table), &reviewed).unwrap();
+        let table = String::from_utf8(table).unwrap();
+        assert!(table.contains("evil name"), "{table}");
+        assert!(table.contains("no-owner") && table.contains("2026-12-30"));
+        let mut plain = Vec::new();
+        write_reviews(&mut plain, &options(OutputFormat::Plain), &reviewed).unwrap();
+        assert_eq!(
+            String::from_utf8(plain).unwrap(),
+            format!(
+                "evil name\t\tsecurity\tcloud\t0\t1\t2026-12-30\tno-owner\t{}\n",
+                id(1)
+            )
+        );
+        let mut json_out = Vec::new();
+        let wrapped = OutputOptions {
+            wrap_untrusted: true,
+            ..options(OutputFormat::Json)
+        };
+        write_reviews(&mut json_out, &wrapped, &reviewed).unwrap();
+        let value: Value = serde_json::from_slice(&json_out).unwrap();
+        let name = value["results"][0]["displayName"].as_str().unwrap();
+        assert!(name.starts_with("[UNTRUSTED:") && name.contains("evil\u{202e}\tname"));
+        assert_eq!(
+            value["results"][0]["owners"],
+            json!({"count": 0, "listed": 0, "enabledUsers": 0, "disabledUsers": 0, "guests": 0, "groups": 0, "other": 0})
+        );
+        assert_eq!(value["count"], 1);
+        // Owners and members that were not read print as a dash.
+        let unread = [row(security(2, "synced"), None, None)];
+        let mut plain = Vec::new();
+        write_reviews(&mut plain, &options(OutputFormat::Plain), &unread).unwrap();
+        assert!(String::from_utf8(plain).unwrap().contains("\t-\t-\t"));
+        let mut none = Vec::new();
+        write_reviews(&mut none, &options(OutputFormat::Table), &[]).unwrap();
+        assert_eq!(String::from_utf8(none).unwrap(), "No groups match.\n");
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_list_is_an_error_and_a_next_link_is_never_all_disabled() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{}/owners", id(1))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        let error = graph_for(&server)
+            .group_relation_counted::<Related>(&id(1), "owners", RELATED_FIELDS)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("without a list"), "{error}");
+
+        // One disabled person, a count of one, and more to come.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{}/members", id(1))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "@odata.count": 1,
+                "value": [user(false, false)],
+                "@odata.nextLink": format!("{}/v1.0/groups/{}/members?$skiptoken=x", server.uri(), id(1))
+            })))
+            .mount(&server)
+            .await;
+        let (count, related) = graph_for(&server)
+            .group_relation_counted::<Related>(&id(1), "members", RELATED_FIELDS)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(!Tally::of(count, &related).all_disabled());
+    }
+
+    #[test]
+    fn a_dynamic_group_is_marked_by_its_type_when_no_rule_came_back() {
+        let mut group = security(1, "By rule");
+        group["groupTypes"] = json!(["DynamicMembership"]);
+        assert!(row(group, Some(json!([])), Some(json!([]))).dynamic);
+        let mut group = security(2, "By rule too");
+        group["membershipRule"] = json!("user.department -eq \"Sales\"");
+        assert!(row(group, Some(json!([])), Some(json!([]))).dynamic);
+        assert!(!row(security(3, "Assigned"), Some(json!([])), Some(json!([]))).dynamic);
+    }
+}

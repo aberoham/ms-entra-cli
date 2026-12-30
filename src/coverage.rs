@@ -755,7 +755,7 @@ impl MembershipReader {
             Ok(principals) => principals,
             Err(error) if error.is_authorization_failure() => {
                 let reason = format!(
-                    "directory role assignments could not be read ({}); sign in with 'entra auth refresh --scope RoleManagement.Read.Directory', adding --account if you passed one",
+                    "directory role assignments could not be read ({}); sign in with 'entra auth refresh --roles', adding --account if you passed one",
                     error.metadata().0
                 );
                 self.role_refusal = Some(reason.clone());
@@ -856,7 +856,7 @@ const OPTIONAL: &[(&[&str], &str)] = &[
             "RoleManagement.ReadWrite.Directory",
             "Directory.ReadWrite.All",
         ],
-        "--scope RoleManagement.Read.Directory",
+        "--roles",
     ),
 ];
 

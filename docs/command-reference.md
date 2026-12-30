@@ -3,11 +3,16 @@
 A practical map of the current surface. Run `entra <command> --help` for the
 exact generated help on the installed binary.
 
-Every command reads the directory and none changes it: changing a person's
-manager or attributes belongs in the systems of record (the human-resources
-system that feeds the directory), not in a lookup tool. One command creates
-something in the tenant: `entra audit query create` adds an audit log query,
-which `--no-write` refuses; see [Audit log queries](#audit-log-queries).
+Most commands read the directory, and with the permissions the setup script
+grants, the tool can do nothing else. Some commands create or change
+something in the tenant, each kind with a permission of its own that no
+sign-in holds until you add it, and `--no-write` refuses all of them:
+`entra audit query create` adds an audit log query (see
+[Audit log queries](#audit-log-queries)), and the commands under
+[Changing the directory](#changing-the-directory) change groups, people,
+directory roles and sign-in methods. Where a human-resources system or
+on-premises Active Directory feeds the directory, a person's manager and
+attributes are changed there, not here.
 
 ## Permissions per command
 
@@ -23,6 +28,21 @@ which `--no-write` refuses; see [Audit log queries](#audit-log-queries).
 | `entra user groups` | `User.Read.All` and `GroupMember.Read.All` |
 | `entra group get`, `owners`, `search` | `GroupMember.Read.All` |
 | `entra group members` | `GroupMember.Read.All`, and `User.Read.All` to name people |
+| `entra group list` | `GroupMember.Read.All`, and `User.Read.All` to tell enabled people from disabled ones |
+| `entra group deleted` | `GroupMember.Read.All` |
+| `entra group create`, `update`, `add-member`, `add-owner`, `remove-member`, `remove-owner`, `delete`, `restore` | `Group.ReadWrite.All` from `--groups-write`, and ownership of the group or a role such as Groups Administrator |
+| `entra user guests`, `deleted` | `User.Read.All` |
+| `entra user create`, `update`, `disable`, `enable`, `delete`, `restore`, `reset-password`, `revoke-sessions`, `set-manager`, `remove-manager` | The `--users-write` permissions, and a role such as User Administrator; for an administrator's account, Privileged Authentication Administrator or Global Administrator |
+| `entra user add-licence`, `remove-licence` | `LicenseAssignment.ReadWrite.All` from `--users-write`, and a role such as License Administrator |
+| `entra user invite` | `User.Invite.All` from `--users-write`, and the tenant's external collaboration settings must let the account invite |
+| `entra mfa methods` | `UserAuthenticationMethod.Read.All` from `--sign-in-methods`, and a role such as Authentication Administrator or Global Reader |
+| `entra mfa remove-method` | `UserAuthenticationMethod.ReadWrite.All` from `--sign-in-methods-write`, and a role such as Authentication Administrator |
+| `entra role list`, `assignments` | `RoleManagement.Read.Directory` from `--roles` |
+| `entra role assign`, `remove` | `RoleManagement.ReadWrite.Directory` from `--roles-write`, and the Privileged Role Administrator or Global Administrator role |
+| `entra app list`, `credentials`, `assignments` | `Application.Read.All` from `--apps` |
+| `entra app grants` | `DelegatedPermissionGrant.Read.All` and `Application.Read.All` from `--apps` |
+| `entra device list` | `Device.Read.All` from `--devices` |
+| `entra log audit` | `AuditLog.Read.All` from `--directory`, and a role such as Reports Reader or Security Reader |
 | `entra user list` | `User.Read.All`; with `--sign-in-activity`, as for `user get --sign-in-activity` |
 | `entra user disabled-manager` | `User.Read.All` |
 | `entra licences list` | `LicenseAssignment.Read.All`, and a role such as Directory Readers or Global Reader |
@@ -43,9 +63,9 @@ See [auth.md](auth.md) for which fields fall on each side of that line.
 ## Auth
 
 ```text
-entra auth login [--client-id ID] [--browser] [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--tenant-id ID] [--scope SCOPE]...
+entra auth login [--client-id ID] [--browser] [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--roles] [--sign-in-methods] [--apps] [--devices] [--groups-write] [--users-write] [--roles-write] [--sign-in-methods-write] [--tenant-id ID] [--scope SCOPE]...
 entra auth login --audit [--audit-client-id ID] [--tenant-id ID] [--browser]
-entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--scope SCOPE]...
+entra auth refresh [--directory] [--lifecycle] [--groups] [--licences] [--reports] [--domains] [--policies] [--roles] [--sign-in-methods] [--apps] [--devices] [--groups-write] [--users-write] [--roles-write] [--sign-in-methods-write] [--scope SCOPE]...
 entra auth logout [ACCOUNT] [--audit]
 entra auth list
 entra auth status
@@ -758,6 +778,8 @@ entra group get <email|id>
 entra group members <email|id> [--type user|group|contact|device|service-principal|other]
 entra group owners <email|id>
 entra group search <text> [-n 25]
+entra group list [--kind distribution|mail-security|m365|security|other]
+                 [--source cloud|on-premises] [--flagged] [--finding <finding>]...
 ```
 
 These commands read groups of every kind: distribution lists, mail-enabled
@@ -795,19 +817,23 @@ Direct members come first, then nested ones, each ordered by name. `--type`
 keeps one type. When Graph returns none, a table prints
 `Graph returned no members for <name>.`, or
 `Graph returned no members of type <type> for <name>.` when `--type` removed
-every row; JSON gives an empty list with `count` 0. Graph's v1.0 member lists
-can leave out service principals, so an empty result is what Graph returned,
-not proof of an empty group.
+every row; JSON gives an empty list with `count` 0.
 
-Graph's v1.0 list of direct members leaves out service principals, so a
-service principal found only among the transitive members is marked
-`unknown`: it may be a direct or a nested member.
+The member and owner lists are read as advanced queries (`$count=true` with
+`ConsistencyLevel: eventual`). Graph's default lists leave out service
+principals: a group whose 25 members were all service principals came back
+empty that way, and complete as an advanced query. Graph answers an advanced
+query from an index that can lag a recent change by a few minutes. `unknown`
+remains for a member found only among the transitive members whose path
+Graph did not show.
 
 Graph returns contacts, devices and service principals with only their type
 and object id unless the sign-in may read that kind of object. Those rows have
 an empty `NAME`, and a `notice:` on standard error counts them and names
 `OrgContact.Read.All`, `Device.Read.All` and `Application.Read.All`, which
-would let Graph return their names. `entra` does not request those. A person or
+would let Graph return their names. The sign-in flags for `group` commands
+do not request those; `--devices` and `--apps` request the last two for
+their own commands. A person or
 group without a name means the token lacks `User.Read.All` or
 `GroupMember.Read.All`, and is reported as a permission error.
 
@@ -817,15 +843,444 @@ above except `MEMBERSHIP`. An empty list prints
 no owner. Microsoft documents that owner data is not available for some
 groups, including distribution lists and groups synchronised from on-premises,
 whose owner is Active Directory's `managedBy` attribute, which Entra does not
-hold. Graph's v1.0 owner list also leaves out service principals.
+hold. A service principal that owns a group is listed, without a name unless
+the sign-in has `Application.Read.All`.
 
 `group search` matches a prefix of the display name, primary mail or any SMTP
 alias, case ignored, and lists up to `-n` groups with `NAME`, `EMAIL`, `KIND`,
 `SOURCE` and `ID`. A security group with no mail address can be passed to the
 other commands by its `ID`.
 
+In JSON, a member or owner who is a person also carries `accountEnabled` and
+`userType` (`Member` or `Guest`). Other objects have neither field.
+
+`group list` lists every group in the directory with `NAME`, `EMAIL`, `KIND`,
+`SOURCE`, `OWNERS`, `MEMBERS`, `CREATED`, `FINDINGS` and `ID`, ordered by
+name. A finding marks a group managed in the cloud as a candidate for
+pruning:
+
+| Finding | Meaning |
+|---|---|
+| `no-owner` | Graph returned no owner |
+| `no-enabled-owner` | Every owner is a person whose account is disabled |
+| `no-members` | The group has no direct member |
+| `no-enabled-member` | Every direct member is a person whose account is disabled |
+
+A finding is a fact about the directory, not proof that the group is unused:
+it may still grant access to an application, a site or a licence. Groups
+synchronised from on-premises Active Directory are listed without findings,
+because they are changed there. Distribution lists and mail-enabled security
+groups get no owner finding, because Exchange keeps their owners. A service
+principal that owns a group is counted as an owner.
+
+`--flagged` keeps the groups with any finding, and `--finding`, which
+repeats, those with any of the findings named. `--kind` and `--source` narrow
+the list as well.
+
+After listing the groups, the command reads the owners and the direct
+members of each cloud group, two requests a group and eight groups at a time,
+so a large directory takes a while. `--kind` and `--source` are applied
+before those reads. Owners are read only for security and Microsoft 365
+groups, and nothing more is read of a group managed on premises; a count that
+was not read shows `-`.
+
+The counts are Graph's own and exact. The reads are advanced queries
+(`$count=true` with `ConsistencyLevel: eventual`), because only those count
+and return the service principals among a group's members. Graph answers
+them from an index that can lag a recent change by a few minutes. Enabled and
+disabled people are told apart among the first 100 owners and the first 100
+members, so a larger group never gets a `no-enabled-owner` or
+`no-enabled-member` finding. `MEMBERS` counts direct members only, and a
+nested group counts as one member.
+
+In JSON each row holds `id`, `displayName`, `mail`, `kind`, `source`,
+`createdDateTime`, `renewedDateTime`, `expirationDateTime`, `dynamic` (the
+membership follows a rule), `roleAssignable`, `team` (a Microsoft Teams team
+is attached), `licences` (how many licences the group assigns), `owners`,
+`members` and `findings`. `owners` and `members` are objects with `count`,
+`listed` (how many of them the other numbers describe), `enabledUsers`,
+`disabledUsers`, `guests`, `groups` and `other` (service principals, devices
+and contacts), or `null` when they were not read. The rows are derived and
+carry no `raw`.
+
 `--wrap-untrusted` wraps group names, descriptions, member names and owner
 names in JSON.
+
+### Changing groups
+
+```text
+entra group create --name NAME [--description TEXT] [--mail-nickname ALIAS]
+                   [--m365] [--owner USER] [--yes] [--dry-run]
+entra group update <email|id> [--name NAME] [--description TEXT] [--yes] [--dry-run]
+entra group add-member <email|id> <member> [--yes] [--dry-run]
+entra group add-owner <email|id> <owner> [--yes] [--dry-run]
+entra group remove-member <email|id> <member> [--yes] [--dry-run]
+entra group remove-owner <email|id> <owner> [--yes] [--dry-run]
+entra group delete <email|id> [--yes] [--dry-run]
+entra group restore <id> [--yes] [--dry-run]
+entra group deleted
+```
+
+Every command here but `deleted` changes the directory. They need
+`Group.ReadWrite.All`, which a sign-in holds only after
+`entra auth refresh --groups-write`; see
+[auth.md](auth.md#permissions-that-change-the-directory). They run under one
+account, the default or `--account`, and are never retried with another.
+[Changing the directory](#changing-the-directory) describes what every
+change command shares.
+
+`create` makes a security group with assigned membership, or with `--m365` a
+Microsoft 365 group, which also gets a mailbox and a SharePoint site.
+`--owner` names its first owner; without one the group may start with no
+owner, which `group list` reports as a finding. The mail nickname must be
+unlike any other group's: one you give is looked up first and refused when
+taken, and one left out is made from the name with a random ending. The
+report gives `groupId`, `mailNickname` and `kind` (`security` or
+`microsoft365`), and `description` when one was given; the confirmation
+shows the description too. If the answer is lost, the group is looked for
+once by its nickname, but only a nickname the run generated: a group found
+under a nickname you chose could be somebody else's. A
+`WriteOutcomeUnknown` after that means it was not found yet:
+search for it before running `create` again, because a second run creates a
+second group.
+
+`update` changes the display name, the description or both, and sends only
+what differs from the group as it is; when nothing differs the outcome is
+`unchanged` and nothing is sent. An empty `--description` clears it. It
+refuses the same groups as the other changes.
+
+`add-member` puts one person, group, device or service principal into a
+group as a direct member, and `add-owner` adds one owner. A member gets
+whatever the group grants (applications, sites, licences) and an owner can
+change the group's members and settings; `entra` does not look for what
+that is. `remove-member` takes one direct member out of a group and
+`remove-owner` one owner. None of the four changes the person.
+
+`delete` deletes the group. Microsoft Entra keeps a deleted security group
+or Microsoft 365 group for 30 days. Whatever the group granted stops when it
+is deleted. `deleted` lists the groups still kept, newest first, with
+`deletedDateTime`; it only reads. It shows no kind, because Graph does not
+say whether a deleted group was a security group. Seen live: for a short
+while after a restore, `group get` finds the group while `group members`,
+`group owners` and `group list` do not yet. `restore` brings one back by object id,
+with its members, owners and settings, and refuses a deleted group that
+can be assigned to directory roles, as the other changes do.
+
+The group is named as for the other group commands, except for `restore`,
+which takes an object id. The member or owner is a
+sign-in name, an email address or an object id; a group, device or service
+principal is named by object id. A name is refused before sign-in.
+
+Each command works in this order:
+
+1. It checks its arguments. `--no-write` then refuses it, and `--no-input`
+   refuses it unless `--yes` or `--dry-run` is given. All of this comes
+   before any account lookup or network call.
+2. It reads the group and refuses, with `NotWritable` and nothing sent,
+   a group synchronised from on-premises Active Directory, a distribution
+   list or mail-enabled security group (Exchange manages those), a group
+   that can be assigned to directory roles, and, for `add-member` and
+   `remove-member`, a group whose membership follows a rule. `restore` reads
+   the group from the deleted items instead.
+3. It resolves the member or owner and shows what it is about to do.
+   `--dry-run` stops here, prints that, and sends nothing.
+4. Without `--yes` it asks on standard error: type the group's object id
+   for a delete, and `yes` for everything else. Anything else sends nothing.
+   When standard input is not a terminal, `--yes` is required.
+5. It sends one request and never repeats it.
+
+| Answer | What it means |
+|---|---|
+| Success | Exit code 0. The table prints one sentence; JSON and `--plain` give `action`, `outcome` (`added`, `removed`, `deleted`, `restored`, `created`, `updated`, `unchanged` or `dry-run`), `groupId`, `groupDisplayName`, and for a member or owner `targetId`, `targetDisplayName` and `targetUserPrincipalName`. `create` and `update` name the group `displayName`, add `mailNickname` and `kind` (`create`) or `changed` and `values` (`update`), and `create --dry-run` has no `groupId` yet. `confirmedByReading` is present when a read settled a lost answer |
+| A refusal (4xx) | Nothing changed, and the error keeps Graph's code and status. `404` on a removal means the object is not a direct member or owner. Graph answers `400` when the owner is the group's last one, and when someone added is already a member or owner. `403` names `Group.ReadWrite.All` |
+| No connection | Nothing was sent |
+| No answer, a timeout or a 5xx | Unknown. After a delete or a restore the group is read once more, and if that shows the change the command succeeds with `confirmedByReading`. Otherwise the error is `WriteOutcomeUnknown`. Running an add or a removal again is safe: `400` (already there) or `404` (not there) then means it had worked |
+
+A typical pruning pass:
+
+```bash
+entra group list --source cloud --flagged
+entra group members <id> --json
+entra group remove-member <id> former.colleague@example.com --dry-run
+entra group remove-member <id> former.colleague@example.com
+entra group delete <id>
+entra group deleted
+entra group restore <id>
+```
+
+## Changing the directory
+
+These commands change the directory. Every other command only reads, except
+`audit query create`.
+
+| Area | Commands | Sign-in flag |
+|---|---|---|
+| Groups | `group create`, `update`, `add-member`, `add-owner`, `remove-member`, `remove-owner`, `delete`, `restore` | `--groups-write` |
+| People | `user create`, `update`, `disable`, `enable`, `delete`, `restore`, `invite`, `reset-password`, `revoke-sessions`, `set-manager`, `remove-manager`, `add-licence`, `remove-licence` | `--users-write` |
+| Directory roles | `role assign`, `remove` | `--roles-write` |
+| Sign-in methods | `mfa remove-method` | `--sign-in-methods-write` |
+
+In `entra <area> --help` each of them is marked "(changes the directory)".
+They share these rules:
+
+1. Arguments are checked first. `--no-write` then refuses the command, and
+   `--no-input` refuses it unless `--yes` or `--dry-run` is given. All of
+   this comes before any account lookup or network call.
+2. The command runs under one account, the default or `--account`, and is
+   never retried with another. The account must be one somebody chose: a
+   default that is no longer signed in, or several accounts with no
+   default, is refused rather than replaced by the next account, and
+   `--account` must be the account's name as `entra auth list` shows it,
+   not an alias. A token Graph refuses part-way is not replaced: run the
+   command again.
+3. It reads what it is about to change and refuses, with `NotWritable` and
+   nothing sent, what it must not change: a person or group synchronised
+   from on-premises Active Directory, the account it is signed in with
+   where that could lock you out, and the groups listed under
+   [Changing groups](#changing-groups).
+4. It shows what it is about to do. `--dry-run` stops here and sends
+   nothing.
+5. Without `--yes` it asks on standard error for `yes`, or for something
+   nobody types by habit where the change is hard to undo: the group's
+   object id for `group delete`, the person's sign-in name for
+   `user delete`, the role's name for `role assign`. Anything else sends
+   nothing. When standard input is not a terminal, `--yes` is required.
+   When Graph returned no value for the word to type, the command refuses
+   to ask; `--yes` still confirms.
+6. It sends one request and never repeats it. A refusal changed nothing and
+   keeps Graph's code and status. A lost answer is settled by reading the
+   object once where a read can tell; otherwise the error is
+   `WriteOutcomeUnknown`, which says whether a second run is safe. An
+   answer that Graph accepted but that lacks what the command must report,
+   such as the new object's id, is treated as lost.
+
+The table prints one sentence. JSON and `--plain` give a record with
+`action`, `outcome` and the ids of what was changed; `outcome` is `dry-run`
+when nothing was sent and `unchanged` when the directory already was as
+asked.
+
+A permission in the sign-in is half of what a change needs. Microsoft Graph
+also checks what the signed-in account itself may do, so a person can do no
+more through `entra` than in the Entra admin centre. When Graph refuses and
+the sign-in already holds the permission, the error says so and names the
+kind of role the account lacks, instead of asking for consent again.
+
+## Changing people
+
+```text
+entra user create --upn SIGN-IN-NAME --display-name TEXT [properties]
+                  [--mail-nickname ALIAS] [--disabled] [--yes] [--dry-run]
+entra user update <user> [properties] [--yes] [--dry-run]
+entra user disable <user> [--yes] [--dry-run]
+entra user enable <user> [--yes] [--dry-run]
+entra user revoke-sessions <user> [--yes] [--dry-run]
+entra user reset-password <user> [--yes] [--dry-run]
+entra user set-manager <user> <manager> [--yes] [--dry-run]
+entra user remove-manager <user> [--yes] [--dry-run]
+entra user add-licence <user> <licence> [--yes] [--dry-run]
+entra user remove-licence <user> <licence> [--yes] [--dry-run]
+entra user delete <user> [--yes] [--dry-run]
+entra user restore <id> [--yes] [--dry-run]
+entra user invite <email> [--display-name TEXT] [--redirect-url URL]
+                  [--no-email] [--yes] [--dry-run]
+entra user deleted
+entra user guests [--pending]
+```
+
+`deleted` and `guests` only read. The rest change the directory and need
+the `--users-write` sign-in; see
+[auth.md](auth.md#permissions-that-change-the-directory) and
+[Changing the directory](#changing-the-directory).
+
+A person is named by sign-in name, email address or object id, never by
+name. The properties are `--display-name`, `--given-name`, `--surname`,
+`--job-title`, `--department`, `--company`, `--office`, `--employee-id` and
+`--usage-location` (a two-letter country code); in `update` an empty value
+clears the property, and properties not named are left alone.
+
+Where a human-resources system or on-premises Active Directory feeds the
+directory, make these changes there. `entra` refuses a person synchronised
+from on-premises for `update`, `disable`, `enable`, `reset-password`,
+`set-manager`, `remove-manager` and `delete`, because those are changed in
+Active Directory. A change made here to a cloud account that another system
+also writes is put back by that system's next run.
+
+| Command | What it does | Notes |
+|---|---|---|
+| `create` | Makes a member account with a random temporary password | The sign-in name must be free and on a domain of the tenant. The password is printed once (`temporaryPassword`) and must be changed at first sign-in. The report and `--dry-run` show `mailNickname`, `accountEnabled` and the `properties` to be sent. A lost answer is never reported as a success, because nothing in a new account says who created it: the error is `WriteOutcomeUnknown`, says whether an account with exactly that sign-in name exists now, and no password is shown; set one with `reset-password` |
+| `update` | Changes the named properties | `properties` in the report lists what was sent and `values` gives each value, `null` for a property that is cleared; the confirmation says the same |
+| `disable`, `enable` | Stops, or again allows, sign-in | Nothing is sent when the account is already in that state. Sessions that exist last until their tokens expire: follow `disable` with `revoke-sessions`. `disable` refuses your own account |
+| `revoke-sessions` | Makes every refresh token and session cookie invalid | Access tokens already issued last until they expire, usually within an hour. Fails when Graph answers that it did not end them, and is `WriteOutcomeUnknown` when the answer does not say |
+| `reset-password` | Sets a random temporary password and prints it once | The person must change it at next sign-in. Refuses your own account |
+| `set-manager`, `remove-manager` | Sets or clears who the person reports to | |
+| `add-licence`, `remove-licence` | Assigns or removes one directly assigned licence | The licence is a name from `entra licences list` or a SKU id. Assigning needs a usage location on the person. A licence costs money |
+| `delete` | Deletes the account | Asks for the person's sign-in name. Microsoft Entra keeps it for 30 days. Refuses your own account |
+| `restore` | Restores a deleted account by object id | With its group memberships and licences |
+| `invite` | Invites a guest from another organisation | A guest account is created at once. The link that redeems the invitation is reported as `inviteRedeemUrl`. The confirmation and the report show the guest's name, where they are sent after accepting (`inviteRedirectUrl`) and whether an email goes out |
+
+The temporary password is written to standard output and nowhere else: not
+to `--verbose`, not to any file. Pass it to the person over a channel you
+trust.
+
+`deleted` lists the people deleted in the last 30 days, newest first. While
+a person is deleted, Graph returns their sign-in name with the object id in
+front; `entra` shows the name they had. `guests` lists every guest with its
+invitation state, `PendingAcceptance` until the guest redeems the
+invitation, and `--pending` keeps those, oldest first. Both listings run
+under one account, the default or `--account`, and do not try another.
+
+A typical leaver:
+
+```bash
+entra user disable alex@example.com --dry-run
+entra user disable alex@example.com
+entra user revoke-sessions alex@example.com
+entra user groups alex@example.com
+entra user remove-licence alex@example.com O365_BUSINESS_ESSENTIALS
+```
+
+## Sign-in methods
+
+```text
+entra mfa methods <user>
+entra mfa remove-method <user> <method-id> [--yes] [--dry-run]
+```
+
+`methods` lists what one person can sign in with: `password`, `phone`,
+`authenticator`, `passkey`, `softwareOath`, `email`, `windowsHello`,
+`temporaryAccessPass`, `platformCredential`, or Graph's own name for a kind
+`entra` does not know. `DETAIL` is the phone number, device name or address
+that tells two methods of one kind apart, and `--json` keeps Graph's whole
+object under `raw`. Unlike `mfa registration`, it needs no premium licence.
+
+`remove-method` removes one method by the id `methods` shows, for a lost
+phone or a retired passkey. It changes the directory; see
+[Changing the directory](#changing-the-directory). It refuses the password
+(use `user reset-password`), a kind it does not know, and the account it is
+signed in with. A person manages their own methods at
+<https://mysignins.microsoft.com/security-info>.
+
+`entra` does not add methods and does not create a Temporary Access Pass.
+
+## Directory roles
+
+```text
+entra role list [--all]
+entra role assignments [ROLE] [--user USER]
+entra role assign <role> <principal> [--yes] [--dry-run]
+entra role remove <role> <principal> [--yes] [--dry-run]
+```
+
+`list` shows the directory roles that someone holds, with how many
+principals hold each; `--all` adds the roles nobody holds. `assignments`
+lists one row for each principal that holds a role: name a role to see its
+holders, and `--user` to see one person's roles. A role is named by its
+display name in full, in any case, or by its id.
+
+Only active assignments are read. An assignment a person can activate
+through Privileged Identity Management needs a Microsoft Entra ID P2 licence
+and is not shown. A person who holds a role through a role-assignable group
+is not listed; the group is. Microsoft keeps some roles of its own services
+out of the list of role definitions: an assignment of one is shown as
+`(unlisted role)`, with the role's id in `--json`.
+
+`role list` counts each principal once, however many scopes it holds the
+role over; `builtIn` is `null` for an unlisted role, and its id works with
+`role assignments`.
+
+`assign` gives a person, a role-assignable group or a service principal a
+role over the whole tenant, active at once; it asks for the role's name.
+`remove` takes the tenant-wide assignment away and refuses the account it
+is signed in with. An assignment over a narrower scope, such as an
+administrative unit, is not removed: the sentence says so, and the report
+counts them as `remainingScoped`, with `remainingTenantWide` for the case
+that Graph listed the tenant-wide assignment more than once. An assignment
+Graph returns without its scope stops both commands. Both
+send nothing when the principal already is as asked (`unchanged`). They
+change the directory; see [Changing the directory](#changing-the-directory).
+
+```bash
+entra role assignments "Global Administrator"
+entra role assignments --user alex@example.com
+entra role assign "Groups Administrator" alex@example.com --dry-run
+```
+
+## Applications
+
+```text
+entra app list
+entra app credentials [--within DAYS]
+entra app grants
+entra app assignments <app>
+```
+
+These only read. `list` shows the app registrations with how many client
+secrets and certificates each holds and when the next one expires.
+`credentials` lists every secret and certificate, soonest to expire first,
+with `DAYS LEFT`; a negative number is how long ago it expired, and
+`--within 30` keeps what has expired or expires within 30 days, to the
+second. Graph never
+returns a secret's value.
+
+`grants` lists the delegated permissions that were consented to: which
+application may act for whom on which API, with which scopes. `everyone` is
+administrator consent for the whole tenant, and `one person` names that
+person's object id. `assignments` lists who is assigned to an enterprise
+application, named by its application (client) id or its service
+principal's object id.
+
+```bash
+entra app credentials --within 30
+entra app grants --json
+```
+
+## Devices
+
+```text
+entra device list [--stale-days DAYS] [--disabled]
+```
+
+Lists the devices registered in or joined to the directory, with operating
+system, how each is joined (`joined`, `hybrid` or `registered`), whether it
+is enabled and when it last signed in, longest silent first. Microsoft Entra
+updates that time only every few days. `--stale-days 90` keeps the devices
+that last signed in more than 90 days ago, or never.
+
+It only reads: Microsoft Graph offers no delegated permission narrow enough
+for `entra` to disable or delete a device. Clean devices up in the Entra
+admin centre or Intune.
+
+## Directory audit log
+
+```text
+entra log audit [--days N] [--category NAME] [--activity TEXT]
+                [--actor SIGN-IN-NAME] [--target ID] [-n|--top N]
+```
+
+Shows who changed what in Microsoft Entra ID, newest first: when, the
+activity, whether it worked, who or what did it and what it was done to.
+Changes made with `entra` appear here within a few minutes. `--days` reads
+back up to 30 days (default 1); a tenant without a premium licence keeps 7.
+`-n` is the most records to show (default 100, at most 5,000).
+
+`--category` takes Graph's category, such as `GroupManagement`,
+`UserManagement`, `RoleManagement` or `ApplicationManagement`; `--activity`
+an activity's exact name, such as `"Add member to group"`; `--actor` a
+sign-in name; `--target` the object id of what was changed.
+
+`--json` keeps, for each target, the properties the change modified with
+their old and new values, under `targets[].modified`. Graph often returns a
+target without a name; the table then shows its sign-in name or its id.
+
+This is the directory's own log, read with the everyday sign-in. The unified
+audit log of Microsoft 365, which also covers SharePoint, Exchange and Teams
+and has its own sign-in, is [Audit log queries](#audit-log-queries).
+
+```bash
+entra log audit --days 7 --category GroupManagement
+entra log audit --actor admin@example.com --json
+entra log audit --target 00000000-0000-4000-8000-000000000000
+```
 
 ## Listing the whole directory
 
@@ -955,11 +1410,11 @@ entra user disabled-manager --plain --select "SIGN-IN NAME,NEXT ENABLED SIGN-IN 
 | `--plain` | Tab-separated values, no header row. A list prints one row per item. A single record (`user get` and its `--all`/`--group` views, `group get`, `audit query create` and `get`, `policy security-defaults`, `reports settings`, `auth login`, `auth refresh`, `auth logout`, `auth status`, `version`) prints one `field<TAB>value` line per field, named as in `--json`. A list or object value is compact JSON, an empty value is empty, and tabs and line breaks inside a value become spaces. Where the table prints a sentence, such as for no manager, `--plain` prints nothing. `--json` or `ENTRA_JSON=true` wins over `--plain`: the output is JSON, and a `warning:` on standard error says so |
 | `--select COLUMN,COLUMN` | Show only these table or `--plain` columns, by header name such as `NAME,EMAIL`, or by attribute name for a deep `user list --plain` export; a name with no matching column is an error; applies to `user get --sign-in-activity`, refused with `audit records --jsonl` and `user get --jsonl`, and has no effect on `--json`, the `user chain` tree, the `user get` record and its `--all`/`--group` views, `group get`, or any single record's `--plain` lines. It still picks columns in the tables of `audit query create` and `get`, `policy security-defaults` and `reports settings` |
 | `--results-only` | Drop the JSON envelope, leaving the result value |
-| `--account ADDRESS` | Pin execution to a stored identity, selected by primary email, UPN or proxy address |
+| `--account ADDRESS` | Pin execution to a stored identity, selected by primary email, UPN or proxy address. A command that changes the directory, and the `audit` commands, take only the account's name exactly as `entra auth list` shows it |
 | `--timeout N` | Request timeout in seconds; 0 means 60, and values above 600 are clamped to 600 |
 | `-v`, `--verbose` | Underlying request detail on stderr |
-| `--no-write` | Refuse any command that creates or changes anything in the tenant; today that is only `audit query create`, refused before sign-in |
-| `--no-input` | Fail rather than prompt; use in automation. Refuses `auth login` and the `audit` commands, which ask for Touch ID |
+| `--no-write` | Refuse any command that creates or changes anything in the tenant, before sign-in: `audit query create`, and every command listed under [Changing the directory](#changing-the-directory) |
+| `--no-input` | Fail rather than prompt; use in automation. Refuses `auth login` and the `audit` commands, which ask for Touch ID, and every command that changes the directory unless it carries `--yes` or `--dry-run` |
 | `--wrap-untrusted` | With `--json`, or with `audit records --jsonl` or `user get --jsonl`, mark directory free text as untrusted content, in results and in error messages (see below) |
 
 Each has an `ENTRA_`-prefixed environment variable; see
@@ -972,7 +1427,7 @@ read ends. The count appears only when standard error is a terminal, so pipes,
 logs and JSON output never contain it. `--verbose` turns it off, because the
 request lines it prints would break the progress line.
 
-For `user` and `group` commands without `--account`, the default stored account is tried
+For the `user` and `group` commands that read, without `--account`, the default stored account is tried
 first. Only a typed Graph authorization failure causes `entra` to try another
 authenticated account, and only one signed in to the same directory. This is
 useful when a normal account handles ordinary lookups but a separately stored
@@ -983,7 +1438,9 @@ selects it deliberately. Diagnostics naming the rejected identity go to
 standard error, keeping JSON stdout valid, and when another account answered,
 the `{results, count}` envelope names it as `"account"`. Explicit `--account`
 disables this fallback, and
-`user get --jsonl` never uses it.
+`user get --jsonl`, `user deleted` and `user guests` never use it. Neither
+does any command that changes the directory: it uses the default account or
+`--account` and no other.
 
 `--wrap-untrusted` is worth setting whenever output feeds a language model.
 Display names and job titles are free text that people control, and a directory
