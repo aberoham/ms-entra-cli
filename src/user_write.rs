@@ -845,7 +845,8 @@ async fn held(graph: &GraphClient, who: &Person, sku_id: Uuid) -> Result<Held> {
         let works = match state.to_ascii_lowercase().as_str() {
             "active" if plans_off.is_empty() => Works::InFull,
             "active" | "activewitherror" => Works::InPart,
-            _ => Works::Not,
+            "error" | "disabled" => Works::Not,
+            _ => return Err(who.refuse(NOT_SAID)),
         };
         let way = if by_group.is_some() {
             &mut held.through_group
@@ -1523,9 +1524,12 @@ async fn licence(
         ));
     }
     if !add && held.unexplained() {
-        return Err(who.refuse(
-            "the person has this licence, but Graph does not say whether directly or through a group; look at their licences in the Microsoft 365 admin center, or try again later",
-        ));
+        let failed = held.directly.is_some() || held.through_group.is_some();
+        return Err(who.refuse(if failed {
+            "the person has this licence, but no assignment of it that Graph reports works, so what gives it to them is not known; look at their licences in the Microsoft 365 admin center, or try again later"
+        } else {
+            "the person has this licence, but Graph does not say whether directly or through a group; look at their licences in the Microsoft 365 admin center, or try again later"
+        }));
     }
     if !add && held.directly.is_none() {
         match held.through_group {
@@ -1571,12 +1575,12 @@ async fn licence(
     let mut warnings: Vec<&str> = Vec::new();
     if add && held.unexplained() {
         warnings.push(
-            "They had it already, and Graph does not say whether directly or through a group.",
+            "They had it already, and Graph does not say what gives it to them; this turns every plan on.",
         );
     }
     match held.directly.filter(|_| add) {
         Some(Works::Not) => warnings.push(
-            "A direct assignment of it was there already and did not work; this turns every plan on.",
+            "A direct assignment of it was there already and did not work; this replaces it, with every plan on.",
         ),
         Some(_) => warnings.push(
             "They had it already, with some of its service plans off or an error; this turns every plan on.",
@@ -2729,32 +2733,35 @@ mod tests {
         let direct = assignment(None, &[], "Active");
         let partial = assignment(None, &[SKU], "Active");
         let group = assignment(Some(GROUP), &[], "Active");
+        let odd = assignment(None, &[], "Pending");
         // The licences listed, the state rows, whether it is added, whether
         // there is a plan, and part of the warning or the refusal.
         for (assigned, states, add, planned, said) in [
             (has.clone(), json!([]), false, false, "does not say whether"),
-            (has.clone(), json!([]), true, true, "does not say whether"),
+            (has.clone(), json!([]), true, true, "turns every plan on"),
             (
                 has.clone(),
                 json!([group_failed]),
                 false,
                 false,
-                "does not say whether",
+                "that Graph reports works",
             ),
             (
                 has.clone(),
                 json!([direct_failed]),
                 true,
                 true,
-                "does not say whether",
+                "turns every plan on",
             ),
             (
                 has.clone(),
                 json!([direct_failed]),
                 false,
                 false,
-                "does not say whether",
+                "that Graph reports works",
             ),
+            (json!([]), json!([odd]), true, false, "did not say which"),
+            (json!([]), json!([odd]), false, false, "did not say which"),
             (json!([]), json!([direct]), true, false, "does not list"),
             (json!([]), json!([direct]), false, false, "does not list"),
             (json!([]), json!([group]), true, false, "does not list"),
