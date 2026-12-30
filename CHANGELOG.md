@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Name the missing permission, or the role the account lacks, when Graph refuses `mfa methods` or `mfa remove-method` with `accessDenied`, and say that Graph also refuses it for a short while after an account is created.
+- Name the role when Graph refuses `log audit` because the account does not hold one that may read the logs.
+- Say in a `--dry-run` of `group add-member`, `add-owner`, `remove-member` and `remove-owner` that the present membership was not checked, with `membershipChecked` in JSON and `--plain`. A dry run could read as if the person were in the group.
+- Log under `--verbose` when a read is sent again: what went wrong, such as an answer of 429, and how long `entra` waits first. These waits left no trace.
+- Say in the help of `group list` how long a large directory takes and which options shorten the run.
+
 ## v0.10.0 - 2026-12-30
 
 `entra` can now make the routine changes of a directory administrator. It stays read-only unless a sign-in asks for a permission that can change something: each kind of change has its own flag on `auth login` and `auth refresh`, no other flag requests those permissions, and `contrib/create-entra-app.sh` grants none unless `SCOPES` names it. An installation that does nothing new behaves as before.

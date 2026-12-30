@@ -302,6 +302,11 @@ pub struct WriteReport {
     /// again showed that it had worked.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub confirmed_by_reading: bool,
+    /// Set to false by a dry run that names a member or owner: whether they
+    /// are one now was not read. The lists lag behind changes, and Graph
+    /// itself refuses an add or a removal that does not fit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub membership_checked: Option<bool>,
 }
 
 impl WriteReport {
@@ -410,13 +415,24 @@ pub async fn run_group_write(
             .map(|target| target.user_principal_name.clone())
             .unwrap_or_default(),
         confirmed_by_reading: false,
+        membership_checked: None,
     };
     if write.flags.dry_run {
+        let unchecked = match step {
+            Step::Add(_) => format!(
+                " Whether they are already a direct {role} was not checked; Graph refuses the change if they are."
+            ),
+            Step::Remove(_) => format!(
+                " Whether they are a direct {role} was not checked; Graph refuses the change if they are not."
+            ),
+            Step::Delete | Step::Restore => String::new(),
+        };
+        report.membership_checked = (!unchecked.is_empty()).then_some(false);
         return write_report(
             &mut writer,
             output,
             &report,
-            &format!("Would {plan}. Nothing was sent."),
+            &format!("Would {plan}. Nothing was sent.{unchecked}"),
         );
     }
     if !write.flags.yes {
@@ -584,6 +600,10 @@ fn write_report(
             // As in JSON: present only when a read settled the outcome.
             if report.confirmed_by_reading {
                 fields.push("confirmedByReading");
+            }
+            // As in JSON: present only in a dry run that names someone.
+            if report.membership_checked.is_some() {
+                fields.push("membershipChecked");
             }
             write_plain_fields(writer, report, &fields)
         }
@@ -803,7 +823,20 @@ mod tests {
             "{written}"
         );
         assert!(written.contains("Nothing was sent"));
+        assert!(
+            written.contains("a direct member was not checked"),
+            "{written}"
+        );
         assert!(asked.1.is_empty());
+        let (outcome, written) = run(&server, &dry, &mut nobody(), OutputFormat::Json).await;
+        outcome.unwrap();
+        assert!(
+            written.contains("\"membershipChecked\": false"),
+            "{written}"
+        );
+        let (outcome, written) = run(&server, &dry, &mut nobody(), OutputFormat::Plain).await;
+        outcome.unwrap();
+        assert!(written.ends_with("membershipChecked\tfalse\n"), "{written}");
 
         let mut declined = Typed(vec!["no"], Vec::new());
         let request = write(Action::RemoveMember, Some(PERSON), ASK);

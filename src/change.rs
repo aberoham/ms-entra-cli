@@ -134,8 +134,8 @@ pub fn sent(outcome: WriteOutcome, needs: Needs) -> Result<Sent> {
         WriteOutcome::NotSent(error) => {
             Err(error.context("the request could not be sent, so nothing was changed"))
         }
-        WriteOutcome::Refused(error) if error.is_permission() => {
-            Err(error.permission_with_scope(needs.attempt, needs.scope, needs.remedy))
+        WriteOutcome::Refused(error) if error.is_access_refusal() => {
+            Err(error.access_refused(needs.attempt, needs.scope, needs.remedy))
         }
         WriteOutcome::Refused(error) => {
             Err(error.context("Graph refused the request, so nothing was changed"))

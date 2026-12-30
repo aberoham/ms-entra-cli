@@ -419,10 +419,10 @@ fn role_hint(scope: &str) -> &'static str {
             "To change who holds a directory role, the account must be a Privileged Role Administrator or Global Administrator. "
         }
         "userauthenticationmethod.read.all" => {
-            "To read another person's sign-in methods, the account needs a role such as Authentication Administrator or Global Reader. "
+            "To read another person's sign-in methods, the account needs a role such as Authentication Administrator or Global Reader. Graph also refuses this for a short while after the person's account is created. "
         }
         "userauthenticationmethod.readwrite.all" => {
-            "To change another person's sign-in methods, the account needs a role such as Authentication Administrator; for an administrator's methods, Privileged Authentication Administrator. "
+            "To change another person's sign-in methods, the account needs a role such as Authentication Administrator; for an administrator's methods, Privileged Authentication Administrator. Graph also refuses this for a short while after the person's account is created. "
         }
         "auditlog.read.all" => {
             "To read the logs, the account needs a role such as Reports Reader or Security Reader. "
@@ -689,6 +689,33 @@ impl EntraError {
             required_scope: required_scope.into(),
             remedy: remedy.into(),
             source: Box::new(self),
+        }
+    }
+
+    /// Whether Graph refused a request whose needed permission is known.
+    /// Beside the codes of `is_permission`, the sign-in method routes answer
+    /// 403 `accessDenied` and the log routes name an unsupported role. The
+    /// bare `accessDenied` says too little to be a permission refusal where
+    /// the caller cannot say which permission is needed.
+    pub fn is_access_refusal(&self) -> bool {
+        let (code, status) = self.metadata();
+        self.is_authorization_failure()
+            || (status == 403 && code.eq_ignore_ascii_case("accessDenied"))
+    }
+
+    /// Names what a refused request needs. Graph sends the unsupported-role
+    /// code only when the token holds the permission, so that one blames the
+    /// account at once; the rest wait for `for_granted_scopes`.
+    pub fn access_refused(self, action: &str, scope: &str, remedy: &str) -> Self {
+        if self.is_sign_in_activity_role_refusal() {
+            Self::AccountNotAllowed {
+                action: action.to_owned(),
+                held_scope: scope.to_owned(),
+                role: role_hint(scope),
+                source: Box::new(self),
+            }
+        } else {
+            self.permission_with_scope(action, scope, remedy)
         }
     }
 
@@ -1119,6 +1146,37 @@ mod tests {
         assert!(unknown
             .to_string()
             .contains("Ask an administrator for that"));
+    }
+
+    #[test]
+    fn a_bare_access_denied_is_a_refusal_only_where_the_permission_is_known() {
+        let graph = |status, code: &str| EntraError::Graph {
+            status,
+            code: code.into(),
+            message: "Request Authorization failed".into(),
+        };
+        let denied = graph(403, "accessDenied");
+        assert!(denied.is_access_refusal() && !denied.is_permission());
+        assert!(!graph(404, "accessDenied").is_access_refusal());
+        assert!(!graph(403, "Forbidden").is_access_refusal());
+
+        let scope = "UserAuthenticationMethod.Read.All";
+        let refused =
+            || graph(403, "accessDenied").access_refused("read methods", scope, "Run 'the remedy'");
+        let missing = refused().for_granted_scopes("User.Read.All").to_string();
+        assert!(
+            missing.contains(scope) && missing.contains("the remedy"),
+            "{missing}"
+        );
+        let held = refused().for_granted_scopes(scope);
+        assert_eq!(held.metadata(), ("accessDenied", 403));
+        let held = held.to_string();
+        assert!(held.contains("already holds"), "{held}");
+        assert!(held.contains("Authentication Administrator"), "{held}");
+        assert!(
+            held.contains("after the person's account is created"),
+            "{held}"
+        );
     }
 
     #[test]

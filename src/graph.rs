@@ -375,8 +375,8 @@ impl Access {
     fn explain(self, error: EntraError) -> EntraError {
         if error.is_premium_licence_refusal() {
             error.premium_licence(self.action)
-        } else if error.is_permission() {
-            error.permission_with_scope(self.action, self.scope, self.remedy)
+        } else if error.is_access_refusal() {
+            error.access_refused(self.action, self.scope, self.remedy)
         } else if error.is_not_found() {
             error
         } else {
@@ -2804,7 +2804,12 @@ impl GraphClient {
                 Err(error)
                     if attempt < MAX_ATTEMPTS && (error.is_connect() || error.is_timeout()) =>
                 {
-                    sleep(Duration::from_millis(250 << (attempt - 1))).await;
+                    let failure = if error.is_timeout() {
+                        "got no answer in time"
+                    } else {
+                        "could not connect"
+                    };
+                    self.wait_to_retry(failure, None, attempt).await;
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -2826,7 +2831,8 @@ impl GraphClient {
                     if attempt < MAX_ATTEMPTS
                         && (error.is_timeout() || error.is_body() || error.is_decode()) =>
                 {
-                    sleep(retry_delay(retry_after, attempt)).await;
+                    self.wait_to_retry("lost the connection part way", retry_after, attempt)
+                        .await;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -2836,13 +2842,34 @@ impl GraphClient {
             }
             let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             if retryable && attempt < MAX_ATTEMPTS {
-                sleep(retry_delay(retry_after, attempt)).await;
+                let answered = format!("answered {}", status.as_u16());
+                self.wait_to_retry(&answered, retry_after, attempt).await;
                 continue;
             }
             return Err(EntraError::from_graph(status.as_u16(), &body));
         }
         Err(EntraError::message("Graph request exhausted its retries"))
     }
+
+    /// Waits before a read is sent again, and says so under `--verbose`.
+    async fn wait_to_retry(&self, failure: &str, retry_after: Option<Duration>, attempt: usize) {
+        let delay = retry_delay(retry_after, attempt);
+        if self.verbose {
+            eprintln!("{}", retry_line(failure, delay, attempt));
+        }
+        sleep(delay).await;
+    }
+}
+
+/// The `--verbose` line for a read about to be sent again. It never holds
+/// the URL or the transport's error, which quotes the URL: the pages of
+/// audit records are logged without their paging state.
+fn retry_line(failure: &str, delay: Duration, attempt: usize) -> String {
+    format!(
+        "[verbose] GET {failure}; waiting {:.2} s before attempt {} of {MAX_ATTEMPTS}",
+        delay.as_secs_f64(),
+        attempt + 1
+    )
 }
 
 /// Graph's numeric `Retry-After` header, if it sent one.
@@ -3230,6 +3257,24 @@ mod tests {
             .unwrap();
         assert_eq!(user.display_name, "Al");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn a_retry_is_logged_with_its_cause_and_wait() {
+        assert_eq!(
+            retry_line(
+                "answered 429",
+                retry_delay(Some(Duration::from_secs(7)), 1),
+                1
+            ),
+            format!(
+                "[verbose] GET answered 429; waiting 7.00 s before attempt 2 of {MAX_ATTEMPTS}"
+            )
+        );
+        assert_eq!(
+            retry_line("could not connect", retry_delay(None, 1), 1),
+            format!("[verbose] GET could not connect; waiting 0.25 s before attempt 2 of {MAX_ATTEMPTS}")
+        );
     }
 
     #[tokio::test]

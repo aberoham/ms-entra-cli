@@ -453,7 +453,7 @@ dates.
 - `Authentication_RequestFromUnsupportedUserRole` means the token has the
   audit scope but the signed-in person lacks a reporting role. The focused
   command recommends Reports Reader; a full-record request warns and retries
-  without sign-in activity.
+  without sign-in activity. `log audit` names the role too.
 - "the sign-in already holds delegated ..." means the permission is in
   place and Graph refused the signed-in account itself, which lacks the role
   the message names. More consent does not help; an administrator must give
