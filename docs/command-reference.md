@@ -888,7 +888,10 @@ the run. `--source cloud`, `--flagged` and `--finding` do not: groups managed
 on premises are never read one by one, and findings are known only after the
 reads. Owners are read only for security and Microsoft 365
 groups, and nothing more is read of a group managed on premises; a count that
-was not read shows `-`.
+was not read shows `-`. When Graph refuses to show the owners or members of
+some groups, as for a group with hidden membership, those groups keep their
+row with `-` and a `notice:` on standard error names them. When it shows none,
+the command fails.
 
 The counts are Graph's own and exact. The reads are advanced queries
 (`$count=true` with `ConsistencyLevel: eventual`), because only those count
@@ -1346,7 +1349,7 @@ application registered in another organisation.
   people sign in.
 
 `delete` and `disable` refuse the application `entra` is itself signed in
-through, and `require-assignment --on` warns before it restricts that
+through, and `require-assignment --on` warns when it restricts that
 application.
 
 ```bash

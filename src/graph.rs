@@ -2766,6 +2766,9 @@ impl GraphClient {
                 ))
             }
         };
+        if self.verbose {
+            eprintln!("[verbose] GET answered 401; sending it again with a new access token");
+        }
         self.get_with_token(&url, shown, &fresh)
             .await
             .map_err(|error| {

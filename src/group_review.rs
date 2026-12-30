@@ -317,18 +317,38 @@ async fn tally(graph: &GraphClient, id: &str, relation: &str) -> Result<Option<T
     Ok(read.map(|(count, related)| Tally::of(count, &related)))
 }
 
-async fn review_one(graph: GraphClient, group: ListedGroup) -> Result<GroupReview> {
-    let owners = if group.reads_owners() {
-        tally(&graph, &group.group.id, "owners").await?
-    } else {
-        None
-    };
-    let members = if group.reads_members() {
-        tally(&graph, &group.group.id, "members").await?
-    } else {
-        None
-    };
-    Ok(GroupReview::new(group, owners, members))
+/// One group's row, with whether Graph showed any of its owners or members
+/// and the refusal when it would not.
+struct Reviewed {
+    row: GroupReview,
+    shown: bool,
+    refusal: Option<EntraError>,
+}
+
+async fn review_one(graph: GraphClient, group: ListedGroup) -> Result<Reviewed> {
+    let mut refusal = None;
+    let mut owners = None;
+    let mut members = None;
+    if group.reads_owners() {
+        match tally(&graph, &group.group.id, "owners").await {
+            Ok(read) => owners = read,
+            Err(error) if error.is_permission() => refusal = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    if group.reads_members() {
+        match tally(&graph, &group.group.id, "members").await {
+            Ok(read) => members = read,
+            Err(error) if error.is_permission() => refusal = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    let shown = owners.is_some() || members.is_some();
+    Ok(Reviewed {
+        row: GroupReview::new(group, owners, members),
+        shown,
+        refusal,
+    })
 }
 
 /// Reads the owners and members of each group, at most `CONCURRENT_GROUPS`
@@ -336,7 +356,15 @@ async fn review_one(graph: GraphClient, group: ListedGroup) -> Result<GroupRevie
 /// group names are not unique. The first failure stops the rest, and every
 /// read has finished before it is returned, so a retry under another account
 /// never overlaps a request still running under this one.
-pub async fn review(graph: &GraphClient, groups: Vec<ListedGroup>) -> Result<Vec<GroupReview>> {
+///
+/// Graph can refuse one group and show the rest, as it does for a group with
+/// hidden membership. Such a group keeps its row, with what was refused not
+/// read, and its object id is returned beside the rows. When Graph has shown
+/// no group at all, the refusal is the sign-in's and ends the command.
+pub async fn review(
+    graph: &GraphClient,
+    groups: Vec<ListedGroup>,
+) -> Result<(Vec<GroupReview>, Vec<String>)> {
     if groups.iter().any(|group| group.group.id.is_empty()) {
         return Err(EntraError::message(
             "Graph returned a group without its object id",
@@ -345,6 +373,9 @@ pub async fn review(graph: &GraphClient, groups: Vec<ListedGroup>) -> Result<Vec
     let mut rows = Vec::with_capacity(groups.len());
     let mut pending = groups.into_iter();
     let mut running = JoinSet::new();
+    let mut shown = false;
+    let mut refused = Vec::new();
+    let mut first_refusal = None;
     loop {
         while running.len() < CONCURRENT_GROUPS {
             let Some(group) = pending.next() else { break };
@@ -357,20 +388,51 @@ pub async fn review(graph: &GraphClient, groups: Vec<ListedGroup>) -> Result<Vec
             .map_err(|error| EntraError::message(format!("reading a group failed: {error}")))
             .and_then(|row| row);
         match outcome {
-            Ok(row) => rows.push(row),
+            Ok(reviewed) => {
+                shown |= reviewed.shown;
+                if let Some(error) = reviewed.refusal {
+                    refused.push(reviewed.row.id.clone());
+                    first_refusal.get_or_insert(error);
+                }
+                rows.push(reviewed.row);
+                // Do not read thousands of groups to learn the same thing.
+                if !shown && refused.len() >= CONCURRENT_GROUPS {
+                    running.shutdown().await;
+                    break;
+                }
+            }
             Err(error) => {
                 running.shutdown().await;
                 return Err(error);
             }
         }
     }
+    if let (false, Some(error)) = (shown, first_refusal) {
+        return Err(error);
+    }
+    refused.sort();
     rows.sort_by(|left, right| {
         left.display_name
             .to_lowercase()
             .cmp(&right.display_name.to_lowercase())
             .then_with(|| left.id.cmp(&right.id))
     });
-    Ok(rows)
+    Ok((rows, refused))
+}
+
+/// The notice for groups Graph would not show, naming the first few.
+fn refused_notice(refused: &[String]) -> String {
+    const NAMED: usize = 5;
+    let more = match refused.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let named: Vec<String> = refused.iter().take(NAMED).map(|id| sanitize(id)).collect();
+    format!(
+        "notice: Graph refused to show the owners or members of {} of the groups, so they are shown as not read and get no finding for that: {}{more}. A group with hidden membership needs Member.Read.Hidden, which entra does not request",
+        refused.len(),
+        named.join(", ")
+    )
 }
 
 pub async fn run_group_list(
@@ -381,7 +443,10 @@ pub async fn run_group_list(
 ) -> Result<()> {
     let mut groups: Vec<ListedGroup> = graph.list_groups(LIST_FIELDS).await?;
     groups.retain(|group| list.selects(group));
-    let mut rows = review(graph, groups).await?;
+    let (mut rows, refused) = review(graph, groups).await?;
+    if !refused.is_empty() {
+        eprintln!("{}", refused_notice(&refused));
+    }
     rows.retain(|row| list.keeps(row));
     write_reviews(writer, output, &rows)
 }
@@ -748,6 +813,36 @@ mod tests {
         let value = listed(&server, &all()).await;
         assert_eq!(value["results"][0]["members"], Value::Null);
         assert_eq!(value["results"][0]["findings"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn one_group_graph_will_not_show_does_not_end_the_listing() {
+        let server = MockServer::start().await;
+        mount_list(&server, json!([security(1, "hidden"), security(2, "seen")])).await;
+        mount_related(&server, 1, "owners", json!([user(true, false)])).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/groups/{}/members", id(1))))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "error": {"code": "Authorization_RequestDenied", "message": "no"}
+            })))
+            .mount(&server)
+            .await;
+        mount_related(&server, 2, "owners", json!([user(true, false)])).await;
+        mount_related(&server, 2, "members", json!([])).await;
+        let value = listed(&server, &all()).await;
+        assert_eq!(value["count"], 2);
+        assert_eq!(value["results"][0]["members"], Value::Null);
+        assert_eq!(value["results"][0]["owners"]["count"], 1);
+        assert_eq!(value["results"][0]["findings"], json!([]));
+        assert_eq!(value["results"][1]["findings"], json!(["no-members"]));
+
+        let many: Vec<String> = (1..=7).map(id).collect();
+        let notice = refused_notice(&many);
+        assert!(
+            notice.contains(&id(5)) && !notice.contains(&id(6)),
+            "{notice}"
+        );
+        assert!(notice.contains("and 2 more"), "{notice}");
     }
 
     #[tokio::test]

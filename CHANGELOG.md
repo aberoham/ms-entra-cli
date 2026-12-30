@@ -7,6 +7,14 @@
 - Say in a `--dry-run` of `group add-member`, `add-owner`, `remove-member` and `remove-owner` that the present membership was not checked, with `membershipChecked` in JSON and `--plain`. A dry run could read as if the person were in the group.
 - Log under `--verbose` when a read is sent again: what went wrong, such as an answer of 429, and how long `entra` waits first. These waits left no trace.
 - Say in the help of `group list` how long a large directory takes and which options shorten the run.
+- Keep `group list` going when Graph refuses to show the members of one group, such as one with hidden membership. The group's row says that they were not read, and a notice names the group.
+- Return the record without sign-in activity, with a warning, when `user get --all --sign-in-activity` is run in a tenant without a Microsoft Entra ID P1 or P2 licence. It failed unless `--account` was given.
+- Show in the `--dry-run` of the `app` commands what the confirmation would add, such as a redirect address that was not found, and report as `warning` that `app require-assignment --on` restricts the application `entra` signs in through, also with `--yes`.
+- Accept an apostrophe in the address of `user create` and `user invite`.
+- Report `confirmedByReading` when a read settles the lost answer to an `app` change, as the other changes do.
+- Let `app update --name` rename an application whose redirect addresses Graph left out of its answer, and name a role without a value by its display name or id in `app assign`.
+- Correct two remedies: the one after a lost answer to `user add-licence` or `remove-licence` named an option that does not exist, and the one after a refused nickname lookup in `group create` named a sign-in without the permission.
+- Say in `docs/auth.md` that `--scope` can request a broad write permission, such as `Directory.ReadWrite.All`, that makes the change commands work without their flag.
 
 ## v0.10.0 - 2026-12-30
 
