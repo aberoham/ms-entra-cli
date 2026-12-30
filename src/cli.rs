@@ -3044,7 +3044,9 @@ async fn run_directory_with_fallback<'a>(
     let first = &accounts[0];
     let first_graph = client_for(first).await?;
     let can_omit_activity = matches!(&command, DirectoryCommand::User(user) if user_command_can_omit_sign_in_activity(user));
-    let mut refusal = match run_directory(output, &first_graph, command.clone(), false).await {
+    // Reported when every account is refused: the remedy it names acts on the
+    // default account, and another account can lack another permission.
+    let refusal = match run_directory(output, &first_graph, command.clone(), false).await {
         Err(error) if error.is_authorization_failure() => error,
         // The tenant has no licence for sign-in activity, which no other
         // account would change: the record is read again without it.
@@ -3124,7 +3126,6 @@ async fn run_directory_with_fallback<'a>(
         match run_directory(&answered, &graph, command.clone(), false).await {
             Err(error) if error.is_authorization_failure() => {
                 refused_accounts.push(account.email.clone());
-                refusal = error;
             }
             Err(error) if error.is_premium_licence_refusal() && can_omit_activity => {
                 return run_directory(&answered, &graph, command, true).await;
@@ -8560,6 +8561,43 @@ mod tests {
             .await;
         outcome.unwrap();
         assert_eq!(opened, ["a@example.test", "c@example.test"]);
+    }
+
+    // The first account may list groups and not read reports, the second the
+    // other way round. The remedy acts on the first.
+    #[tokio::test]
+    async fn when_all_are_refused_the_default_accounts_reason_is_given() {
+        use wiremock::matchers::{header, method, path_regex};
+        let directory = Directory::new(&[]).await;
+        for (account, status, body) in [
+            (
+                "a@example.test",
+                403,
+                json!({"error": {"code": "S2SUnauthorized", "message": "no"}}),
+            ),
+            ("b@example.test", 200, json!({"value": []})),
+        ] {
+            wiremock::Mock::given(method("GET"))
+                .and(path_regex("^/beta/reports/"))
+                .and(header("authorization", format!("Bearer {account}")))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+                .expect(1)
+                .mount(&directory.server)
+                .await;
+        }
+        let denied = json!({"error": {"code": "Authorization_RequestDenied", "message": "no"}});
+        directory
+            .answers("b@example.test", "groups", 403, denied)
+            .await;
+        let accounts =
+            ["a", "b"].map(|name| account_in(&format!("{name}@example.test"), DIRECTORY_A));
+        let (outcome, opened) = directory
+            .run_command(&["entra", "group", "list", "--activity"], &accounts)
+            .await;
+        let message = outcome.unwrap_err().to_string();
+        assert_eq!(opened, ["a@example.test", "b@example.test"]);
+        assert!(message.contains("auth refresh --reports"), "{message}");
+        assert!(!message.contains("--groups"), "{message}");
     }
 
     #[tokio::test]

@@ -913,13 +913,15 @@ Microsoft 365 group was last active, from Microsoft's usage report for the
 last 180 days. `none` means that the report has the group and gives no date;
 `-` means that the report does not have it, as for every other kind of group.
 Microsoft counts mail to the group, files and pages in its SharePoint site,
-and Yammer messages. It does not list Teams messages, so an old date is not
-proof that a team is unused. The report lags by some days. The activity is not
+and Yammer messages. It does not say that Teams messages count towards the
+date, so an old one is not proof that a team is unused. The report lags by some days. The activity is not
 a finding and changes none. `--activity` needs `Reports.Read.All`, from
 `entra auth refresh --reports`, and a role such as Reports Reader. The report
 is read first, so a refusal comes before the other reads. When the tenant
 conceals names in usage reports, the groups cannot be matched and the command
-fails; `entra reports settings` shows that setting. `--activity` is refused
+fails; `entra reports settings` shows that setting. A report with no groups at
+all, as in a new tenant, gives a `notice:` on standard error and no activity.
+`--activity` is refused
 with a `--kind` other than `m365`.
 
 In JSON each row holds `id`, `displayName`, `mail`, `kind`, `source`,

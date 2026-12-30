@@ -154,8 +154,8 @@ entra group list [--kind KIND] [--source cloud|on-premises] [--flagged]
                                       only those (the other count is null);
                                       `--activity` adds each Microsoft 365
                                       group's last active day, needs the
-                                      `--reports` sign-in, leaves out Teams
-                                      messages, and is not proof of disuse
+                                      `--reports` sign-in; may not count
+                                      Teams messages, so no proof of disuse
 entra group deleted                   groups deleted in the last 30 days,
                                       which 'group restore' can bring back
 entra group create --name NAME [--description TEXT] [--m365] [--owner USER]

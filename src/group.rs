@@ -149,8 +149,8 @@ no no-enabled finding. A group nested inside counts as one member. Counts that w
 --activity adds the day each Microsoft 365 group was last active, from \
 Microsoft's usage report, so that a group with a finding that is still in \
 use stands out. The report counts mail to the group, files and pages in its \
-site and Yammer messages; Microsoft does not list Teams messages, so an old \
-date is not proof that a team is unused. It lags by some days. 'none' means \
+site and Yammer messages; Microsoft does not say that Teams messages count \
+towards the date, so an old one is not proof that a team is unused. It lags by some days. 'none' means \
 that the report gives no date, and '-' that it does not have the group, as \
 for every other kind of group. It needs Reports.Read.All, from 'entra auth \
 refresh --reports', and a role such as Reports Reader, and cannot be used \

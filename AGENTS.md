@@ -63,6 +63,7 @@ cargo build --release
   `--activity` joins Microsoft's group activity report by object id, read
   first so that a refusal comes early; a report that matches no Microsoft 365
   group is refused, because concealed ids would make every group look unused.
+  An empty report is a `notice:`.
   `src/group_write.rs` implements the commands that change a group's
   members and owners, delete it or restore it, and `src/group_edit.rs`
   implements `group create` and `group update`.
