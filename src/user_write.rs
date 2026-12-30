@@ -297,7 +297,8 @@ Examples:
 Assign one of the tenant's licences to a person, with every service plan \
 on. Name the licence as 'entra licences list' shows it, or by SKU id. The \
 person needs a usage location; set one with 'entra user update', or \
-on-premises for a synchronised account. Nothing is sent when the person \
+in the Microsoft 365 admin center for an account synchronised from \
+on-premises. Nothing is sent when the person \
 already has the licence directly with every plan on.
 
 This changes the directory, with the same confirmation, --yes, --dry-run and \
@@ -1456,7 +1457,7 @@ async fn licence(
     }
     if add && who.usage_location.as_deref().unwrap_or_default().is_empty() {
         return Err(who.refuse(if who.is_synchronised() {
-            "the person has no usage location, which a licence needs; the account is synchronised from on-premises Active Directory, so set the location there and let it synchronise"
+            "the person has no usage location, which a licence needs; the account is synchronised from on-premises Active Directory, and 'entra user update' refuses those, so set the location in the Microsoft 365 admin center, or on-premises if your organisation synchronises it from there"
         } else {
             "the person has no usage location, which a licence needs; set one with 'entra user update <USER> --usage-location <CC>'"
         }));
@@ -2698,7 +2699,8 @@ mod tests {
         let (outcome, _) = run(&server, &add, &mut nobody(), OutputFormat::Json).await;
         let message = outcome.unwrap_err().to_string();
         assert!(message.contains("on-premises"), "{message}");
-        assert!(!message.contains("entra user update"), "{message}");
+        assert!(message.contains("admin center"), "{message}");
+        assert!(!message.contains("--usage-location"), "{message}");
     }
 
     fn new_person(flags: WriteFlags) -> UserChange {
