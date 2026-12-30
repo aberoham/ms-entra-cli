@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fix `user remove-licence` reporting `unchanged` for a person who has the licence. Graph can list a licence as theirs and leave out how they got it. The command now refuses such a removal, and `user add-licence` warns that they had the licence already.
+- Say in `user add-licence` and `remove-licence` when a group only tries to give the licence and that assignment does not work. The messages said that the person had it through the group.
+
 ## v0.21.0 - 2026-12-30
 
 - Read how the person holds the licence in `user add-licence` and `remove-licence`. The commands report `unchanged` when there is nothing to do, refuse to remove a licence held only through a group, and warn when no unit is free or the licence is held in part or through a group. A dry run showed the same plan for all of these.

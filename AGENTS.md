@@ -500,7 +500,11 @@ Preserve these rules:
 - `held` in `user_write.rs` reads `licenseAssignmentStates`, where a null
   `assignedByGroup` means a direct assignment. An answer that lacks the list,
   or a row of the licence that lacks that property, refuses: it is not "not
-  held". A licence held only through a group is never removed from the person.
+  held". `assignedLicenses`, read with it, says whether the person has the
+  licence at all. A tenant showed the two disagreeing both ways, so a licence
+  held with no working row is never `unchanged`: a removal refuses and an
+  addition warns. A licence held only through a group is never removed from
+  the person.
 - The request is sent once through its own HTTP client with no idle
   connections, and never goes through the retrying GET loop or the 401
   token replacement. Outcomes: a failed connection sent nothing; a 4xx, 429

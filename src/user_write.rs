@@ -732,16 +732,33 @@ pub(crate) async fn person(graph: &GraphClient, key: &str) -> Result<Person> {
     Ok(found)
 }
 
-/// How a person holds one licence, from `licenseAssignmentStates`. `Some(true)`
-/// is an assignment that works with every plan on; `Some(false)` one with
-/// plans off or an error.
+/// How well one assignment of a licence works, worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Works {
+    /// In error or disabled: it gives the person nothing.
+    Not,
+    /// With some plans off, or with an error beside what works.
+    InPart,
+    InFull,
+}
+
+/// How a person holds one licence. `assignedLicenses` says whether they have
+/// it and `licenseAssignmentStates` how it reached them. The two can
+/// disagree: a tenant showed licences held without any state row, and rows
+/// in error for licences not held.
 #[derive(Debug, Default)]
 struct Held {
-    directly: Option<bool>,
+    assigned: bool,
+    directly: Option<Works>,
     /// The best of the groups that give it.
-    through_group: Option<bool>,
-    /// Some assignment is active, so the person has a unit already.
-    active: bool,
+    through_group: Option<Works>,
+}
+
+impl Held {
+    /// The person has the licence, and no assignment that works explains it.
+    fn unexplained(&self) -> bool {
+        self.assigned && self.directly.max(self.through_group) <= Some(Works::Not)
+    }
 }
 
 /// One way a licence reached a person: `assignedByGroup` is null for a direct
@@ -759,6 +776,13 @@ struct LicenceState {
     state: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignedLicence {
+    #[serde(default)]
+    sku_id: Option<String>,
+}
+
 /// Reads how the person holds the licence now. An answer that does not say
 /// is refused, not taken for "not held".
 async fn held(graph: &GraphClient, who: &Person, sku_id: Uuid) -> Result<Held> {
@@ -768,19 +792,33 @@ async fn held(graph: &GraphClient, who: &Person, sku_id: Uuid) -> Result<Held> {
         #[serde(default)]
         id: String,
         #[serde(default)]
+        assigned_licenses: Option<Vec<AssignedLicence>>,
+        #[serde(default)]
         license_assignment_states: Option<Vec<LicenceState>>,
     }
     const NOT_SAID: &str = "Graph did not say which licences the person holds";
     let answer: Answer = graph
-        .get_user_properties(who.uuid()?, &["id", "licenseAssignmentStates"])
+        .get_user_properties(
+            who.uuid()?,
+            &["id", "assignedLicenses", "licenseAssignmentStates"],
+        )
         .await?;
-    let states = answer
-        .license_assignment_states
-        .filter(|_| answer.id.eq_ignore_ascii_case(&who.id))
-        .ok_or_else(|| who.refuse(NOT_SAID))?;
+    let (Some(assigned), Some(states), true) = (
+        answer.assigned_licenses,
+        answer.license_assignment_states,
+        answer.id.eq_ignore_ascii_case(&who.id),
+    ) else {
+        return Err(who.refuse(NOT_SAID));
+    };
+    let is_id = |text: &str| Uuid::parse_str(text).ok();
     let mut held = Held::default();
+    for licence in assigned {
+        let Some(sku) = licence.sku_id.as_deref().and_then(is_id) else {
+            return Err(who.refuse(NOT_SAID));
+        };
+        held.assigned |= sku == sku_id;
+    }
     for row in states {
-        let is_id = |text: &str| Uuid::parse_str(text).ok();
         let Some(sku) = row.sku_id.as_deref().and_then(is_id) else {
             return Err(who.refuse(NOT_SAID));
         };
@@ -795,15 +833,17 @@ async fn held(graph: &GraphClient, who: &Person, sku_id: Uuid) -> Result<Held> {
         if by_group.as_deref().is_some_and(|id| is_id(id).is_none()) {
             return Err(who.refuse(NOT_SAID));
         }
-        let active = state.eq_ignore_ascii_case("active");
-        held.active |= active || state.eq_ignore_ascii_case("activewitherror");
-        let in_full = active && plans_off.is_empty();
+        let works = match state.to_ascii_lowercase().as_str() {
+            "active" if plans_off.is_empty() => Works::InFull,
+            "active" | "activewitherror" => Works::InPart,
+            _ => Works::Not,
+        };
         let way = if by_group.is_some() {
             &mut held.through_group
         } else {
             &mut held.directly
         };
-        *way = Some(in_full || *way == Some(true));
+        *way = (*way).max(Some(works));
     }
     Ok(held)
 }
@@ -1466,13 +1506,33 @@ async fn licence(
         .report(action)
         .field("skuId", sku_id.to_string())
         .field("skuPartNumber", name.clone());
-    if !add && held.directly.is_none() && held.through_group.is_some() {
+    if !add && held.directly.is_none() {
+        if held.unexplained() {
+            return Err(who.refuse(
+                "the person has this licence, but Graph does not say whether directly or through a group; look at their licences in the Microsoft 365 admin center, or try again later",
+            ));
+        }
+        match held.through_group {
+            None => {}
+            Some(Works::Not) => {
+                return Err(who.refuse(
+                    "the person does not have this licence, but a group tries to give it to them and that assignment does not work; remove them from the group, or the licence from the group",
+                ))
+            }
+            Some(_) => {
+                return Err(who.refuse(
+                    "the person has this licence only through a group; remove them from the group, or the licence from the group",
+                ))
+            }
+        }
+    }
+    if add && held.directly == Some(Works::InFull) && !held.assigned {
         return Err(who.refuse(
-            "the person has this licence only through a group; remove them from the group, or the licence from the group",
+            "Graph reports a working assignment of this licence but does not list the licence as theirs; look at their licences in the Microsoft 365 admin center, or try again later",
         ));
     }
     let nothing_to_do = if add {
-        held.directly == Some(true)
+        held.directly == Some(Works::InFull)
     } else {
         held.directly.is_none()
     };
@@ -1498,25 +1558,40 @@ async fn licence(
     // What the operator should know. In the report as well, because --yes
     // asks no question.
     let mut warnings: Vec<&str> = Vec::new();
-    if add && held.directly.is_some() {
+    if add && held.unexplained() {
         warnings.push(
-            "They had it already, with some of its service plans off or an error; this turns every plan on.",
+            "They had it already, and Graph does not say whether directly or through a group.",
         );
+    }
+    match held.directly.filter(|_| add) {
+        Some(Works::Not) => warnings.push(
+            "A direct assignment of it was there already and did not work; this turns every plan on.",
+        ),
+        Some(_) => warnings.push(
+            "They had it already, with some of its service plans off or an error; this turns every plan on.",
+        ),
+        None => {}
     }
     match (add, held.through_group) {
         (_, None) => {}
-        (true, Some(true)) => warnings.push("They also have it through a group."),
-        (false, Some(true)) => warnings
+        (true, Some(Works::InFull)) => warnings.push("They also have it through a group."),
+        (false, Some(Works::InFull)) => warnings
             .push("They also have it through a group, with every service plan on, and keep it that way."),
-        (true, Some(false)) => warnings.push(
+        (true, Some(Works::InPart)) => warnings.push(
             "They also have it through a group, with some of its service plans off or an error.",
         ),
-        (false, Some(false)) => warnings.push(
+        (false, Some(Works::InPart)) => warnings.push(
             "They also have it through a group, but with some of its service plans off or an error, so they can lose services.",
+        ),
+        (true, Some(Works::Not)) => {
+            warnings.push("A group tries to give it to them too, but that assignment does not work.")
+        }
+        (false, Some(Works::Not)) => warnings.push(
+            "A group tries to give it to them too, but that assignment does not work, so they can lose services.",
         ),
     }
     let lasting = warnings.join(" ");
-    if add && !held.active && used_up(&skus, sku_id) {
+    if add && !held.assigned && used_up(&skus, sku_id) {
         warnings.push(
             "Every unit of this licence the tenant pays for is in use, so Graph may refuse it.",
         );
@@ -1539,9 +1614,9 @@ async fn licence(
             &format!("Would {plan}.{} Nothing was sent.", after(&warning)),
         );
     }
-    let note = if add && !held.active {
+    let note = if add && !held.assigned {
         "It uses one of the tenant's paid licences."
-    } else if !add && held.through_group != Some(true) {
+    } else if !add && held.through_group != Some(Works::InFull) {
         "Their data in the services of that licence is kept for a time and then deleted."
     } else {
         ""
@@ -1975,6 +2050,7 @@ mod tests {
             "onPremisesSyncEnabled": null,
             "userType": "Member",
             "usageLocation": "GB",
+            "assignedLicenses": [],
             "licenseAssignmentStates": []
         });
         change(&mut person);
@@ -2490,6 +2566,7 @@ mod tests {
         mount_person(&server, PERSON, "Alex Example", |person| {
             person["usageLocation"] = Value::Null;
             person["licenseAssignmentStates"] = json!([assignment(None, &[], "Active")]);
+            person["assignedLicenses"] = json!([{ "skuId": SKU, "disabledPlans": [] }]);
         })
         .await;
         mount_skus(&server).await;
@@ -2550,7 +2627,7 @@ mod tests {
             (json!([direct()]), true, "unchanged", ""),
             (json!([direct(), group()]), true, "unchanged", ""),
             (json!([partial()]), true, "dry-run", "plans off"),
-            (json!([failed()]), true, "dry-run", "or an error"),
+            (json!([failed()]), true, "dry-run", "did not work"),
             (json!([group()]), true, "dry-run", "through a group"),
             (json!([]), false, "unchanged", ""),
             (json!([other]), false, "unchanged", ""),
@@ -2558,7 +2635,13 @@ mod tests {
             (json!([failed()]), false, "dry-run", ""),
             (json!([direct(), group()]), false, "dry-run", "keep it"),
             (json!([group()]), false, "only through a group", ""),
-            (json!([group_failed()]), true, "dry-run", "or an error"),
+            (json!([group_failed()]), true, "dry-run", "tries to give it"),
+            (
+                json!([group_failed()]),
+                false,
+                "does not have this licence",
+                "",
+            ),
             (
                 json!([direct(), group_failed()]),
                 false,
@@ -2590,6 +2673,14 @@ mod tests {
             let server = MockServer::start().await;
             mount_person(&server, PERSON, "Alex Example", |person| {
                 person["licenseAssignmentStates"] = states.clone();
+                // As Graph has it when the two lists agree.
+                let active = |row: &Value| row["skuId"] == SKU && row["state"] == "Active";
+                if states
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(active))
+                {
+                    person["assignedLicenses"] = json!([{ "skuId": SKU, "disabledPlans": [] }]);
+                }
             })
             .await;
             mount_skus(&server).await;
@@ -2615,6 +2706,68 @@ mod tests {
                 Err(error) => assert!(error.to_string().contains(outcome), "{case}: {error}"),
             }
             assert!(sent_changes(&server).await.is_empty(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_licence_graph_does_not_explain_is_never_called_unchanged() {
+        const GROUP: &str = "00000000-0000-4000-8000-0000000000aa";
+        let has = json!([{ "skuId": SKU, "disabledPlans": [] }]);
+        let group_failed = assignment(Some(GROUP), &[], "Error");
+        let direct_failed = assignment(None, &[], "Error");
+        let direct = assignment(None, &[], "Active");
+        // The licences listed, the state rows, whether it is added, whether
+        // there is a plan, and part of the warning or the refusal.
+        for (assigned, states, add, planned, said) in [
+            (has.clone(), json!([]), false, false, "does not say whether"),
+            (has.clone(), json!([]), true, true, "does not say whether"),
+            (
+                has.clone(),
+                json!([group_failed]),
+                false,
+                false,
+                "does not say whether",
+            ),
+            (
+                has.clone(),
+                json!([direct_failed]),
+                true,
+                true,
+                "does not say whether",
+            ),
+            (json!([]), json!([direct]), true, false, "does not list"),
+            (Value::Null, json!([]), true, false, "did not say which"),
+            (Value::Null, json!([]), false, false, "did not say which"),
+            (json!([{}]), json!([]), false, false, "did not say which"),
+        ] {
+            let server = MockServer::start().await;
+            mount_person(&server, PERSON, "Alex Example", |person| {
+                person["assignedLicenses"] = assigned.clone();
+                person["licenseAssignmentStates"] = states.clone();
+            })
+            .await;
+            mount_skus(&server).await;
+            let (key, sku, flags) = (PERSON.to_owned(), SKU.to_owned(), DRY);
+            let change = if add {
+                UserChange::AddLicence { key, sku, flags }
+            } else {
+                UserChange::RemoveLicence { key, sku, flags }
+            };
+            let case = format!("{assigned} {states} add={add}");
+            let (result, written) = run(&server, &change, &mut nobody(), OutputFormat::Json).await;
+            assert_eq!(result.is_ok(), planned, "{case}");
+            match result {
+                Ok(()) => {
+                    let report = results(&written);
+                    assert_eq!(report["outcome"], "dry-run", "{case}");
+                    let warning = report["warning"].as_str().unwrap();
+                    assert!(warning.contains(said), "{case}: {warning}");
+                }
+                Err(error) => {
+                    assert_eq!(error.metadata().0, "NotWritable", "{case}");
+                    assert!(error.to_string().contains(said), "{case}: {error}");
+                }
+            }
         }
     }
 
@@ -2657,6 +2810,7 @@ mod tests {
         let group = "00000000-0000-4000-8000-0000000000aa";
         let server = MockServer::start().await;
         mount_person(&server, PERSON, "Alex Example", |person| {
+            person["assignedLicenses"] = json!([{ "skuId": SKU, "disabledPlans": [SKU] }]);
             person["licenseAssignmentStates"] = json!([
                 assignment(None, &[SKU], "Active"),
                 assignment(Some(group), &[], "Error"),
@@ -2679,7 +2833,7 @@ mod tests {
         let (_, done) = run(&server, &add, &mut nobody(), OutputFormat::Json).await;
         let warning = results(&done)["warning"].as_str().unwrap().to_owned();
         assert!(warning.contains("turns every plan on"), "{warning}");
-        assert!(warning.contains("through a group"), "{warning}");
+        assert!(warning.contains("A group tries"), "{warning}");
 
         // A failed group assignment does not hide that the data is lost.
         let (key, sku) = (PERSON.to_owned(), SKU.to_owned());
