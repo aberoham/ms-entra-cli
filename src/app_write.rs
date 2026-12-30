@@ -1242,6 +1242,49 @@ fn find_permission<'a>(
         })
 }
 
+/// The one role of an application that `wanted` means: by id, else by its
+/// value, else by a display name that only one role has. Several roles may
+/// share a display name, and picking the first would assign another role
+/// than the one meant.
+fn find_role<'a>(application: &'a Principal, wanted: &str) -> Result<&'a Permission> {
+    let wanted = wanted.trim();
+    let roles = &application.app_roles;
+    let by = |matches: &dyn Fn(&Permission) -> bool| -> Vec<&'a Permission> {
+        roles.iter().filter(|role| matches(role)).collect()
+    };
+    let found = [
+        by(&|role| role.id.eq_ignore_ascii_case(wanted)),
+        by(&|role| !role.value.is_empty() && role.value.eq_ignore_ascii_case(wanted)),
+        by(&|role| role.display_name.eq_ignore_ascii_case(wanted)),
+    ]
+    .into_iter()
+    .find(|matches| !matches.is_empty())
+    .unwrap_or_default();
+    match found.as_slice() {
+        [role] => Ok(role),
+        [] => Err(EntraError::message(format!(
+            "the application {} defines no role named {:?}",
+            sanitize(&application.app_id),
+            sanitize(wanted)
+        ))),
+        _ => Err(EntraError::message(format!(
+            "the application {} defines more than one role named {:?}; pass the role's value or id",
+            sanitize(&application.app_id),
+            sanitize(wanted)
+        ))),
+    }
+}
+
+/// Texts as a confirmation or a sentence shows them: sanitised, quoted
+/// and separated by commas.
+fn listed(texts: &[String]) -> String {
+    texts
+        .iter()
+        .map(|text| format!("{:?}", sanitize(text)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn label(name: &str, app_id: &str) -> String {
     let (name, app_id) = (sanitize(name), sanitize(app_id));
     if name.is_empty() {
@@ -1496,6 +1539,36 @@ async fn certificates(graph: &GraphClient, id: Uuid) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// Refuses to send back a list of certificates when one of them came
+/// without its public key: Graph replaces the whole list, so an entry sent
+/// without `key` would be refused or, worse, lose its key.
+fn with_keys(held: &[Value]) -> Result<()> {
+    if held
+        .iter()
+        .all(|credential| !text(credential, "key").is_empty())
+    {
+        return Ok(());
+    }
+    Err(EntraError::message(
+        "Graph returned a certificate the application holds without its public key, so the list cannot be sent back unchanged. Nothing was sent; change the certificates in the Entra admin centre",
+    ))
+}
+
+/// The SHA-256 fingerprint of a certificate given as base64 DER, in the
+/// upper-case hexadecimal that `openssl x509 -fingerprint -sha256` prints
+/// without its colons, so the operator can compare the two.
+fn fingerprint(certificate: &str) -> Result<String> {
+    use base64::Engine;
+    use sha2::Digest;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(certificate)
+        .map_err(|_| EntraError::message("the certificate is not valid base64"))?;
+    Ok(sha2::Sha256::digest(&der)
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect())
+}
+
 /// The delegated permission grant of one client on one API, for everyone
 /// (`user` is `None`) or for one person.
 async fn grant_of(
@@ -1613,15 +1686,26 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             if !uris.is_empty() {
                 body[platform.key()] = json!({ "redirectUris": uris });
             }
-            let report = ChangeReport::new("app-create")
+            let mut report = ChangeReport::new("app-create")
                 .field("displayName", name)
                 .field("signInAudience", audience);
             let shown = sanitize(name);
+            let mut redirects = String::new();
+            if !uris.is_empty() {
+                report = report
+                    .field("platform", platform.key())
+                    .field("redirectUris", uris.clone());
+                redirects = format!(
+                    ", with the {} redirect address(es) {}",
+                    platform.key(),
+                    listed(&uris)
+                );
+            }
             step(
                 Step::new(
                     report,
                     format!(
-                        "create the app registration {shown:?} for accounts of {}",
+                        "create the app registration {shown:?} for accounts of {}{redirects}",
                         if *multi_tenant {
                             "any organisation"
                         } else {
@@ -1656,42 +1740,75 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                 }
             }
             let current = platform.uris(&registration);
-            let mut uris: Vec<String> = current
+            let wanted_gone: Vec<&str> = remove_redirect_uri.iter().map(|uri| uri.trim()).collect();
+            let (removed, mut uris): (Vec<String>, Vec<String>) = current
                 .iter()
-                .filter(|uri| !remove_redirect_uri.iter().any(|gone| gone.trim() == *uri))
                 .cloned()
+                .partition(|uri| wanted_gone.contains(&uri.as_str()));
+            // Asked to be removed, and not there: said, so that a mistyped
+            // address is not taken for one that was removed.
+            let not_found: Vec<String> = wanted_gone
+                .iter()
+                .filter(|gone| !current.iter().any(|uri| uri == *gone))
+                .map(|gone| (*gone).to_owned())
                 .collect();
-            let removed = current.len() - uris.len();
-            let mut added = 0;
+            let mut added = Vec::new();
             for uri in add_redirect_uri.iter().map(|uri| uri.trim()) {
                 if !uris.iter().any(|held| held == uri) {
                     uris.push(uri.to_owned());
-                    added += 1;
+                    added.push(uri.to_owned());
                 }
             }
             let mut report = registration_report("app-update", &registration);
-            if added + removed > 0 {
+            if !not_found.is_empty() {
+                report = report.field("notFound", not_found.clone());
+            }
+            if !added.is_empty() || !removed.is_empty() {
+                let mut parts = Vec::new();
+                if !added.is_empty() {
+                    parts.push(format!("add {}", listed(&added)));
+                }
+                if !removed.is_empty() {
+                    parts.push(format!("remove {}", listed(&removed)));
+                }
                 what.push(format!(
-                    "add {added} and remove {removed} redirect address(es) of the {} platform",
+                    "{} as redirect address(es) of the {} platform",
+                    parts.join(" and "),
                     platform.key()
                 ));
-                report = report.field("redirectUris", uris.clone());
+                report = report
+                    .field("platform", platform.key())
+                    .field("added", added.clone())
+                    .texts("removed", removed.clone())
+                    .texts("redirectUris", uris.clone());
                 properties.insert(platform.key().to_owned(), json!({ "redirectUris": uris }));
             }
             let who = label(&registration.display_name, &registration.app_id);
+            let missing = if not_found.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " It has no {} redirect address {}.",
+                    platform.key(),
+                    listed(&not_found)
+                )
+            };
             if properties.is_empty() {
-                return same(report, format!("{who} already is as asked."));
+                return same(report, format!("{who} already is as asked.{missing}"));
             }
             let report = report.field("changed", properties.keys().cloned().collect::<Vec<_>>());
-            step(Step::new(
-                report,
-                format!("change {who}: {}", what.join(", and ")),
-                write_needs("change an app registration"),
-                Request::Update(id, properties),
-                format!("change application {id}"),
-                "updated",
-                format!("Changed {who}."),
-            ))
+            step(
+                Step::new(
+                    report,
+                    format!("change {who}: {}", what.join(", and ")),
+                    write_needs("change an app registration"),
+                    Request::Update(id, properties),
+                    format!("change application {id}"),
+                    "updated",
+                    format!("Changed {who}.{missing}"),
+                )
+                .note(missing.trim()),
+            )
         }
         AppChange::AddSecret {
             app, name, days, ..
@@ -1759,7 +1876,9 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             let registration = need_registration(graph, check_app(app)?).await?;
             let id = object_id(&registration.id)?;
             let mut held = certificates(graph, id).await?;
-            let report = registration_report("app-add-certificate", &registration);
+            let fingerprint = fingerprint(&certificate)?;
+            let report = registration_report("app-add-certificate", &registration)
+                .field("sha256Fingerprint", fingerprint.clone());
             let who = label(&registration.display_name, &registration.app_id);
             if held
                 .iter()
@@ -1775,13 +1894,16 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             if let Some(name) = name.as_deref().map(str::trim) {
                 added["displayName"] = json!(name);
             }
+            with_keys(&held)?;
             held.push(added);
             let count = held.len();
             let mut properties = Map::new();
             properties.insert("keyCredentials".to_owned(), Value::Array(held));
             step(Step::new(
                 report.field("certificates", count),
-                format!("add a certificate to {who}, which then holds {count}"),
+                format!(
+                    "add the certificate with the SHA-256 fingerprint {fingerprint} to {who}, which then holds {count}"
+                ),
                 write_needs("add a certificate"),
                 Request::Update(id, properties),
                 format!("add a certificate to application {id}"),
@@ -1805,6 +1927,7 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                     "application {id} has no certificate with the key id {key}; see them with 'entra app get {id}'"
                 )));
             }
+            with_keys(&kept)?;
             let who = label(&registration.display_name, &registration.app_id);
             let mut properties = Map::new();
             properties.insert("keyCredentials".to_owned(), Value::Array(kept));
@@ -2148,6 +2271,32 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                 wanted.push((found.id.clone(), "Role"));
                 names.push(found.value.clone());
             }
+            // Only what differs from the list as it is gets named as a
+            // change: for an add what is not declared yet, for a removal
+            // what is. The rest is reported apart.
+            let is_declared = |(permission, kind): &(String, &str)| {
+                registration
+                    .required_resource_access
+                    .iter()
+                    .filter(|entry| text(entry, "resourceAppId").eq_ignore_ascii_case(&api.app_id))
+                    .flat_map(|entry| entry["resourceAccess"].as_array().into_iter().flatten())
+                    .any(|access| {
+                        text(access, "id").eq_ignore_ascii_case(permission)
+                            && text(access, "type") == *kind
+                    })
+            };
+            let (changing, rest): (Vec<String>, Vec<String>) = {
+                let mut changing = Vec::new();
+                let mut rest = Vec::new();
+                for (entry, name) in wanted.iter().zip(&names) {
+                    if is_declared(entry) == add {
+                        rest.push(name.clone());
+                    } else {
+                        changing.push(name.clone());
+                    }
+                }
+                (changing, rest)
+            };
             let report = registration_report(
                 if add {
                     "app-add-permission"
@@ -2158,7 +2307,15 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             )
             .field("apiAppId", api.app_id.clone())
             .text("apiDisplayName", &api.display_name)
-            .field("permissions", names.clone());
+            .texts("permissions", changing.clone())
+            .texts(
+                if add {
+                    "alreadyDeclared"
+                } else {
+                    "notDeclared"
+                },
+                rest.clone(),
+            );
             let who = label(&registration.display_name, &registration.app_id);
             let api_name = sanitize(&api.display_name);
             let Some(list) = declared(
@@ -2181,7 +2338,17 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             };
             let mut properties = Map::new();
             properties.insert("requiredResourceAccess".to_owned(), Value::Array(list));
-            let listed = sanitize(&names.join(", "));
+            let listed = sanitize(&changing.join(", "));
+            let also = if rest.is_empty() {
+                String::new()
+            } else if add {
+                format!(" Already declared: {}.", sanitize(&rest.join(", ")))
+            } else {
+                format!(
+                    " Not declared, so not removed: {}.",
+                    sanitize(&rest.join(", "))
+                )
+            };
             step(
                 Step::new(
                     report,
@@ -2194,13 +2361,16 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                     Request::Update(id, properties),
                     format!("change the declared permissions of application {id}"),
                     "updated",
-                    format!("Changed the permissions {who} declares."),
+                    format!("Changed the permissions {who} declares.{also}"),
                 )
-                .note(if add {
-                    "Declaring a permission grants nothing; 'entra app grant' and 'entra app grant-role' give consent."
-                } else {
-                    "Consent already given stays; 'entra app revoke' and 'entra app revoke-role' take it away."
-                }),
+                .note(&format!(
+                    "{}{also}",
+                    if add {
+                        "Declaring a permission grants nothing; 'entra app grant' and 'entra app grant-role' give consent."
+                    } else {
+                        "Consent already given stays; 'entra app revoke' and 'entra app revoke-role' take it away."
+                    }
+                )),
             )
         }
         AppChange::Grant {
@@ -2276,8 +2446,8 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                 }
             };
             let report = report
-                .field("granted", missing.clone())
-                .field("scopes", scopes);
+                .texts("granted", missing.clone())
+                .texts("scopes", scopes);
             if missing.is_empty() {
                 return same(
                     report,
@@ -2323,15 +2493,32 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                 None => None,
             };
             let held = grant_of(graph, &client, &api, user.as_ref().map(|user| user.id)).await?;
-            let report = principal_report("app-revoke", &client)
+            let mut report = principal_report("app-revoke", &client)
                 .field("apiAppId", api.app_id.clone())
-                .text("apiDisplayName", &api.display_name);
+                .text("apiDisplayName", &api.display_name)
+                .field(
+                    "consentType",
+                    if user.is_some() {
+                        "Principal"
+                    } else {
+                        "AllPrincipals"
+                    },
+                );
+            if let Some(user) = &user {
+                report = report.field("principalId", user.id.to_string());
+            }
             let who = label(&client.display_name, &client.app_id);
             let api_name = sanitize(&api.display_name);
+            // Whose consent this is: the grant for everyone and the grant
+            // for one person are two objects, and only one is changed.
+            let whom = match &user {
+                Some(user) => format!("for {} alone", user.label()),
+                None => "for everyone in the tenant".to_owned(),
+            };
             let Some(grant) = held else {
                 return same(
                     report,
-                    format!("{who} holds no such delegated permission grant of {api_name}."),
+                    format!("{who} holds no delegated permission grant of {api_name} {whom}."),
                 );
             };
             let current: Vec<String> = grant.scope.split_whitespace().map(str::to_owned).collect();
@@ -2340,13 +2527,28 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                 .iter()
                 .cloned()
                 .partition(|name| !*all && !has(&wanted, name));
-            let report = report
-                .field("revoked", gone.clone())
-                .field("scopes", kept.clone());
+            // Named, and not in the grant: said, so that a mistyped name
+            // is not taken for a permission that was taken away.
+            let not_held: Vec<String> = wanted
+                .iter()
+                .filter(|name| !has(&current, name))
+                .cloned()
+                .collect();
+            let mut report = report
+                .texts("revoked", gone.clone())
+                .texts("scopes", kept.clone());
+            let missing = if not_held.is_empty() {
+                String::new()
+            } else {
+                report = report.field("notHeld", not_held.clone());
+                format!(" It does not hold {} {whom}.", listed(&not_held))
+            };
             if gone.is_empty() {
                 return same(
                     report,
-                    format!("{who} holds none of these delegated permissions of {api_name}."),
+                    format!(
+                        "{who} holds none of these delegated permissions of {api_name} {whom}."
+                    ),
                 );
             }
             if kept.is_empty() && graph.is_own_application(&client.app_id) {
@@ -2365,7 +2567,14 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             step(
                 Step::new(
                     report,
-                    format!("take these delegated permissions of {api_name} away from {who}: {listed}"),
+                    format!(
+                        "take these delegated permissions of {api_name}, held {whom}, away from {who}: {listed}{}",
+                        if kept.is_empty() {
+                            ", which removes the grant".to_owned()
+                        } else {
+                            format!(", leaving: {}", sanitize(&kept.join(" ")))
+                        }
+                    ),
                     grant_needs("take delegated permissions away"),
                     request,
                     format!(
@@ -2374,9 +2583,11 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                         sanitize(&client.id)
                     ),
                     "revoked",
-                    format!("{who} no longer holds: {listed}"),
+                    format!("{who} no longer holds, {whom}: {listed}.{missing}"),
                 )
-                .note("Tokens already issued keep these permissions until they expire, usually within an hour.")
+                .note(&format!(
+                    "Tokens already issued keep these permissions until they expire, usually within an hour.{missing}"
+                ))
                 .advice("See what it holds with 'entra app grants'. Running the same command again is safe"),
             )
         }
@@ -2413,7 +2624,8 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             )
             .field("apiAppId", api.app_id.clone())
             .text("apiDisplayName", &api.display_name)
-            .field("permission", permission.value.clone());
+            .text("permission", &permission.value)
+            .field("appRoleId", permission.id.clone());
             let who = label(&client.display_name, &client.app_id);
             let api_name = sanitize(&api.display_name);
             let name = sanitize(&permission.value);
@@ -2491,25 +2703,19 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             let application = need_principal(graph, check_app(app)?).await?;
             let id = object_id(&application.id)?;
             let target = resolve_target(graph, principal).await?;
-            let named = match role.as_deref().map(str::trim) {
+            // An application assigned to one of an API's roles holds an
+            // application permission. That is consent, which `grant-role`
+            // gives with the confirmation that fits it.
+            if !matches!(target.member_type, MemberType::User | MemberType::Group) {
+                return Err(EntraError::NotWritable {
+                    name: target.display_name.clone(),
+                    id: target.id.to_string(),
+                    reason: "'app assign' and 'unassign' take a person or a group; an application permission is given to an application with 'entra app grant-role' and taken away with 'revoke-role'",
+                });
+            }
+            let named = match role.as_deref() {
                 None => None,
-                Some(wanted) => Some(
-                    application
-                        .app_roles
-                        .iter()
-                        .find(|offered| {
-                            offered.value.eq_ignore_ascii_case(wanted)
-                                || offered.display_name.eq_ignore_ascii_case(wanted)
-                                || offered.id.eq_ignore_ascii_case(wanted)
-                        })
-                        .ok_or_else(|| {
-                            EntraError::message(format!(
-                                "the application {} defines no role named {:?}",
-                                sanitize(&application.app_id),
-                                sanitize(wanted)
-                            ))
-                        })?,
-                ),
+                Some(wanted) => Some(find_role(&application, wanted)?),
             };
             let held: Vec<Assigned> = graph
                 .read_list(
@@ -2537,9 +2743,27 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
             .text("principalDisplayName", &target.display_name)
             .field("userPrincipalName", target.user_principal_name.clone());
             if let Some(role) = named {
-                report = report.field("appRoleId", role.id.clone());
+                report = report
+                    .field("appRoleId", role.id.clone())
+                    .text("appRole", &role.value);
             }
             let who = label(&application.display_name, &application.app_id);
+            // What a held assignment gives, as the confirmation says it.
+            let role_of = |assigned: &Assigned| {
+                if assigned.app_role_id.eq_ignore_ascii_case(DEFAULT_ACCESS) {
+                    return "default access".to_owned();
+                }
+                match application
+                    .app_roles
+                    .iter()
+                    .find(|role| role.id.eq_ignore_ascii_case(&assigned.app_role_id))
+                {
+                    Some(role) if !role.value.is_empty() => {
+                        format!("the role {}", sanitize(&role.value))
+                    }
+                    _ => format!("the role {}", sanitize(&assigned.app_role_id)),
+                }
+            };
             let needs = assignment_needs(if assign {
                 "assign a principal to an application"
             } else {
@@ -2554,10 +2778,14 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                     );
                 }
                 let role_id = named.map_or(DEFAULT_ACCESS, |role| role.id.as_str());
+                let with = match named {
+                    Some(role) => format!("the role {}", sanitize(&role.value)),
+                    None => "default access".to_owned(),
+                };
                 step(
                     Step::new(
                         report,
-                        format!("assign {} to {who}", target.label()),
+                        format!("assign {} to {who} with {with}", target.label()),
                         needs,
                         Request::AddAssignment(
                             id,
@@ -2569,7 +2797,7 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                         ),
                         format!("assign {} to service principal {id}", target.id),
                         "assigned",
-                        format!("{} is now assigned to {who}.", target.label()),
+                        format!("{} is now assigned to {who} with {with}.", target.label()),
                     )
                     .advice(advice),
                 )
@@ -2587,15 +2815,20 @@ async fn plan(graph: &GraphClient, command: &AppChange, now: Timestamp) -> Resul
                         )))
                     }
                 };
+                let held_role = role_of(assigned);
+                report.set("appRoleId", assigned.app_role_id.clone());
                 step(
                     Step::new(
                         report,
-                        format!("remove {} from {who}", target.label()),
+                        format!(
+                            "remove {} from {who}, where it holds {held_role}",
+                            target.label()
+                        ),
                         needs,
                         Request::RemoveAssignment(id, assigned.id.clone()),
                         format!("remove {} from service principal {id}", target.id),
                         "unassigned",
-                        format!("{} is no longer assigned to {who}.", target.label()),
+                        format!("{} no longer holds {held_role} of {who}.", target.label()),
                     )
                     .advice(advice),
                 )
@@ -2630,6 +2863,21 @@ pub async fn run_app_change(
         &step.word,
         step.word_is,
     )?;
+    if !flags.yes {
+        // The question may have waited for minutes, and several of these
+        // requests send back a whole list as it was read. What is sent
+        // must be what was confirmed, so everything is read again, and a
+        // request that would now differ is not sent.
+        let unchanged = match plan(graph, command, now).await? {
+            Planned::Step(again) => again.request == step.request,
+            Planned::Unchanged(..) => false,
+        };
+        if !unchanged {
+            return Err(EntraError::message(
+                "the application changed while the question waited, so the request would no longer be the one you confirmed. Nothing was sent; run the command again",
+            ));
+        }
+    }
     let extra = match sent(send(graph, &step.request).await, step.needs)? {
         Sent::Done(answer) => match absorb(&step.request, &answer, &mut step.report) {
             Ok(extra) => extra,
@@ -2710,9 +2958,13 @@ pub struct AppDetail {
     pub certificates: Vec<KeyRow>,
     pub owners: Vec<OwnerRow>,
     pub permissions: Vec<DeclaredRow>,
+    /// The application permissions its enterprise application holds:
+    /// what `grant-role` gives and `revoke-role` takes away. Declaring a
+    /// permission, above, grants nothing.
+    pub application_permissions: Vec<DeclaredRow>,
 }
 
-const DETAIL_FIELDS: [&str; 11] = [
+const DETAIL_FIELDS: [&str; 12] = [
     "displayName",
     "appId",
     "id",
@@ -2724,6 +2976,7 @@ const DETAIL_FIELDS: [&str; 11] = [
     "certificates",
     "owners",
     "permissions",
+    "applicationPermissions",
 ];
 
 fn key_rows(credentials: &[Value], now: Timestamp) -> Vec<KeyRow> {
@@ -2743,6 +2996,17 @@ fn wrap_detail(detail: &AppDetail, id: &str) -> AppDetail {
         rows.iter()
             .map(|row| KeyRow {
                 display_name: wrap_text(&row.display_name, id),
+                ..row.clone()
+            })
+            .collect()
+    };
+    // The name of an API and of its permission are chosen by whoever
+    // publishes the API, which may be another organisation.
+    let declared = |rows: &[DeclaredRow]| {
+        rows.iter()
+            .map(|row| DeclaredRow {
+                api_display_name: wrap_text(&row.api_display_name, id),
+                name: wrap_text(&row.name, id),
                 ..row.clone()
             })
             .collect()
@@ -2767,14 +3031,8 @@ fn wrap_detail(detail: &AppDetail, id: &str) -> AppDetail {
                 ..row.clone()
             })
             .collect(),
-        permissions: detail
-            .permissions
-            .iter()
-            .map(|row| DeclaredRow {
-                api_display_name: wrap_text(&row.api_display_name, id),
-                ..row.clone()
-            })
-            .collect(),
+        permissions: declared(&detail.permissions),
+        application_permissions: declared(&detail.application_permissions),
         ..detail.clone()
     }
 }
@@ -2789,6 +3047,10 @@ async fn detail(graph: &GraphClient, key: Uuid, now: Timestamp) -> Result<AppDet
         (Some(registration), _) => Some(registration),
         (None, Some(principal)) => self::registration(graph, object_id(&principal.app_id)?).await?,
         (None, None) => return Err(no_application(key)),
+    };
+    let application_permissions = match &enterprise {
+        Some(principal) => held_application_permissions(graph, principal).await?,
+        None => Vec::new(),
     };
     let enterprise_row = enterprise.as_ref().map(|principal| EnterpriseRow {
         id: principal.id.clone(),
@@ -2809,6 +3071,7 @@ async fn detail(graph: &GraphClient, key: Uuid, now: Timestamp) -> Result<AppDet
             certificates: Vec::new(),
             owners: Vec::new(),
             permissions: Vec::new(),
+            application_permissions,
         });
     };
     let id = object_id(&registration.id)?;
@@ -2875,6 +3138,7 @@ async fn detail(graph: &GraphClient, key: Uuid, now: Timestamp) -> Result<AppDet
             })
             .collect(),
         permissions,
+        application_permissions,
         display_name: registration.display_name,
         app_id: registration.app_id,
         id: registration.id,
@@ -2882,6 +3146,56 @@ async fn detail(graph: &GraphClient, key: Uuid, now: Timestamp) -> Result<AppDet
         created_date_time: registration.created_date_time,
         enterprise_application: enterprise_row,
     })
+}
+
+/// The application permissions an enterprise application holds, with the
+/// name each API gives them. An API that can no longer be read keeps its
+/// row, with the ids alone.
+async fn held_application_permissions(
+    graph: &GraphClient,
+    principal: &Principal,
+) -> Result<Vec<DeclaredRow>> {
+    let id = object_id(&principal.id)?;
+    let held: Vec<Assigned> = graph
+        .read_list(
+            &["servicePrincipals", &id.to_string(), "appRoleAssignments"],
+            &[("$top", "999")],
+            None,
+            READ,
+        )
+        .await?;
+    let mut apis: Vec<(String, Principal)> = Vec::new();
+    let mut rows = Vec::new();
+    for assigned in &held {
+        let known = apis
+            .iter()
+            .position(|(resource, _)| resource.eq_ignore_ascii_case(&assigned.resource_id));
+        let api = match known {
+            Some(index) => &apis[index].1,
+            None => {
+                let api = match Uuid::parse_str(&assigned.resource_id) {
+                    Ok(resource) => principal_by_id(graph, resource).await?,
+                    Err(_) => None,
+                }
+                .unwrap_or_default();
+                apis.push((assigned.resource_id.clone(), api));
+                &apis[apis.len() - 1].1
+            }
+        };
+        rows.push(DeclaredRow {
+            api_app_id: api.app_id.clone(),
+            api_display_name: api.display_name.clone(),
+            kind: "application",
+            id: assigned.app_role_id.clone(),
+            name: api
+                .app_roles
+                .iter()
+                .find(|role| role.id.eq_ignore_ascii_case(&assigned.app_role_id))
+                .map(|role| role.value.clone())
+                .unwrap_or_default(),
+        });
+    }
+    Ok(rows)
 }
 
 fn yes_no(value: Option<bool>) -> &'static str {
@@ -2966,9 +3280,18 @@ fn write_detail(mut writer: impl Write, detail: &AppDetail) -> Result<()> {
             )?;
         }
     }
-    if !detail.permissions.is_empty() {
-        writeln!(writer, "Declared permissions:")?;
-        for row in &detail.permissions {
+    for (heading, rows) in [
+        ("Declared permissions:", &detail.permissions),
+        (
+            "Application permissions held:",
+            &detail.application_permissions,
+        ),
+    ] {
+        if rows.is_empty() {
+            continue;
+        }
+        writeln!(writer, "{heading}")?;
+        for row in rows {
             let api = sanitize(&row.api_display_name);
             let name = sanitize(&row.name);
             writeln!(
@@ -3239,6 +3562,17 @@ mod tests {
                 ]
             } ] })),
             )
+            .mount(server)
+            .await;
+    }
+
+    /// The application permissions the enterprise application holds.
+    async fn mount_held_roles(server: &MockServer, held: Value) {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1.0/servicePrincipals/{SP}/appRoleAssignments"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": held })))
             .mount(server)
             .await;
     }
@@ -4096,7 +4430,7 @@ mod tests {
         outcome.unwrap();
         assert_eq!(
             written,
-            format!("Alex Example <alex@example.test> (user {PERSON}) is no longer assigned to Payroll sync (application {APP}).\n")
+            format!("Alex Example <alex@example.test> (user {PERSON}) no longer holds the role Payroll.Admin of Payroll sync (application {APP}).\n")
         );
         assert_eq!(changes(&server).await.len(), 2);
     }
@@ -4295,6 +4629,7 @@ mod tests {
         assert!(error.to_string().contains("another organisation"));
 
         // It can still be shown, and already has its enterprise application.
+        mount_held_roles(&server, json!([])).await;
         let mut written = Vec::new();
         show(
             &mut written,
@@ -4370,6 +4705,20 @@ mod tests {
             } ] })))
             .mount(&server)
             .await;
+        mount_held_roles(
+            &server,
+            json!([{ "id": "as-_1", "principalId": SP, "resourceId": API_SP, "appRoleId": ROLE_ALL }]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/servicePrincipals/{API_SP}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": API_SP, "appId": GRAPH_APP_ID, "displayName": "Microsoft Graph",
+                "appRoles": [ { "id": ROLE_ALL, "value": "User.Read.All" } ],
+                "oauth2PermissionScopes": []
+            })))
+            .mount(&server)
+            .await;
         let shown = |format| {
             let server = &server;
             async move {
@@ -4415,6 +4764,17 @@ mod tests {
         let detail = &record["results"];
         assert_eq!(detail["certificates"][0]["daysLeft"], -1);
         assert_eq!(detail["permissions"][0]["name"], "User.Read");
+        assert_eq!(
+            detail["applicationPermissions"],
+            json!([{ "apiAppId": GRAPH_APP_ID, "apiDisplayName": "Microsoft Graph",
+                     "kind": "application", "id": ROLE_ALL, "name": "User.Read.All" }])
+        );
+        assert!(
+            table.contains(
+                "Application permissions held:\n  Microsoft Graph  application  User.Read.All\n"
+            ),
+            "{table}"
+        );
         assert_eq!(detail["enterpriseApplication"]["accountEnabled"], false);
         let plain = shown(OutputFormat::Plain).await;
         assert!(
@@ -4439,5 +4799,320 @@ mod tests {
                 "Old app\tregistration\t2026-12-29T08:00:00Z\t{APP}\t{OBJ}\nOld app\tenterprise application\t2026-12-29T08:00:00Z\t{APP}\t{SP}\n"
             )
         );
+    }
+
+    #[tokio::test]
+    async fn an_application_is_not_assigned_like_a_person_and_a_role_is_never_guessed() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/servicePrincipals/{SP}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": SP, "appId": APP, "displayName": "Payroll API",
+                "accountEnabled": true, "appRoleAssignmentRequired": false,
+                "appRoles": [
+                    { "id": ROLE_ALL, "value": "Payroll.Admin", "displayName": "Payroll" },
+                    { "id": SCOPE_SEND, "value": "Payroll.Read", "displayName": "Payroll" }
+                ],
+                "oauth2PermissionScopes": []
+            })))
+            .mount(&server)
+            .await;
+        // The principal named is another application.
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/directoryObjects/{API_SP}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "@odata.type": "#microsoft.graph.servicePrincipal", "id": API_SP,
+                "displayName": "Night job"
+            })))
+            .mount(&server)
+            .await;
+        mount_person(&server).await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1.0/servicePrincipals/{SP}/appRoleAssignedTo"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [] })))
+            .mount(&server)
+            .await;
+        let assign = |principal: &str, role: &str, dry_run: bool| AppChange::Assign {
+            app: SP.into(),
+            principal: principal.into(),
+            role: Some(role.into()),
+            flags: WriteFlags {
+                yes: !dry_run,
+                dry_run,
+            },
+        };
+        for command in [
+            assign(API_SP, "Payroll.Admin", false),
+            AppChange::Unassign {
+                app: SP.into(),
+                principal: API_SP.into(),
+                role: None,
+                flags: flags(true),
+            },
+        ] {
+            let (outcome, _) = run(&server, &command, OutputFormat::Json).await;
+            let error = outcome.unwrap_err();
+            assert_eq!(error.metadata().0, "NotWritable");
+            assert!(error.to_string().contains("grant-role"), "{error}");
+        }
+
+        // Two roles share the display name: neither is picked.
+        let (outcome, _) = run(
+            &server,
+            &assign(PERSON, "payroll", true),
+            OutputFormat::Json,
+        )
+        .await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(message.contains("more than one role"), "{message}");
+        // The value names one of them, and the plan says which.
+        let (outcome, written) = run(
+            &server,
+            &assign(PERSON, "payroll.read", true),
+            OutputFormat::Table,
+        )
+        .await;
+        outcome.unwrap();
+        assert!(written.contains("with the role Payroll.Read"), "{written}");
+        assert!(changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_was_confirmed_is_what_is_sent_or_nothing_is() {
+        // The registration gains a redirect address while the question waits.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/applications/{OBJ}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(registration_json()))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let mut later = registration_json();
+        later["web"]["redirectUris"] = json!([
+            "https://old.example.test/cb",
+            "https://keep.example.test/cb",
+            "https://someone-else.example.test/cb"
+        ]);
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/applications/{OBJ}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(later))
+            .mount(&server)
+            .await;
+        let update = AppChange::Update {
+            app: OBJ.into(),
+            name: None,
+            add_redirect_uri: vec!["https://new.example.test/cb".into()],
+            remove_redirect_uri: Vec::new(),
+            platform: Platform::Web,
+            flags: flags(false),
+        };
+        let mut typed = Typed(vec!["yes"], Vec::new());
+        let (outcome, _) = run_as(
+            &graph_for(&server),
+            &update,
+            &mut typed,
+            OutputFormat::Table,
+        )
+        .await;
+        let message = outcome.unwrap_err().to_string();
+        assert!(
+            message.contains("changed while the question waited"),
+            "{message}"
+        );
+        assert!(
+            typed.1[0].contains("add \"https://new.example.test/cb\""),
+            "{}",
+            typed.1[0]
+        );
+        assert!(changes(&server).await.is_empty());
+
+        // Nothing moved: the one request goes out.
+        let server = MockServer::start().await;
+        mount_registration(&server).await;
+        Mock::given(method("PATCH"))
+            .and(path(format!("/v1.0/applications/{OBJ}")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut typed = Typed(vec!["yes"], Vec::new());
+        let (outcome, _) = run_as(
+            &graph_for(&server),
+            &update,
+            &mut typed,
+            OutputFormat::Table,
+        )
+        .await;
+        outcome.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_update_names_each_address_and_says_which_was_not_there() {
+        let server = MockServer::start().await;
+        mount_registration(&server).await;
+        let update = AppChange::Update {
+            app: OBJ.into(),
+            name: None,
+            add_redirect_uri: vec!["https://new.example.test/cb".into()],
+            remove_redirect_uri: vec![
+                "https://old.example.test/cb".into(),
+                "https://typo.example.test/cb".into(),
+            ],
+            platform: Platform::Web,
+            flags: WriteFlags {
+                yes: false,
+                dry_run: true,
+            },
+        };
+        let (outcome, written) = run(&server, &update, OutputFormat::Table).await;
+        outcome.unwrap();
+        assert!(
+            written.contains(
+                "add \"https://new.example.test/cb\" and remove \"https://old.example.test/cb\" as redirect address(es) of the web platform"
+            ),
+            "{written}"
+        );
+        let (outcome, written) = run(&server, &update, OutputFormat::Json).await;
+        outcome.unwrap();
+        let report = serde_json::from_str::<Value>(&written).unwrap()["results"].clone();
+        assert_eq!(report["notFound"], json!(["https://typo.example.test/cb"]));
+        assert_eq!(report["added"], json!(["https://new.example.test/cb"]));
+        assert_eq!(report["removed"], json!(["https://old.example.test/cb"]));
+        assert_eq!(
+            report["redirectUris"],
+            json!([
+                "https://keep.example.test/cb",
+                "https://new.example.test/cb"
+            ])
+        );
+
+        // Only a mistyped address: nothing to send, and it says why.
+        let nothing = AppChange::Update {
+            app: OBJ.into(),
+            name: None,
+            add_redirect_uri: Vec::new(),
+            remove_redirect_uri: vec!["https://typo.example.test/cb".into()],
+            platform: Platform::Web,
+            flags: flags(true),
+        };
+        let (outcome, written) = run(&server, &nothing, OutputFormat::Table).await;
+        outcome.unwrap();
+        assert!(
+            written.contains("It has no web redirect address \"https://typo.example.test/cb\""),
+            "{written}"
+        );
+        assert!(changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_revoke_says_whose_consent_it_is_and_which_names_were_not_held() {
+        let server = MockServer::start().await;
+        mount_principal(&server, true).await;
+        mount_api(&server).await;
+        mount_grants(&server, Some("User.Read Mail.Send")).await;
+        let revoke = AppChange::Revoke {
+            app: SP.into(),
+            api: None,
+            scope: vec!["Mail.Send".into(), "Mail.Sned".into()],
+            all: false,
+            user: None,
+            flags: WriteFlags {
+                yes: false,
+                dry_run: true,
+            },
+        };
+        let (outcome, written) = run(&server, &revoke, OutputFormat::Table).await;
+        outcome.unwrap();
+        assert!(
+            written.contains("held for everyone in the tenant"),
+            "{written}"
+        );
+        assert!(
+            written.contains("Mail.Send, leaving: User.Read"),
+            "{written}"
+        );
+        let (outcome, written) = run(&server, &revoke, OutputFormat::Json).await;
+        outcome.unwrap();
+        let report = serde_json::from_str::<Value>(&written).unwrap()["results"].clone();
+        assert_eq!(report["consentType"], "AllPrincipals");
+        assert_eq!(report["revoked"], json!(["Mail.Send"]));
+        assert_eq!(report["notHeld"], json!(["Mail.Sned"]));
+        assert!(changes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_permissions_that_change_are_named_as_a_change() {
+        let server = MockServer::start().await;
+        mount_registration(&server).await;
+        mount_api(&server).await;
+        // User.Read is declared already; Mail.Send is not.
+        let add = AppChange::AddPermission {
+            app: OBJ.into(),
+            api: None,
+            scope: vec!["User.Read".into(), "Mail.Send".into()],
+            role: Vec::new(),
+            flags: WriteFlags {
+                yes: false,
+                dry_run: true,
+            },
+        };
+        let (outcome, written) = run(&server, &add, OutputFormat::Json).await;
+        outcome.unwrap();
+        let report = serde_json::from_str::<Value>(&written).unwrap()["results"].clone();
+        assert_eq!(report["permissions"], json!(["Mail.Send"]));
+        assert_eq!(report["alreadyDeclared"], json!(["User.Read"]));
+        let (outcome, written) = run(&server, &add, OutputFormat::Table).await;
+        outcome.unwrap();
+        assert!(
+            written.contains("these permissions of Microsoft Graph: Mail.Send."),
+            "{written}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_certificate_shows_its_fingerprint_and_a_held_one_without_its_key_stops_the_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = pem(
+            directory.path(),
+            "cert.pem",
+            &format!("-----BEGIN CERTIFICATE-----\n{CERTIFICATE}\n-----END CERTIFICATE-----\n"),
+        );
+        let add = |dry_run: bool| AppChange::AddCertificate {
+            app: OBJ.into(),
+            file: file.clone(),
+            name: None,
+            flags: WriteFlags {
+                yes: !dry_run,
+                dry_run,
+            },
+        };
+        for (key, refused) in [(json!("MAoCAQQCAQUCAQY="), false), (Value::Null, true)] {
+            let server = MockServer::start().await;
+            mount_registration(&server).await;
+            Mock::given(method("GET"))
+                .and(path(format!("/v1.0/applications/{OBJ}")))
+                .and(query_param("$select", "keyCredentials"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({ "keyCredentials": [ {
+                    "keyId": OTHER_KEY, "type": "AsymmetricX509Cert", "usage": "Verify", "key": key
+                } ] }),
+                ))
+                .mount(&server)
+                .await;
+            let (outcome, written) = run(&server, &add(!refused), OutputFormat::Table).await;
+            if refused {
+                let message = outcome.unwrap_err().to_string();
+                assert!(message.contains("without its public key"), "{message}");
+            } else {
+                outcome.unwrap();
+                assert!(
+                    written.contains("the SHA-256 fingerprint 7892180A23BD9C77173B918F771E45AF0A5A1FCDA536B233DE77E110E8C2B726"),
+                    "{written}"
+                );
+            }
+            assert!(changes(&server).await.is_empty());
+        }
     }
 }

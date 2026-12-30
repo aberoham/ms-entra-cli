@@ -1238,8 +1238,11 @@ principal's object id.
 `get` shows one application in full, named by its application (client) id
 or an object id: the registration's redirect addresses, secrets and
 certificates with their key ids and days left, owners and declared
-permissions, and whether it has an enterprise application in this tenant,
-is enabled and requires assignment. An application registered in another
+permissions, the application permissions its enterprise application holds
+(`applicationPermissions`, what `grant-role` gave it), and whether it has
+an enterprise application in this tenant, is enabled and requires
+assignment. Declaring a permission grants nothing, so the two lists can
+differ. An application registered in another
 organisation shows its enterprise application only. `deleted` lists the
 registrations and enterprise applications deleted within the last 30 days,
 each with the object id `app restore` takes.
@@ -1293,7 +1296,11 @@ application registered in another organisation.
   client the redirect addresses are for and defaults to `web`.
 - `update` sends only what differs. Microsoft Graph replaces a platform's
   whole list of redirect addresses, so the command reads the list and sends
-  it back with the additions and removals.
+  it back with the additions and removals. The confirmation names each
+  address added and removed, and the report lists them as `added` and
+  `removed`. An address to remove that the platform does not hold is
+  reported as `notFound` and said in the sentence, so a mistyped address is
+  not taken for one that was removed.
 - `add-secret` asks Microsoft Graph for a new client secret, valid for
   `--days` (180 unless given, at most 730), and writes it to standard
   output once, as `secretText` in JSON. It never appears in `--verbose`, an
@@ -1303,8 +1310,12 @@ application registered in another organisation.
 - `add-certificate` takes a PEM file that holds the certificate only. A
   file with a private key in it is refused before sign-in, so the key never
   leaves the computer. The certificates already held are read and sent back
-  with the new one, because Graph replaces the whole list. Sending the same
-  certificate again reports `unchanged`.
+  with the new one, because Graph replaces the whole list; if Graph returns
+  one of them without its public key, nothing is sent. The confirmation and
+  the report give the new certificate's SHA-256 fingerprint
+  (`sha256Fingerprint`), which `openssl x509 -noout -fingerprint -sha256`
+  prints with colons. Sending the same certificate again reports
+  `unchanged`.
 - `add-permission` and `remove-permission` change the permissions the
   registration declares: `--scope` names a delegated permission and `--role`
   an application permission of `--api`, which is Microsoft Graph unless an
@@ -1353,16 +1364,30 @@ the tenant; `create-principal` makes one.
   to consent afterwards. The scopes are added to the ones already held, and
   a name the API does not offer is refused before anything is sent. The
   command asks for the application (client) id.
-- `revoke` takes scopes away, or the whole grant with `--all`. It refuses
+- `revoke` takes scopes away, or the whole grant with `--all`. Consent for
+  everyone and consent for one person are two grants: without `--user` the
+  one for everyone is changed, with it that person's, and the confirmation
+  says which, what goes and what stays. A scope named that the grant does
+  not hold is reported as `notHeld`. It refuses
   to take the last scope from the application `entra` is signed in through.
   Tokens already issued keep a revoked scope until they expire.
 - `grant-role` gives one application permission, which the application
   uses as itself with no person signed in, and asks for the application
   (client) id. `revoke-role` takes it away.
-- `assign` assigns a person, group or service principal to the enterprise
+- `assign` assigns a person or a group to the enterprise
   application, with one of the application's own roles when `--role` names
-  it. `unassign` removes the assignment; when the principal holds several
-  roles, `--role` says which.
+  it, and with default access otherwise. `unassign` removes the assignment;
+  when the principal holds several roles, `--role` says which. The
+  confirmation names the role given or taken away. `--role` takes the
+  role's id or value, or a display name that only one role has. Both refuse
+  an application as the principal, with `NotWritable`: assigning an
+  application to an API's role gives it an application permission, which is
+  what `grant-role` does and asks the application (client) id for.
+
+Without `--yes`, each `app` command that changes something reads everything
+again after the question is answered, and sends nothing if the request
+would no longer be the one that was confirmed: several of them send a
+whole list back as it was read, and the question may have waited.
 
 Each sends nothing and reports `unchanged` when the tenant already is as
 asked.

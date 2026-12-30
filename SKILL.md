@@ -244,7 +244,8 @@ entra app assignments <app-id>        Who is assigned to an enterprise app
 entra app get <app-id>                One application in full: redirect
                                       addresses, secrets and certificates
                                       (never their values), owners, declared
-                                      permissions, enterprise application
+                                      permissions, application permissions
+                                      held, enterprise application
 entra app deleted                     Deleted registrations and enterprise
                                       applications, with the id to restore
 entra app create|update|delete|restore|add-secret|remove-secret|

@@ -141,7 +141,9 @@ and declared permissions"
     #[arg(
         long,
         help = "Add DelegatedPermissionGrant.ReadWrite.All and AppRoleAssignment.ReadWrite.All, \
-so 'app grant', 'revoke', 'assign' and 'unassign' can grant consent and assign people"
+so 'app grant', 'revoke', 'grant-role', 'revoke-role', 'assign' and 'unassign' can grant \
+consent, give an application a permission of its own, and assign people. With these an \
+account can give any application any permission"
     )]
     apps_consent: bool,
     #[arg(

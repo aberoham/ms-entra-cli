@@ -511,6 +511,26 @@ Preserve these rules:
   `requiredResourceAccess` or a platform's `redirectUris`, so those
   commands read the list and send it back changed. Certificates are read
   with `$select=keyCredentials` alone, the read that returns their keys.
+  A held certificate that comes back without its key stops the command
+  (`with_keys`). Because the confirmation can wait, `run_app_change` plans
+  again after an interactive confirmation and sends only when the
+  `Request` equals the one confirmed; the window left is the one between
+  that second read and the request. `--yes` has no such wait and plans
+  once.
+- `app assign` and `unassign` take a person or a group and refuse an
+  application: an application assigned to an API's role holds an
+  application permission, which only `grant-role` gives, with its own
+  confirmation. A role is found by id, then value, then a display name
+  only one role has (`find_role`).
+- The redirect addresses an application holds and the names of an API's
+  permissions are text someone else chose, possibly another organisation.
+  A report adds them with `ChangeReport::texts`, which `--wrap-untrusted`
+  marks one by one, and `app get` marks them too.
+- A confirmation and a `--dry-run` name what changes, not only how much:
+  each redirect address, the role, whose consent, the certificate's
+  SHA-256 fingerprint, and only the permissions that differ. What was
+  asked for and is not there is reported (`notFound`, `notHeld`,
+  `notDeclared`).
 - Restoring a deleted registration leaves its enterprise application
   deleted, as a live tenant showed. `app restore` takes either object id
   and names the other, and `app deleted` lists both.

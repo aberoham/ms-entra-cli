@@ -186,6 +186,23 @@ impl ChangeReport {
         self
     }
 
+    /// Adds a list of texts that someone in the directory chose, such as
+    /// the redirect addresses of an application or the names of an API's
+    /// permissions. `--wrap-untrusted` marks each one.
+    pub fn texts(
+        mut self,
+        name: &'static str,
+        values: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let values: Vec<Value> = values
+            .into_iter()
+            .map(|value| Value::from(value.into()))
+            .collect();
+        self.fields.push((name, Value::Array(values)));
+        self.untrusted.push(name);
+        self
+    }
+
     /// Sets a field, adding it when the report has none of that name.
     pub fn set(&mut self, name: &'static str, value: impl Into<Value>) {
         let value = value.into();
@@ -197,11 +214,18 @@ impl ChangeReport {
 
     pub fn wrap_untrusted(&self, id: &str) -> Self {
         let mut out = self.clone();
+        let mark = |value: &mut Value| {
+            if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+                *value = Value::from(format!("[UNTRUSTED:{id}]{text}[/UNTRUSTED:{id}]"));
+            }
+        };
         for (name, value) in &mut out.fields {
-            if let (true, Some(text)) = (self.untrusted.contains(name), value.as_str()) {
-                if !text.is_empty() {
-                    *value = Value::from(format!("[UNTRUSTED:{id}]{text}[/UNTRUSTED:{id}]"));
-                }
+            if !self.untrusted.contains(name) {
+                continue;
+            }
+            match value {
+                Value::Array(items) => items.iter_mut().for_each(mark),
+                other => mark(other),
             }
         }
         out
@@ -373,6 +397,22 @@ mod tests {
             sent(WriteOutcome::Done(Value::Null), needs),
             Ok(Sent::Done(Value::Null))
         ));
+    }
+
+    #[test]
+    fn a_list_of_directory_texts_is_marked_one_by_one() {
+        let report = ChangeReport::new("app-update")
+            .field("changed", vec!["web"])
+            .texts("redirectUris", ["https://one.example.test/cb", ""]);
+        let wrapped = serde_json::to_value(report.wrap_untrusted("m1")).unwrap();
+        assert_eq!(
+            wrapped["redirectUris"],
+            json!([
+                "[UNTRUSTED:m1]https://one.example.test/cb[/UNTRUSTED:m1]",
+                ""
+            ])
+        );
+        assert_eq!(wrapped["changed"], json!(["web"]));
     }
 
     #[test]
