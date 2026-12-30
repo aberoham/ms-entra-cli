@@ -46,6 +46,13 @@ pub const SCOPE_ROLE_READ_WRITE_DIRECTORY: &str = "RoleManagement.ReadWrite.Dire
 pub const SCOPE_APPLICATION_READ_ALL: &str = "Application.Read.All";
 pub const SCOPE_DELEGATED_GRANT_READ_ALL: &str = "DelegatedPermissionGrant.Read.All";
 pub const SCOPE_DEVICE_READ_ALL: &str = "Device.Read.All";
+pub const SCOPE_APPLICATION_READ_WRITE_ALL: &str = "Application.ReadWrite.All";
+/// What `--apps-consent` adds: the permissions that grant consent and
+/// assign people and applications to an application.
+pub const SCOPES_APPS_CONSENT: &[&str] = &[
+    "DelegatedPermissionGrant.ReadWrite.All",
+    "AppRoleAssignment.ReadWrite.All",
+];
 pub const SCOPE_USER_LIFECYCLE_READ_ALL: &str = "User-LifeCycleInfo.Read.All";
 pub const SCOPE_LICENSE_ASSIGNMENT_READ_ALL: &str = "LicenseAssignment.Read.All";
 pub const SCOPE_REPORTS_READ_ALL: &str = "Reports.Read.All";
@@ -159,6 +166,8 @@ pub struct ScopeFlags {
     pub roles: bool,
     pub roles_write: bool,
     pub apps: bool,
+    pub apps_write: bool,
+    pub apps_consent: bool,
     pub devices: bool,
 }
 
@@ -179,6 +188,8 @@ impl ScopeFlags {
             || self.roles
             || self.roles_write
             || self.apps
+            || self.apps_write
+            || self.apps_consent
             || self.devices
     }
 }
@@ -244,7 +255,7 @@ pub fn requested_scopes(flags: ScopeFlags, extras: &[String]) -> Vec<String> {
     }
     // The sets below are each asked for by one flag only. The ones that can
     // change the directory are `groups_write`, above, `users_write`,
-    // `sign_in_methods_write` and `roles_write`.
+    // `sign_in_methods_write`, `roles_write`, `apps_write` and `apps_consent`.
     if flags.users_write {
         base.push(SCOPE_USER_READ_ALL.to_owned());
         base.extend(SCOPES_USERS_WRITE.iter().map(|scope| (*scope).to_owned()));
@@ -261,10 +272,16 @@ pub fn requested_scopes(flags: ScopeFlags, extras: &[String]) -> Vec<String> {
     if flags.roles_write {
         base.push(SCOPE_ROLE_READ_WRITE_DIRECTORY.to_owned());
     }
-    if flags.apps {
+    if flags.apps || flags.apps_write || flags.apps_consent {
         base.extend(
             [SCOPE_APPLICATION_READ_ALL, SCOPE_DELEGATED_GRANT_READ_ALL].map(str::to_owned),
         );
+    }
+    if flags.apps_write {
+        base.push(SCOPE_APPLICATION_READ_WRITE_ALL.to_owned());
+    }
+    if flags.apps_consent {
+        base.extend(SCOPES_APPS_CONSENT.iter().map(|scope| (*scope).to_owned()));
     }
     if flags.devices {
         base.push(SCOPE_DEVICE_READ_ALL.to_owned());
@@ -2007,6 +2024,8 @@ mod tests {
             ]
         );
         let every_other = ScopeFlags {
+            apps_write: true,
+            apps_consent: true,
             directory: true,
             lifecycle: true,
             groups: true,
@@ -2042,6 +2061,9 @@ mod tests {
             "UserAuthenticationMethod.ReadWrite.All",
             "RoleManagement.ReadWrite.Directory",
             "Group.ReadWrite.All",
+            "Application.ReadWrite.All",
+            "DelegatedPermissionGrant.ReadWrite.All",
+            "AppRoleAssignment.ReadWrite.All",
         ];
         let reads = ScopeFlags {
             directory: true,
@@ -2091,6 +2113,20 @@ mod tests {
                 ..ScopeFlags::default()
             }),
             ["RoleManagement.ReadWrite.Directory"]
+        );
+        assert_eq!(
+            one(ScopeFlags {
+                apps_write: true,
+                ..ScopeFlags::default()
+            }),
+            ["Application.ReadWrite.All"]
+        );
+        assert_eq!(
+            one(ScopeFlags {
+                apps_consent: true,
+                ..ScopeFlags::default()
+            }),
+            SCOPES_APPS_CONSENT
         );
     }
 

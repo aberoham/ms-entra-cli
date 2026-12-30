@@ -37,7 +37,8 @@ set -f
 #                    Domain-InternalFederation.Read.All and Policy.Read.All.
 #                    Name others to add them to a registration, such as
 #                    Application.Read.All or the permissions that let
-#                    entra change the directory; see docs/auth.md)
+#                    entra change the directory, applications included;
+#                    see docs/auth.md)
 #   GROUP_OBJECT_ID  group object ID to assign
 #   ASSIGN_USERS     space-separated user UPNs (or object IDs) to assign
 #   ALLOW_ALL_TENANT_USERS=1 to intentionally allow any tenant user to sign in

@@ -315,6 +315,9 @@ pub struct GraphClient {
     /// The scopes the access token was granted, as the token response
     /// reported them; empty when it did not.
     granted: String,
+    /// The application (client) id the sign-in was made through; empty
+    /// when the caller did not say.
+    client_id: String,
 }
 
 /// What became of the one request that creates an audit query. It is sent
@@ -607,6 +610,7 @@ impl GraphClient {
             verbose,
             progress: None,
             granted: String::new(),
+            client_id: String::new(),
         })
     }
 
@@ -617,6 +621,18 @@ impl GraphClient {
     pub fn with_granted_scopes(mut self, granted: &str) -> Self {
         self.granted = granted.to_owned();
         self
+    }
+
+    /// Records the application the sign-in was made through, so that a
+    /// command can refuse to delete or disable it.
+    pub fn with_client_id(mut self, client_id: &str) -> Self {
+        self.client_id = client_id.to_owned();
+        self
+    }
+
+    /// Whether `app_id` is the application this client is signed in through.
+    pub fn is_own_application(&self, app_id: &str) -> bool {
+        !self.client_id.is_empty() && self.client_id.eq_ignore_ascii_case(app_id.trim())
     }
 
     /// Rewords a refusal for this sign-in: see
@@ -1835,6 +1851,165 @@ impl GraphClient {
         let route = ["groups", &group_id.to_string()];
         let body = Value::Object(properties.clone());
         self.change(Verb::Patch, &route, Some(Ok(body))).await
+    }
+
+    /// Creates an app registration from a checked body: `POST /applications`.
+    pub async fn create_application(&self, body: &Value) -> WriteOutcome {
+        self.change(Verb::Post, &["applications"], Some(Ok(body.clone())))
+            .await
+    }
+
+    /// Changes the given properties of an app registration:
+    /// `PATCH /applications/{id}`, by the registration's object id.
+    pub async fn update_application(
+        &self,
+        application_id: Uuid,
+        properties: &serde_json::Map<String, Value>,
+    ) -> WriteOutcome {
+        let route = ["applications", &application_id.to_string()];
+        let body = Value::Object(properties.clone());
+        self.change(Verb::Patch, &route, Some(Ok(body))).await
+    }
+
+    /// Adds a client secret to an app registration and returns it:
+    /// `POST /applications/{id}/addPassword`.
+    pub async fn add_application_secret(&self, application_id: Uuid, body: &Value) -> WriteOutcome {
+        let route = ["applications", &application_id.to_string(), "addPassword"];
+        self.change(Verb::Post, &route, Some(Ok(body.clone())))
+            .await
+    }
+
+    /// Removes one client secret: `POST /applications/{id}/removePassword`.
+    pub async fn remove_application_secret(
+        &self,
+        application_id: Uuid,
+        key_id: Uuid,
+    ) -> WriteOutcome {
+        let route = [
+            "applications",
+            &application_id.to_string(),
+            "removePassword",
+        ];
+        let body = serde_json::json!({ "keyId": key_id.to_string() });
+        self.change(Verb::Post, &route, Some(Ok(body))).await
+    }
+
+    /// Adds an owner to an app registration:
+    /// `POST /applications/{id}/owners/$ref`.
+    pub async fn add_application_owner(
+        &self,
+        application_id: Uuid,
+        owner_id: Uuid,
+    ) -> WriteOutcome {
+        let route = [
+            "applications",
+            &application_id.to_string(),
+            "owners",
+            "$ref",
+        ];
+        let body = self.named("directoryObjects", owner_id);
+        self.change(Verb::Post, &route, Some(body)).await
+    }
+
+    /// Removes an owner from an app registration:
+    /// `DELETE /applications/{id}/owners/{owner}/$ref`.
+    pub async fn remove_application_owner(
+        &self,
+        application_id: Uuid,
+        owner_id: Uuid,
+    ) -> WriteOutcome {
+        let (application, owner) = (application_id.to_string(), owner_id.to_string());
+        let route = ["applications", &application, "owners", &owner, "$ref"];
+        self.change(Verb::Delete, &route, None).await
+    }
+
+    /// Deletes an app registration: `DELETE /applications/{id}`. Microsoft
+    /// Entra keeps it for 30 days.
+    pub async fn delete_application(&self, application_id: Uuid) -> WriteOutcome {
+        let route = ["applications", &application_id.to_string()];
+        self.change(Verb::Delete, &route, None).await
+    }
+
+    /// Creates the enterprise application of an app registration from a
+    /// checked body: `POST /servicePrincipals`.
+    pub async fn create_service_principal(&self, body: &Value) -> WriteOutcome {
+        self.change(Verb::Post, &["servicePrincipals"], Some(Ok(body.clone())))
+            .await
+    }
+
+    /// Changes the given properties of an enterprise application:
+    /// `PATCH /servicePrincipals/{id}`.
+    pub async fn update_service_principal(
+        &self,
+        principal_id: Uuid,
+        properties: &serde_json::Map<String, Value>,
+    ) -> WriteOutcome {
+        let route = ["servicePrincipals", &principal_id.to_string()];
+        let body = Value::Object(properties.clone());
+        self.change(Verb::Patch, &route, Some(Ok(body))).await
+    }
+
+    /// Assigns a principal to an application, or grants an application
+    /// permission, from a checked body:
+    /// `POST /servicePrincipals/{resource}/appRoleAssignedTo`.
+    pub async fn add_app_role_assignment(&self, resource_id: Uuid, body: &Value) -> WriteOutcome {
+        let route = [
+            "servicePrincipals",
+            &resource_id.to_string(),
+            "appRoleAssignedTo",
+        ];
+        self.change(Verb::Post, &route, Some(Ok(body.clone())))
+            .await
+    }
+
+    /// Removes one assignment by the id Graph gave it:
+    /// `DELETE /servicePrincipals/{resource}/appRoleAssignedTo/{id}`.
+    pub async fn remove_app_role_assignment(
+        &self,
+        resource_id: Uuid,
+        assignment_id: &str,
+    ) -> WriteOutcome {
+        let id = match opaque_id(assignment_id) {
+            Ok(id) => id,
+            Err(error) => return WriteOutcome::NotSent(error),
+        };
+        let resource = resource_id.to_string();
+        let route = ["servicePrincipals", &resource, "appRoleAssignedTo", id];
+        self.change(Verb::Delete, &route, None).await
+    }
+
+    /// Grants delegated permissions from a checked body:
+    /// `POST /oauth2PermissionGrants`.
+    pub async fn create_permission_grant(&self, body: &Value) -> WriteOutcome {
+        self.change(
+            Verb::Post,
+            &["oauth2PermissionGrants"],
+            Some(Ok(body.clone())),
+        )
+        .await
+    }
+
+    /// Replaces the scopes of a delegated permission grant:
+    /// `PATCH /oauth2PermissionGrants/{id}`.
+    pub async fn update_permission_grant(&self, grant_id: &str, body: &Value) -> WriteOutcome {
+        let id = match opaque_id(grant_id) {
+            Ok(id) => id,
+            Err(error) => return WriteOutcome::NotSent(error),
+        };
+        let route = ["oauth2PermissionGrants", id];
+        self.change(Verb::Patch, &route, Some(Ok(body.clone())))
+            .await
+    }
+
+    /// Deletes a delegated permission grant:
+    /// `DELETE /oauth2PermissionGrants/{id}`.
+    pub async fn delete_permission_grant(&self, grant_id: &str) -> WriteOutcome {
+        let id = match opaque_id(grant_id) {
+            Ok(id) => id,
+            Err(error) => return WriteOutcome::NotSent(error),
+        };
+        self.change(Verb::Delete, &["oauth2PermissionGrants", id], None)
+            .await
     }
 
     /// Reads every object of a collection, following its pages. `route` is

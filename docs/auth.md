@@ -72,7 +72,7 @@ requested only by their own flags, and the script leaves them out unless
 |---|---|---|---|---|
 | `RoleManagement.Read.Directory` | Yes | `--roles` | `entra role list`, `entra role assignments`; `entra mfa coverage` for policies that target roles | Read directory roles and who holds them |
 | `UserAuthenticationMethod.Read.All` | Yes | `--sign-in-methods` | `entra mfa methods` | Read every user's registered sign-in methods, including phone numbers |
-| `Application.Read.All` | Yes | `--apps` | `entra app list`, `credentials`, `assignments` | Read app registrations and enterprise applications; never a secret's value |
+| `Application.Read.All` | Yes | `--apps` | `entra app list`, `get`, `credentials`, `assignments`, `deleted` | Read app registrations and enterprise applications; never a secret's value |
 | `DelegatedPermissionGrant.Read.All` | Yes | `--apps` | `entra app grants` | Read which delegated permissions were consented to |
 | `Device.Read.All` | Yes | `--devices` | `entra device list` | Read the devices in the directory |
 
@@ -111,7 +111,7 @@ and the commands that change the directory each send one `POST`, `PATCH`,
 
 ### Permissions that change the directory
 
-Four sign-in flags ask for permissions that can change the directory. No
+Six sign-in flags ask for permissions that can change the directory. No
 other flag requests any of them, and nothing grants them by default.
 
 | Flag | Delegated permissions | Commands | The account also needs |
@@ -120,12 +120,22 @@ other flag requests any of them, and nothing grants them by default.
 | `--users-write` | `User.ReadWrite.All`, `User.EnableDisableAccount.All`, `User.RevokeSessions.All`, `User-PasswordProfile.ReadWrite.All`, `LicenseAssignment.ReadWrite.All`, `User.Invite.All` | `entra user create`, `update`, `disable`, `enable`, `delete`, `restore`, `invite`, `reset-password`, `revoke-sessions`, `set-manager`, `remove-manager`, `add-licence`, `remove-licence` | A role such as User Administrator; License Administrator for licences; for an administrator's account, Privileged Authentication Administrator or Global Administrator |
 | `--roles-write` | `RoleManagement.ReadWrite.Directory` | `entra role assign`, `remove` | Privileged Role Administrator or Global Administrator |
 | `--sign-in-methods-write` | `UserAuthenticationMethod.ReadWrite.All` | `entra mfa remove-method` | A role such as Authentication Administrator; Privileged Authentication Administrator for an administrator's methods |
+| `--apps-write` | `Application.ReadWrite.All` | `entra app create`, `update`, `add-secret`, `remove-secret`, `add-certificate`, `remove-certificate`, `add-owner`, `remove-owner`, `delete`, `restore`, `create-principal`, `enable`, `disable`, `require-assignment`, `add-permission`, `remove-permission` | To own the application, or a role such as Application Administrator or Cloud Application Administrator |
+| `--apps-consent` | `DelegatedPermissionGrant.ReadWrite.All`, `AppRoleAssignment.ReadWrite.All` | `entra app grant`, `revoke`, `grant-role`, `revoke-role`, `assign`, `unassign` | A role such as Cloud Application Administrator; Privileged Role Administrator to grant an application permission of Microsoft Graph |
+
+`--apps-write` and `--apps-consent` also ask for the two read permissions
+of `--apps`.
 
 These permissions are broad. `Group.ReadWrite.All` also lets the signed-in
 person read and write the content of Microsoft 365 groups they can reach,
 `User.ReadWrite.All` covers every property of every user, and
 `RoleManagement.ReadWrite.Directory` can make anyone a Global Administrator.
-Add only the ones you will use:
+`Application.ReadWrite.All` can add a secret to any application, and with
+it act as that application with whatever the application was granted.
+`AppRoleAssignment.ReadWrite.All` and
+`DelegatedPermissionGrant.ReadWrite.All` can grant any application any
+permission, which is why they have a flag of their own, apart from
+`--apps-write`. Add only the ones you will use:
 
 - The setup script leaves them out. Add one set to an existing registration
   by naming it in `SCOPES`, for example
@@ -733,8 +743,8 @@ entra auth refresh --directory
 
 `auth refresh` accepts every scope flag of `auth login` (`--directory`,
 `--lifecycle`, `--groups`, `--licences`, `--reports`, `--domains`,
-`--policies`, `--roles`, `--sign-in-methods`, `--apps`, `--devices` and the
-four `-write` flags) and repeatable `--scope <SCOPE>`:
+`--policies`, `--roles`, `--sign-in-methods`, `--apps`, `--devices`, the
+five `-write` flags and `--apps-consent`) and repeatable `--scope <SCOPE>`:
 
 ```bash
 entra auth refresh --scope User.Read.All
@@ -1130,8 +1140,8 @@ In `--json` mode, errors print `{"error": {"code": ..., "status": ...,
 | `ProtectedCredentialMissingEntitlement` | The keychain refused this copy of `entra` (`OSStatus` -34018) |
 | `ProtectedCredentialBiometryUnavailable` | Touch ID is unavailable, not enrolled or locked out |
 | `ProtectedCredentialRefused` | Any other keychain refusal; the message keeps the `OSStatus` |
-| `WriteRefused` | `--no-write` refused `audit query create` or a command that changes the directory (under `group`, `user`, `role` or `mfa`) before sign-in |
-| `NotWritable` | A command that changes the directory refused what it was asked to change, before sending anything: a person or group synchronised from on-premises, a group managed by Exchange, a role-assignable group, a group with a membership rule (`add-member` and `remove-member`), the account the command is signed in with, or a password named to `mfa remove-method` |
+| `WriteRefused` | `--no-write` refused `audit query create` or a command that changes the directory (under `group`, `user`, `role`, `mfa` or `app`) before sign-in |
+| `NotWritable` | A command that changes the directory refused what it was asked to change, before sending anything: a person or group synchronised from on-premises, a group managed by Exchange, a role-assignable group, a group with a membership rule (`add-member` and `remove-member`), the account the command is signed in with, the application it is signed in through, an application registered in another organisation, or a password named to `mfa remove-method` |
 | `WriteOutcomeUnknown` | The answer to a change was lost and reading the object did not settle it; the change was not sent again |
 | `AuditQueryOutcomeUnknown` | The answer to `audit query create` was lost and the query was not found by its name; it was not sent again |
 | `AuditQueryFailed`, `AuditQueryCancelled` | `audit query get --wait` or `audit records` read that final status; the query has no records |

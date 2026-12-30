@@ -1202,6 +1202,33 @@ fn directory_changes() -> Vec<Vec<&'static str>> {
         vec!["role", "assign", "Helpdesk Administrator", SOME_USER],
         vec!["role", "remove", "Helpdesk Administrator", SOME_USER],
         vec!["mfa", "remove-method", SOME_USER, "AbC-_dEf="],
+        vec!["app", "create", "--name", "Payroll export"],
+        vec!["app", "update", SOME_GROUP, "--name", "Payroll export"],
+        vec!["app", "add-secret", SOME_GROUP],
+        vec!["app", "remove-secret", SOME_GROUP, SOME_GROUP],
+        vec!["app", "remove-certificate", SOME_GROUP, SOME_GROUP],
+        vec!["app", "add-owner", SOME_GROUP, SOME_USER],
+        vec!["app", "remove-owner", SOME_GROUP, SOME_USER],
+        vec!["app", "delete", SOME_GROUP],
+        vec!["app", "restore", SOME_GROUP],
+        vec!["app", "create-principal", SOME_GROUP],
+        vec!["app", "enable", SOME_GROUP],
+        vec!["app", "disable", SOME_GROUP],
+        vec!["app", "require-assignment", SOME_GROUP, "--on"],
+        vec!["app", "add-permission", SOME_GROUP, "--scope", "User.Read"],
+        vec![
+            "app",
+            "remove-permission",
+            SOME_GROUP,
+            "--role",
+            "User.Read.All",
+        ],
+        vec!["app", "grant", SOME_GROUP, "--scope", "User.Read"],
+        vec!["app", "revoke", SOME_GROUP, "--all"],
+        vec!["app", "grant-role", SOME_GROUP, "User.Read.All"],
+        vec!["app", "revoke-role", SOME_GROUP, "User.Read.All"],
+        vec!["app", "assign", SOME_GROUP, SOME_USER],
+        vec!["app", "unassign", SOME_GROUP, SOME_USER],
     ]);
     changes
 }
@@ -1238,6 +1265,23 @@ fn no_write_refuses_every_command_whose_help_says_it_changes_the_directory() {
             marked.push(format!("{group} {command}"));
         }
     }
+    // `app add-certificate` reads its file while checking arguments, so
+    // it joins the list once a certificate exists to name.
+    let certificate = temporary.path().join("certificate.pem");
+    std::fs::write(
+        &certificate,
+        "-----BEGIN CERTIFICATE-----\nMAoCAQECAQICAQM=\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let certificate = certificate.to_str().unwrap().to_owned();
+    let mut changes = changes;
+    changes.push(vec![
+        "app",
+        "add-certificate",
+        SOME_GROUP,
+        "--file",
+        &certificate,
+    ]);
     let mut listed: Vec<String> = changes
         .iter()
         .map(|arguments| format!("{} {}", arguments[0], arguments[1]))
@@ -1245,7 +1289,7 @@ fn no_write_refuses_every_command_whose_help_says_it_changes_the_directory() {
     marked.sort();
     listed.sort();
     assert_eq!(marked, listed);
-    assert_eq!(listed.len(), 24);
+    assert_eq!(listed.len(), 46);
 
     for arguments in &changes {
         for extra in [vec![], vec!["--yes"], vec!["--dry-run"]] {
@@ -1295,6 +1339,8 @@ fn the_new_read_commands_are_not_refused_by_no_write_and_check_arguments_first()
         vec!["app", "credentials", "--within", "30"],
         vec!["app", "grants"],
         vec!["app", "assignments", SOME_GROUP],
+        vec!["app", "get", SOME_GROUP],
+        vec!["app", "deleted"],
         vec!["device", "list", "--stale-days", "90"],
         vec!["log", "audit", "--days", "7"],
         vec!["mfa", "methods", SOME_USER],
@@ -1315,6 +1361,22 @@ fn the_new_read_commands_are_not_refused_by_no_write_and_check_arguments_first()
         (
             vec!["app", "assignments", "Payroll"],
             "application (client) id",
+        ),
+        (vec!["app", "get", "Payroll"], "never by name"),
+        (
+            vec!["--no-write", "app", "delete", "Payroll"],
+            "never by name",
+        ),
+        (
+            vec![
+                "--no-write",
+                "app",
+                "add-certificate",
+                SOME_GROUP,
+                "--file",
+                "/nonexistent/certificate.pem",
+            ],
+            "could not read the certificate file",
         ),
         (vec!["device", "list", "--stale-days", "0"], "--stale-days"),
         (vec!["log", "audit", "--days", "0"], "--days takes 1 to 30"),

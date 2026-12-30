@@ -132,6 +132,19 @@ commands can read applications, their credentials and consent grants"
     apps: bool,
     #[arg(
         long,
+        help = "Add Application.ReadWrite.All, so the 'app' commands can create and change app \
+registrations and enterprise applications: secrets, certificates, redirect addresses, owners \
+and declared permissions"
+    )]
+    apps_write: bool,
+    #[arg(
+        long,
+        help = "Add DelegatedPermissionGrant.ReadWrite.All and AppRoleAssignment.ReadWrite.All, \
+so 'app grant', 'revoke', 'assign' and 'unassign' can grant consent and assign people"
+    )]
+    apps_consent: bool,
+    #[arg(
+        long,
         help = "Add Device.Read.All, so the 'device' commands can read devices"
     )]
     devices: bool,
@@ -146,6 +159,8 @@ impl AdminScopes {
             roles: self.roles,
             roles_write: self.roles_write,
             apps: self.apps,
+            apps_write: self.apps_write,
+            apps_consent: self.apps_consent,
             devices: self.devices,
             ..ScopeFlags::default()
         }
@@ -174,7 +189,8 @@ Microsoft Entra ID lookups through Microsoft Graph.
   Domains and federation   entra domains list, entra domains federation
   Conditional Access       entra policy conditional-access, security-defaults
   Directory roles          entra role list, assignments
-  Applications             entra app list, credentials, grants, assignments
+  Applications             entra app list, get, credentials, grants,
+                           assignments, deleted
   Devices                  entra device list
   Directory audit log      entra log audit
   Unified audit log        entra audit query, entra audit records
@@ -189,6 +205,13 @@ Commands that change the directory:
                            remove-licence
   Directory roles          entra role assign, remove
   Sign-in methods          entra mfa remove-method
+  Applications             entra app create, update, add-secret, remove-secret,
+                           add-certificate, remove-certificate, add-owner,
+                           remove-owner, delete, restore, create-principal,
+                           enable, disable, require-assignment,
+                           add-permission, remove-permission
+  Consent and assignment   entra app grant, revoke, grant-role, revoke-role,
+                           assign, unassign
 
 Sign in first with 'entra auth login'. Every other command only reads, \
 except 'audit query create'. Each kind of change needs its own sign-in \
@@ -495,22 +518,32 @@ Examples:
     )]
     Role(crate::role::RoleArgs),
     #[command(
-        about = "App registrations: expiring secrets, consent grants and assignments",
+        about = "App registrations and enterprise applications: secrets, consent and assignments",
         long_about = "\
 Read the tenant's app registrations and enterprise applications: which \
 client secrets and certificates are about to expire, which delegated \
 permissions were consented to, and who is assigned to an application. \
-Nothing here changes an application.
+'list', 'get', 'credentials', 'grants', 'assignments' and 'deleted' only \
+read.
 
-Needs Application.Read.All and, for 'grants', \
+The other commands change an application, and the list below says so for \
+each. Each shows what it is about to do and asks \
+before it sends its one request; --dry-run sends nothing and --no-write \
+refuses them all.
+
+Reading needs Application.Read.All and, for 'grants', \
 DelegatedPermissionGrant.Read.All: sign in with 'entra auth login \
---directory --apps'. These commands use one account: the default, or the one \
-named by --account.",
+--directory --apps'. Changing a registration or an enterprise application \
+needs Application.ReadWrite.All (--apps-write). Granting consent and \
+assigning people need DelegatedPermissionGrant.ReadWrite.All and \
+AppRoleAssignment.ReadWrite.All (--apps-consent). These commands use one \
+account: the default, or the one named by --account.",
         after_help = "\
 Examples:
   entra app list
   entra app credentials --within 30
-  entra app grants"
+  entra app get 00000000-0000-4000-8000-000000000000
+  entra app add-secret 00000000-0000-4000-8000-000000000000 --days 90 --dry-run"
     )]
     App(crate::app::AppArgs),
     #[command(
@@ -1642,6 +1675,9 @@ async fn run(mut cli: Cli) -> Result<()> {
             })
         }
         Command::App(args) => {
+            if let Some(gate) = args.command.gate() {
+                pass_gate(&cli, gate)?;
+            }
             let graph = graph_client(&cli, store).await?;
             let explicit_account = cli.account.is_some();
             crate::app::run_app(
@@ -1650,6 +1686,7 @@ async fn run(mut cli: Cli) -> Result<()> {
                 &graph,
                 &args.command,
                 Timestamp::now(),
+                &mut crate::change::TerminalConfirm,
             )
             .await
             .map_err(|error| {
@@ -3691,7 +3728,8 @@ async fn graph_client_and_scope(
         cli.verbose,
     )?
     .with_token_refresher(token_refresher(auth, &account.email, cli.verbose))
-    .with_granted_scopes(&token.scope);
+    .with_granted_scopes(&token.scope)
+    .with_client_id(everyday_registration(&config, &account).0);
     let graph = match terminal_progress() {
         Some(sink) => graph.with_progress(sink),
         None => graph,
