@@ -4,6 +4,7 @@
 
 - Read how the person holds the licence in `user add-licence` and `remove-licence`. The commands report `unchanged` when there is nothing to do, refuse to remove a licence held only through a group, and warn when no unit is free or the licence is held in part or through a group. A dry run showed the same plan for all of these.
 - Point a synchronised person without a usage location to on-premises Active Directory in `user add-licence`. The advice named `user update`, which refuses them.
+- Say in the help of `group list --finding` that the findings shown leave out the side that was not read.
 - Mark a disabled account as `(disabled)` when a name lookup names the people it found. An exact name could choose one over a colleague with a longer name without saying so.
 
 ## v0.20.0 - 2026-12-30

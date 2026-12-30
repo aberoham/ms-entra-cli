@@ -61,7 +61,7 @@ pub struct GroupList {
         long,
         value_enum,
         value_name = "FINDING",
-        help = "Show only groups with this finding (repeatable; a group with any of them is shown). Reads only the owners or only the members when no finding named needs the other"
+        help = "Show only groups with this finding (repeatable; a group with any of them is shown). Reads only the owners or only the members when no finding named needs the other; the findings shown then leave out the side that was not read"
     )]
     pub finding: Vec<Finding>,
 }

@@ -615,14 +615,6 @@ pub struct PrepaidUnits {
     pub enabled: u64,
 }
 
-impl SubscribedSku {
-    /// Whether every unit the tenant pays for is in use, as far as the
-    /// counts say.
-    pub fn is_used_up(&self) -> bool {
-        self.consumed_units >= self.prepaid_units.enabled
-    }
-}
-
 /// One row of `licences holders --by-company`: a company name as the
 /// directory records it, or `None` for holders with no company, and how many
 /// holders carry it.

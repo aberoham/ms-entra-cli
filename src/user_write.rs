@@ -730,14 +730,16 @@ pub(crate) async fn person(graph: &GraphClient, key: &str) -> Result<Person> {
     Ok(found)
 }
 
-/// How a person holds one licence, from `licenseAssignmentStates`.
+/// How a person holds one licence, from `licenseAssignmentStates`. `Some(true)`
+/// is an assignment that works with every plan on; `Some(false)` one with
+/// plans off or an error.
 #[derive(Debug, Default)]
 struct Held {
-    /// Assigned to the person themselves.
-    directly: bool,
-    /// Assigned to the person themselves, working, with every plan on.
-    in_full: bool,
-    through_group: bool,
+    directly: Option<bool>,
+    /// The best of the groups that give it.
+    through_group: Option<bool>,
+    /// Some assignment is active, so the person has a unit already.
+    active: bool,
 }
 
 /// One way a licence reached a person: `assignedByGroup` is null for a direct
@@ -782,17 +784,20 @@ async fn held(graph: &GraphClient, who: &Person, sku_id: Uuid) -> Result<Held> {
         if !sku.eq_ignore_ascii_case(&sku_id.to_string()) {
             continue;
         }
-        match row.assigned_by_group {
-            None => return Err(who.refuse(NOT_SAID)),
-            Some(Some(_)) => held.through_group = true,
-            Some(None) => {
-                held.directly = true;
-                held.in_full = row.disabled_plans.is_some_and(|plans| plans.is_empty())
-                    && row
-                        .state
-                        .is_some_and(|state| state.eq_ignore_ascii_case("active"));
-            }
-        }
+        let (Some(by_group), Some(plans_off), Some(state)) =
+            (row.assigned_by_group, row.disabled_plans, row.state)
+        else {
+            return Err(who.refuse(NOT_SAID));
+        };
+        let active = state.eq_ignore_ascii_case("active");
+        held.active |= active || state.eq_ignore_ascii_case("activewitherror");
+        let in_full = active && plans_off.is_empty();
+        let way = if by_group.is_some() {
+            &mut held.through_group
+        } else {
+            &mut held.directly
+        };
+        *way = Some(in_full || *way == Some(true));
     }
     Ok(held)
 }
@@ -1369,6 +1374,22 @@ async fn set_enabled(
     report.write(writer, output, &sentence)
 }
 
+/// Whether every unit the tenant pays for is in use, as far as the counts
+/// say. Several subscriptions can carry one product, so they are added up.
+fn used_up(skus: &[crate::model::SubscribedSku], sku_id: Uuid) -> bool {
+    let id = sku_id.to_string();
+    let (used, paid) = skus
+        .iter()
+        .filter(|sku| sku.sku_id.eq_ignore_ascii_case(&id))
+        .fold((0u64, 0u64), |(used, paid), sku| {
+            (
+                used.saturating_add(sku.consumed_units),
+                paid.saturating_add(sku.prepaid_units.enabled),
+            )
+        });
+    used >= paid
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn licence(
     writer: &mut impl Write,
@@ -1398,10 +1419,9 @@ async fn licence(
         }
         Err(_) => crate::cli::resolve_sku(&skus, sku)?,
     };
-    let known = skus
+    let name = skus
         .iter()
-        .find(|known| known.sku_id.eq_ignore_ascii_case(&sku_id.to_string()));
-    let name = known
+        .find(|known| known.sku_id.eq_ignore_ascii_case(&sku_id.to_string()))
         .map(|known| sanitize(&known.sku_part_number))
         .unwrap_or_default();
     let held = held(graph, &who, sku_id).await?;
@@ -1410,12 +1430,17 @@ async fn licence(
         .report(action)
         .field("skuId", sku_id.to_string())
         .field("skuPartNumber", name.clone());
-    if !add && !held.directly && held.through_group {
+    if !add && held.directly.is_none() && held.through_group.is_some() {
         return Err(who.refuse(
             "the person has this licence only through a group; remove them from the group, or the licence from the group",
         ));
     }
-    if if add { held.in_full } else { !held.directly } {
+    let nothing_to_do = if add {
+        held.directly == Some(true)
+    } else {
+        held.directly.is_none()
+    };
+    if nothing_to_do {
         report.set("outcome", "unchanged");
         let sentence = if add {
             format!("{} already has the licence {name}.", who.label())
@@ -1436,43 +1461,60 @@ async fn licence(
     } else {
         format!("take the licence {name} away from {}", who.label())
     };
-    // What the person should know before the change. In the report as well,
-    // because --yes asks no question.
-    let warning = match (add, &held) {
-        (true, Held { directly: true, .. }) => Some(
-            "They already have it, with some of its service plans off or with an error; this turns every plan on.",
-        ),
-        (true, Held { through_group: true, .. }) => {
-            Some("They already have it through a group; this assigns it directly as well.")
-        }
-        (true, _) if known.is_some_and(crate::model::SubscribedSku::is_used_up) => Some(
-            "Every unit of this licence the tenant pays for is in use, so Graph may refuse it.",
-        ),
-        (false, Held { through_group: true, .. }) => {
-            Some("They also have it through a group, and keep it that way.")
-        }
-        _ => None,
-    };
-    if let Some(warning) = warning {
-        report.set("warning", warning);
+    // What the operator should know. In the report as well, because --yes
+    // asks no question.
+    let mut warnings: Vec<&str> = Vec::new();
+    if add && held.directly.is_some() {
+        warnings.push(
+            "They had it already, with some of its service plans off or an error; this turns every plan on.",
+        );
     }
-    let warned = warning.map(|text| format!(" {text}")).unwrap_or_default();
+    match (add, held.through_group) {
+        (_, None) => {}
+        (true, Some(true)) => warnings.push("They also have it through a group."),
+        (false, Some(true)) => warnings
+            .push("They also have it through a group, with every service plan on, and keep it that way."),
+        (true, Some(false)) => warnings.push(
+            "They also have it through a group, with some of its service plans off or an error.",
+        ),
+        (false, Some(false)) => warnings.push(
+            "They also have it through a group, but with some of its service plans off or an error, so they can lose services.",
+        ),
+    }
+    let lasting = warnings.join(" ");
+    if add && !held.active && used_up(&skus, sku_id) {
+        warnings.push(
+            "Every unit of this licence the tenant pays for is in use, so Graph may refuse it.",
+        );
+    }
+    let warning = warnings.join(" ");
+    if !warning.is_empty() {
+        report.set("warning", warning.clone());
+    }
+    let after = |text: &str| {
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!(" {text}")
+        }
+    };
     if flags.dry_run {
         return report.write(
             writer,
             output,
-            &format!("Would {plan}.{warned} Nothing was sent."),
+            &format!("Would {plan}.{} Nothing was sent.", after(&warning)),
         );
     }
-    let note = match (add, held.directly || held.through_group) {
-        (true, false) => format!("It uses one of the tenant's paid licences.{warned}"),
-        (false, _) if !held.through_group => {
-            "Their data in the services of that licence is kept for a time and then deleted."
-                .to_owned()
-        }
-        _ => warning.unwrap_or_default().to_owned(),
+    let note = if add && !held.active {
+        "It uses one of the tenant's paid licences."
+    } else if !add && held.through_group != Some(true) {
+        "Their data in the services of that licence is kept for a time and then deleted."
+    } else {
+        ""
     };
-    confirm(asker, flags, &plan, &note, "yes", "yes")?;
+    let note = format!("{note}{}", after(&warning));
+    let note = note.trim_start();
+    confirm(asker, flags, &plan, note, "yes", "yes")?;
     let (adding, removing): (&[Uuid], &[Uuid]) = if add {
         (&[sku_id], &[])
     } else {
@@ -1498,14 +1540,20 @@ async fn licence(
         }
     }
     report.set("outcome", if add { "assigned" } else { "removed" });
-    if add {
-        // It spoke of what might happen, which is settled now.
+    // Whether a unit was free is settled now.
+    if lasting.is_empty() {
         report.unset("warning");
-    }
-    let sentence = if add {
-        format!("Assigned the licence {name} to {}.", who.label())
     } else {
-        format!("Took the licence {name} away from {}.{warned}", who.label())
+        report.set("warning", lasting.clone());
+    }
+    let lasting = after(&lasting);
+    let sentence = if add {
+        format!("Assigned the licence {name} to {}.{lasting}", who.label())
+    } else {
+        format!(
+            "Took the licence {name} away from {}.{lasting}",
+            who.label()
+        )
     };
     report.write(writer, output, &sentence)
 }
@@ -2448,8 +2496,13 @@ mod tests {
         let partial = || assignment(None, &[SKU], "Active");
         let failed = || assignment(None, &[], "Error");
         let other = json!({ "skuId": GROUP, "assignedByGroup": null, "disabledPlans": [], "state": "Active" });
-        let mut unsaid = direct();
-        unsaid.as_object_mut().unwrap().remove("assignedByGroup");
+        let without = |property: &str| {
+            let mut row = direct();
+            row.as_object_mut().unwrap().remove(property);
+            json!([row])
+        };
+        let group_failed = || assignment(Some(GROUP), &[], "Error");
+        let group_partial = || assignment(Some(GROUP), &[SKU], "Active");
         // What the person holds, whether it is added, the outcome (or part of
         // the refusal) and part of the warning.
         for (states, add, outcome, warning) in [
@@ -2458,7 +2511,7 @@ mod tests {
             (json!([direct()]), true, "unchanged", ""),
             (json!([direct(), group()]), true, "unchanged", ""),
             (json!([partial()]), true, "dry-run", "plans off"),
-            (json!([failed()]), true, "dry-run", "with an error"),
+            (json!([failed()]), true, "dry-run", "or an error"),
             (json!([group()]), true, "dry-run", "through a group"),
             (json!([]), false, "unchanged", ""),
             (json!([other]), false, "unchanged", ""),
@@ -2466,8 +2519,30 @@ mod tests {
             (json!([failed()]), false, "dry-run", ""),
             (json!([direct(), group()]), false, "dry-run", "keep it"),
             (json!([group()]), false, "only through a group", ""),
-            (json!([unsaid.clone()]), true, "did not say which", ""),
-            (json!([unsaid]), false, "did not say which", ""),
+            (json!([group_failed()]), true, "dry-run", "or an error"),
+            (
+                json!([direct(), group_failed()]),
+                false,
+                "dry-run",
+                "can lose services",
+            ),
+            (
+                json!([direct(), group_partial()]),
+                false,
+                "dry-run",
+                "can lose services",
+            ),
+            (
+                json!([direct(), group_failed(), group()]),
+                false,
+                "dry-run",
+                "keep it",
+            ),
+            (without("assignedByGroup"), true, "did not say which", ""),
+            (without("assignedByGroup"), false, "did not say which", ""),
+            (without("disabledPlans"), true, "did not say which", ""),
+            (without("state"), true, "did not say which", ""),
+            (without("skuId"), true, "did not say which", ""),
             (Value::Null, true, "did not say which", ""),
             (Value::Null, false, "did not say which", ""),
         ] {
@@ -2534,6 +2609,63 @@ mod tests {
         outcome.unwrap();
         assert_eq!(results(&done)["outcome"], "assigned");
         assert!(results(&done).get("warning").is_none(), "{done}");
+    }
+
+    #[tokio::test]
+    async fn a_warning_that_still_holds_is_in_the_report_of_an_unattended_change() {
+        let group = "00000000-0000-4000-8000-0000000000aa";
+        let server = MockServer::start().await;
+        mount_person(&server, PERSON, "Alex Example", |person| {
+            person["licenseAssignmentStates"] = json!([
+                assignment(None, &[SKU], "Active"),
+                assignment(Some(group), &[], "Error"),
+            ]);
+        })
+        .await;
+        mount_skus(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1.0/users/{PERSON}/assignLicense")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": PERSON })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (key, sku) = (PERSON.to_owned(), SKU.to_owned());
+        let add = UserChange::AddLicence {
+            key,
+            sku,
+            flags: YES,
+        };
+        let (_, done) = run(&server, &add, &mut nobody(), OutputFormat::Json).await;
+        let warning = results(&done)["warning"].as_str().unwrap().to_owned();
+        assert!(warning.contains("turns every plan on"), "{warning}");
+        assert!(warning.contains("through a group"), "{warning}");
+
+        // A failed group assignment does not hide that the data is lost.
+        let (key, sku) = (PERSON.to_owned(), SKU.to_owned());
+        let remove = UserChange::RemoveLicence {
+            key,
+            sku,
+            flags: ASK,
+        };
+        let mut asker = Typed(vec!["yes"], Vec::new());
+        let (outcome, _) = run(&server, &remove, &mut asker, OutputFormat::Json).await;
+        outcome.unwrap();
+        assert!(asker.1[0].contains("then deleted"), "{}", asker.1[0]);
+        assert!(asker.1[0].contains("can lose services"), "{}", asker.1[0]);
+    }
+
+    #[test]
+    fn units_are_counted_over_every_subscription_to_a_product() {
+        let row = |used: u64, paid: u64| {
+            serde_json::from_value(json!({
+                "skuId": SKU, "consumedUnits": used, "prepaidUnits": { "enabled": paid }
+            }))
+            .unwrap()
+        };
+        let id = Uuid::parse_str(SKU).unwrap();
+        assert!(!used_up(&[row(5, 5), row(0, 20)], id));
+        assert!(!used_up(&[row(0, 20), row(6, 5)], id));
+        assert!(used_up(&[row(5, 5), row(20, 20)], id));
     }
 
     #[tokio::test]
