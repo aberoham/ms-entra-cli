@@ -248,14 +248,18 @@ need `Domain.Read.All` and `Domain-InternalFederation.Read.All`, which
 `--policies` requests; each needs a role such as Security Reader or Global
 Reader.
 
-When `--account` is omitted, `user` and `group` commands try the default
-signed-in account first. If Graph returns a typed permission or role refusal,
+When `--account` is omitted, the `user` and `group` commands that read try
+the default signed-in account first. If Graph returns a typed permission or role refusal,
 `entra` tries the other stored accounts that are signed in to the same
 directory, in a fixed order, and reports the switch on standard error. An
 account in another directory is never tried, because it would answer about
 different people. Network failures and ordinary lookup errors never cause a
-change of identity. `licences`, `reports`, `mfa`, `domains`, `policy` and
-`audit` commands, and `user get --jsonl`, use one account and do not switch.
+change of identity. `licences`, `reports`, `mfa`, `domains`, `policy`,
+`role`, `app`, `device`, `log` and `audit` commands, and `user get --jsonl`,
+`user deleted` and `user guests`, use one account and do not switch. A
+command that changes the directory uses one account too, refuses when the
+default account is no longer signed in, and takes `--account` only as the
+account's name exactly as `entra auth list` shows it.
 An explicit `--account` is strict:
 
 ```bash

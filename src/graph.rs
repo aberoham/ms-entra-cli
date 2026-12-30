@@ -631,14 +631,6 @@ impl GraphClient {
         self
     }
 
-    /// Removes the token replacement, for the commands that change the
-    /// directory: every read and the one request then use the token the
-    /// command started with.
-    pub fn without_token_refresher(mut self) -> Self {
-        self.refresher = None;
-        self
-    }
-
     /// Lets the client replace its access token once when Graph answers 401,
     /// and repeat the refused request with the new one.
     pub fn with_token_refresher(mut self, refresher: TokenRefresher) -> Self {
@@ -954,6 +946,13 @@ impl GraphClient {
         if group.group.id.is_empty() {
             return Err(EntraError::message(
                 "Graph returned the group without its object id, so its members and owners cannot be read",
+            ));
+        }
+        // Asked for by object id, the answer must be that object: every
+        // later read and any change goes to the id it carries.
+        if Uuid::parse_str(key.trim()).is_ok() && !group.group.id.eq_ignore_ascii_case(key.trim()) {
+            return Err(EntraError::message(
+                "Graph answered the read of this group with another object",
             ));
         }
         Ok(group)
@@ -1659,7 +1658,7 @@ impl GraphClient {
         let mut url = self.route_url(&["directoryObjects", &id])?;
         url.query_pairs_mut()
             .append_pair("$select", &MEMBER_FIELDS.join(","));
-        self.get_json(url).await.map_err(|error| {
+        let found: DirectoryObject = self.get_json(url).await.map_err(|error| {
             if error.is_permission() {
                 group_read_permission(error, "read the directory object")
             } else if error.is_not_found() {
@@ -1667,7 +1666,15 @@ impl GraphClient {
             } else {
                 error.context(format!("reading directory object {id}"))
             }
-        })
+        })?;
+        // The name read here is what a confirmation shows for this id, so
+        // the answer must be this object.
+        if !found.id.eq_ignore_ascii_case(&id) {
+            return Err(EntraError::message(
+                "Graph answered the read of this directory object with another object, or with one that has no object id",
+            ));
+        }
+        Ok(found)
     }
 
     /// Takes one object out of a group's members or owners:
@@ -2056,6 +2063,11 @@ impl GraphClient {
             return Err(EntraError::message(format!(
                 "the deleted object {id} is not a group"
             )));
+        }
+        if !found.group.id.eq_ignore_ascii_case(&id) {
+            return Err(EntraError::message(
+                "Graph answered the read of this deleted group with another object",
+            ));
         }
         Ok(found)
     }

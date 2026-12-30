@@ -230,6 +230,17 @@ impl GroupReview {
             Some(members) if members.all_disabled() => findings.push(Finding::NoEnabledMember),
             _ => {}
         }
+        // The type marks a dynamic group even when no rule came back,
+        // as the commands that change members read it.
+        let dynamic = listed
+            .membership_rule
+            .as_deref()
+            .is_some_and(|rule| !rule.trim().is_empty())
+            || listed
+                .group
+                .group_types
+                .iter()
+                .any(|kind| kind.eq_ignore_ascii_case("DynamicMembership"));
         Self {
             kind,
             source,
@@ -239,9 +250,7 @@ impl GroupReview {
             created_date_time: listed.created_date_time.unwrap_or_default(),
             renewed_date_time: listed.renewed_date_time.unwrap_or_default(),
             expiration_date_time: listed.expiration_date_time.unwrap_or_default(),
-            dynamic: listed
-                .membership_rule
-                .is_some_and(|rule| !rule.trim().is_empty()),
+            dynamic,
             role_assignable: listed.is_assignable_to_role == Some(true),
             team: listed
                 .resource_provisioning_options
@@ -862,5 +871,16 @@ mod tests {
             .unwrap();
         assert_eq!(count, 2);
         assert!(!Tally::of(count, &related).all_disabled());
+    }
+
+    #[test]
+    fn a_dynamic_group_is_marked_by_its_type_when_no_rule_came_back() {
+        let mut group = security(1, "By rule");
+        group["groupTypes"] = json!(["DynamicMembership"]);
+        assert!(row(group, Some(json!([])), Some(json!([]))).dynamic);
+        let mut group = security(2, "By rule too");
+        group["membershipRule"] = json!("user.department -eq \"Sales\"");
+        assert!(row(group, Some(json!([])), Some(json!([]))).dynamic);
+        assert!(!row(security(3, "Assigned"), Some(json!([])), Some(json!([]))).dynamic);
     }
 }

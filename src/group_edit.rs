@@ -247,6 +247,8 @@ fn random_suffix() -> Result<String> {
 struct Found {
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    mail_nickname: Option<String>,
 }
 
 /// The groups that hold a mail nickname, at most two.
@@ -255,22 +257,15 @@ async fn with_nickname(graph: &GraphClient, nickname: &str) -> Result<Vec<Found>
     graph
         .read_list(
             &["groups"],
-            &[("$filter", &filter), ("$select", "id"), ("$top", "2")],
+            &[
+                ("$filter", &filter),
+                ("$select", "id,mailNickname"),
+                ("$top", "2"),
+            ],
             Some(2),
             READ,
         )
         .await
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Texts {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    display_name: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
 }
 
 pub async fn run_group_edit(
@@ -375,7 +370,15 @@ pub async fn run_group_edit(
                         None => with_nickname(graph, &nickname).await.unwrap_or_default(),
                     };
                     match found.as_slice() {
-                        [one] if Uuid::parse_str(&one.id).is_ok() => {
+                        // The answer must itself carry the nickname: a
+                        // filter that was not applied proves nothing.
+                        [one]
+                            if Uuid::parse_str(&one.id).is_ok()
+                                && one
+                                    .mail_nickname
+                                    .as_deref()
+                                    .is_some_and(|held| held.eq_ignore_ascii_case(&nickname)) =>
+                        {
                             report.set("confirmedByReading", true);
                             one.id.clone()
                         }
@@ -449,7 +452,8 @@ pub async fn run_group_edit(
             let mut report = ChangeReport::new("group-update")
                 .field("groupId", id.to_string())
                 .text("displayName", &group.group.display_name)
-                .field("changed", properties.keys().cloned().collect::<Vec<_>>());
+                .field("changed", properties.keys().cloned().collect::<Vec<_>>())
+                .field("values", Value::Object(properties.clone()));
             if properties.is_empty() {
                 report.set("outcome", "unchanged");
                 return report.write(
@@ -465,27 +469,32 @@ pub async fn run_group_edit(
             confirm(asker, *flags, &plan, "", "yes", "yes")?;
             if let Sent::Unknown(reason) = sent(graph.update_group(id, &properties).await, NEEDS)? {
                 // A read by object id does not lag, so it settles the matter.
-                let now: Texts = graph
+                let now: Value = graph
                     .get_group_properties(id, &["id", "displayName", "description"])
                     .await
                     .map_err(|_| settle_failed(id, &reason))?;
                 // An answer that is not this group proves nothing about it.
-                if !now.id.eq_ignore_ascii_case(&id.to_string()) {
+                let same_group = now["id"]
+                    .as_str()
+                    .is_some_and(|found| found.eq_ignore_ascii_case(&id.to_string()));
+                if !same_group {
                     return Err(settle_failed(id, &reason));
                 }
+                // The property must be in the answer: one that is left
+                // out is not one that was cleared.
                 let matches = properties.iter().all(|(property, wanted)| {
-                    let have = match property.as_str() {
-                        "displayName" => &now.display_name,
-                        _ => &now.description,
-                    };
-                    match wanted {
-                        Value::Null => have.as_deref().unwrap_or_default().is_empty(),
-                        wanted => wanted.as_str() == have.as_deref(),
+                    match (now.get(property.as_str()), wanted) {
+                        (None, _) => false,
+                        (Some(have), Value::Null) => {
+                            have.is_null() || have.as_str().is_some_and(str::is_empty)
+                        }
+                        (Some(have), wanted) => have == wanted,
                     }
                 });
                 if !matches {
                     return Err(settle_failed(id, &reason));
                 }
+                report.set("confirmedByReading", true);
             }
             report.set("outcome", "updated");
             report.write(writer, output, &format!("Changed {label}."))
@@ -549,6 +558,28 @@ mod tests {
             .iter()
             .filter(|request| request.method.as_str() != "GET")
             .count()
+    }
+
+    /// Answers a search by mail nickname with one group that holds the
+    /// nickname searched for, as Graph does when the filter is applied.
+    struct Searched(Value);
+
+    impl wiremock::Respond for Searched {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let filter = request
+                .url
+                .query_pairs()
+                .find(|(name, _)| name == "$filter")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+            let nickname = filter
+                .strip_prefix("mailNickname eq '")
+                .and_then(|rest| rest.strip_suffix('\''))
+                .unwrap_or_default();
+            let mut group = self.0.clone();
+            group["mailNickname"] = Value::from(nickname);
+            ResponseTemplate::new(200).set_body_json(json!({ "value": [group] }))
+        }
     }
 
     fn create(nickname: Option<&str>, m365: bool, owner: Option<&str>, yes: bool) -> GroupEdit {
@@ -686,9 +717,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v1.0/groups"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({ "value": [{ "id": GROUP }] })),
-            )
+            .respond_with(Searched(json!({ "id": GROUP })))
             .expect(1)
             .mount(&server)
             .await;
@@ -780,6 +809,10 @@ mod tests {
         for found in [
             json!([{ "id": GROUP }, { "id": OWNER }]),
             json!([{ "id": "" }]),
+            // One group, whose nickname is not the one searched for: a
+            // filter that was not applied.
+            json!([{ "id": GROUP, "mailNickname": "another-group" }]),
+            json!([{ "id": GROUP }]),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
@@ -833,9 +866,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v1.0/groups"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({ "value": [{ "id": GROUP }] })),
-            )
+            .respond_with(Searched(json!({ "id": GROUP })))
             .expect(1)
             .mount(&server)
             .await;
@@ -860,5 +891,49 @@ mod tests {
                 posted["mailNickname"].as_str().unwrap()
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_lost_update_is_settled_only_by_an_answer_that_holds_the_property() {
+        let update = GroupEdit::Update {
+            key: GROUP.into(),
+            name: None,
+            description: Some(String::new()),
+            flags: WriteFlags {
+                yes: true,
+                dry_run: false,
+            },
+        };
+        for (after, settled) in [
+            // The description is not in the answer: nothing is known.
+            (json!({ "id": GROUP }), false),
+            (json!({ "id": GROUP, "description": "Old" }), false),
+            (json!({ "id": OWNER, "description": null }), false),
+            (json!({ "id": GROUP, "description": null }), true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(format!("/v1.0/groups/{GROUP}")))
+                .and(query_param("$select", "id,displayName,description"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(after))
+                .mount(&server)
+                .await;
+            mount_group(&server, false).await;
+            Mock::given(method("PATCH"))
+                .and(path(format!("/v1.0/groups/{GROUP}")))
+                .respond_with(ResponseTemplate::new(504))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let (outcome, written) = run(&server, &update, &mut nobody()).await;
+            if settled {
+                outcome.unwrap();
+                assert_eq!(written["results"]["outcome"], "updated");
+                assert_eq!(written["results"]["confirmedByReading"], true);
+                assert_eq!(written["results"]["values"], json!({ "description": null }));
+            } else {
+                assert_eq!(outcome.unwrap_err().metadata().0, "WriteOutcomeUnknown");
+            }
+        }
     }
 }

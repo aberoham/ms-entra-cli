@@ -439,7 +439,7 @@ run is safe:
 | `group delete`, `group restore`, `user delete`, `user restore` | `entra group get <id>` or `entra user get <id>`: a deleted object is not found | Safe |
 | `group add-member`, `add-owner`, `remove-member`, `remove-owner` | `entra group members <id>` or `owners <id>`, after a few minutes: these lists can lag | Safe: status 400 on an add means it was already there, 404 on a removal that it was already gone |
 | `group create` | `entra group search <name>` | **Not safe** until you have looked: a second run creates a second group |
-| `user create` | `entra user get <sign-in-name>` | Safe: the second run stops because the sign-in name is taken |
+| `user create` | `entra user get <sign-in-name>`. The error says whether an account with that sign-in name exists now; it may be the one this command created or one somebody else made at the same moment, and no password was shown: set one with `entra user reset-password` | Not needed when the account exists; a second run then stops because the sign-in name is taken |
 | `user invite` | `entra user guests --pending` | Look first: a second invitation to a guest who exists is refused or sent again, depending on the tenant |
 | `user reset-password` | Nothing to read: the password may or may not have changed, and the new one is not shown | Safe: it sets another one and shows it |
 | `user update`, `disable`, `enable`, `set-manager`, `remove-manager`, `revoke-sessions`, `group update` | `entra user get`, `entra user manager` or `entra group get` | Safe: they set a state and do not add to it |

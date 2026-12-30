@@ -191,11 +191,16 @@ pub async fn run_device(
             registration_date_time: device.registration_date_time,
         })
         .filter(|row| !*disabled || row.account_enabled == Some(false))
-        .filter(|row| match (stale_days, row.days_since_sign_in) {
-            (Some(days), Some(since)) => since > i64::from(*days),
-            // Never signed in, as far as Graph says: stale.
-            (Some(_), None) => true,
-            (None, _) => true,
+        // To the second: a device last seen 90 days and an hour ago is
+        // stale for `--stale-days 90`.
+        .filter(|row| {
+            let Some(days) = stale_days else { return true };
+            match row.approximate_last_sign_in_date_time.parse::<Timestamp>() {
+                Ok(seen) => now.as_second() - seen.as_second() > i64::from(*days) * 86_400,
+                // No sign-in Graph can tell us of, or a time that cannot
+                // be read: it cannot be shown to be in use, so it is kept.
+                Err(_) => true,
+            }
         })
         .collect();
     // The longest silent first, with the ones that never signed in ahead.
@@ -315,6 +320,27 @@ mod tests {
         let value: Value = serde_json::from_slice(&written).unwrap();
         assert_eq!(value["count"], 2);
         assert_eq!(value["results"][1]["daysSinceSignIn"], 183);
+        // To the second: a day and a second after the last sign-in the
+        // newest laptop is stale for one day, and exactly a day after it
+        // is not. The one that never signed in stays in both.
+        for (at, count) in [("2026-12-30T12:00:01Z", 3), ("2026-12-30T12:00:00Z", 2)] {
+            let one_day = DeviceCommand::List {
+                stale_days: Some(1),
+                disabled: false,
+            };
+            let mut written = Vec::new();
+            run_device(
+                &mut written,
+                &options(OutputFormat::Json),
+                &graph,
+                &one_day,
+                at.parse().unwrap(),
+            )
+            .await
+            .unwrap();
+            let value: Value = serde_json::from_slice(&written).unwrap();
+            assert_eq!(value["count"], count, "{at}");
+        }
         let zero = DeviceCommand::List {
             stale_days: Some(0),
             disabled: false,

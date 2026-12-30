@@ -204,6 +204,18 @@ impl Membership {
     }
 }
 
+/// For a property a safety check rests on: `None` when the answer left the
+/// property out, `Some(None)` when it holds null. With `#[serde(default)]`
+/// beside it, a check can then refuse an answer that does not say, where a
+/// plain `Option` would read "absent" as "not set".
+pub fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 impl Group {
     pub fn is_group(&self) -> bool {
         self.odata_type == "#microsoft.graph.group"
