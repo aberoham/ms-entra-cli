@@ -120,8 +120,9 @@ Every directory write is off by default and requires its own sign-in flag.
 Where on-premises Active Directory feeds Entra ID, `entra` refuses
 synchronised groups and synchronised user mutations (`update`, `disable`,
 `enable`, `delete`, `reset-password`, `set-manager`, `remove-manager`) with
-`NotWritable` so changes stay at the source of truth; session revocation and
-licence assignments still work on synchronised users. Where an HR system feeds
+`NotWritable` so changes stay at the source of truth; session revocation,
+licence assignments and `update` with `--usage-location` alone still work on
+synchronised users. Where an HR system feeds
 Entra ID, change people there rather than in Entra.
 
 | Area | Commands | Sign-in flag |

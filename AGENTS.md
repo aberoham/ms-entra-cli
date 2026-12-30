@@ -463,7 +463,8 @@ Preserve these rules:
   security group, a role-assignable group, and, for `add-member` and
   `remove-member`, a group with a membership rule. For a person,
   `cloud_only` refuses an account synchronised from on-premises wherever
-  the property is mastered there, and `not_self` refuses the signed-in
+  the property is mastered there (`user update` lets a synchronised person
+  have `--usage-location` set, on its own), and `not_self` refuses the signed-in
   account for `disable`, `delete`, `reset-password` and `mfa remove-method`;
   `role remove` refuses it too. `mfa remove-method` refuses the password and
   any kind of method it does not know. `app delete` and `app disable`

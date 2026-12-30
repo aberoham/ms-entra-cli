@@ -195,7 +195,9 @@ entra user invite <email> [--display-name TEXT] [--no-email]
                                       Accounts synchronised from on-premises
                                       are refused for `update`, `disable`,
                                       `enable`, `delete`, `reset-password`,
-                                      `set-manager` and `remove-manager`
+                                      `set-manager` and `remove-manager`,
+                                      except `update --usage-location CC`
+                                      on its own
 entra user list                       Everyone in the directory
 entra user list --all --manager --json
                                       Every record and its manager, for scripts
