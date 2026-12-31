@@ -93,7 +93,7 @@ Lifecycle Workflows Administrator, Global Reader or Global Administrator.
 `--licences` requests `LicenseAssignment.Read.All`, which `licences list` and a
 licence name in `licences holders --sku` need.
 `--reports` requests `Reports.Read.All` and `ReportSettings.Read.All`, which the
-`reports` commands need.
+`reports` commands and `group list --activity` need.
 Each of `--lifecycle`, `--groups`, `--licences` and `--reports` also requests
 `User.Read.All`.
 `--domains` requests `Domain.Read.All` and `Domain-InternalFederation.Read.All`,

@@ -811,7 +811,7 @@ tenant's licences (needs administrator consent and a supported role)"
     #[arg(
         long,
         help = "Request Reports.Read.All, ReportSettings.Read.All and User.Read.All so 'reports' \
-can read usage reports (needs administrator consent and a supported role)"
+and 'group list --activity' can read usage reports (needs administrator consent and a supported role)"
     )]
     reports: bool,
     #[arg(
