@@ -78,7 +78,8 @@ Ben Ortiz     ben.ortiz@example.com  yes      Engineering  Sam Taylor  sam@examp
 - **Groups and pruning candidates:** `entra user groups`, `entra group get`,
   `entra group members`, `entra group owners`, `entra group search`,
   `entra group list --source cloud --flagged` (flags cloud groups with no
-  owner, no member, or only disabled owners/members), and `entra group deleted`.
+  owner, no member, or only disabled owners/members; `--activity` adds when
+  each Microsoft 365 group was last active), and `entra group deleted`.
 - **Onboarding and offboarding lists:** `entra user search`,
   `entra user guests --pending`, and `entra user deleted`.
 
@@ -266,7 +267,7 @@ Add scope flags to `entra auth login` or `entra auth refresh` as needed:
 | `--groups` | `GroupMember.Read.All` (+ `User.Read.All`) | `user groups`, `group get/members/owners/search/list/deleted` |
 | `--lifecycle` | `User-LifeCycleInfo.Read.All` (+ `User.Read.All`) | `employeeLeaveDateTime` in `--all` / `--group organisation` |
 | `--licences` | `LicenseAssignment.Read.All` (+ `User.Read.All`) | `licences list`, SKU names in `licences holders` |
-| `--reports` | `Reports.Read.All`, `ReportSettings.Read.All` (+ `User.Read.All`) | `reports copilot-*`, `reports settings` |
+| `--reports` | `Reports.Read.All`, `ReportSettings.Read.All` (+ `User.Read.All`) | `reports copilot-*`, `reports settings`, `group list --activity` |
 | `--domains` | `Domain.Read.All`, `Domain-InternalFederation.Read.All` | `domains list`, `domains federation` |
 | `--policies` | `Policy.Read.All` | `policy conditional-access`, `policy security-defaults` |
 | `--roles` | `RoleManagement.Read.Directory` (+ `User.Read.All`) | `role list`, `role assignments` |

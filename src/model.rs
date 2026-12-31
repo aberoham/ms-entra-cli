@@ -662,11 +662,11 @@ impl CompanyCount {
 }
 
 /// The tenant's report settings. When `display_concealed_names` is true,
-/// usage reports carry opaque codes instead of names and addresses.
+/// usage reports carry opaque codes instead of names and addresses. An answer
+/// without the property is an error: it does not say that names are shown.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportSettings {
-    #[serde(default)]
     pub display_concealed_names: bool,
 }
 

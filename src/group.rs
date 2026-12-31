@@ -146,13 +146,24 @@ nothing, because groups managed on premises are never read one by one and \
 told apart among the first 100 owners and members, so a larger group gets \
 no no-enabled finding. A group nested inside counts as one member. Counts that were not read show '-'.
 
+--activity adds the day each Microsoft 365 group was last active, from \
+Microsoft's usage report, so that a group with a finding that is still in \
+use stands out. The report counts mail to the group, files and pages in its \
+site and Yammer messages; Microsoft does not say that Teams messages count \
+towards the date, so an old one is not proof that a team is unused. It lags by some days. 'none' means \
+that the report gives no date, and '-' that it does not have the group, as \
+for every other kind of group. It needs Reports.Read.All, from 'entra auth \
+refresh --reports', and a role such as Reports Reader. It fails when no \
+group matches the report because the tenant conceals names in reports.
+
 Needs GroupMember.Read.All and User.Read.All: sign in with 'entra auth login \
 --directory --groups'.",
         after_help = "\
 Examples:
   entra group list --source cloud --flagged
   entra group list --finding no-owner --finding no-enabled-owner
-  entra group list --kind security --json"
+  entra group list --kind security --json
+  entra group list --kind m365 --flagged --activity"
     )]
     List(GroupList),
     #[command(
@@ -387,7 +398,8 @@ impl GroupCommand {
             | Self::RemoveOwner { key, .. }
             | Self::Delete { key, .. }
             | Self::Restore { key, .. } => key,
-            Self::List(_) | Self::Deleted => return Ok(()),
+            Self::List(list) => return list.validate(),
+            Self::Deleted => return Ok(()),
             Self::Edit(edit) => return edit.validate(),
             Self::Search { query, .. } => {
                 if query.trim().is_empty() {
@@ -436,6 +448,7 @@ impl GroupCommand {
             Self::Members { .. } => Some(columns::GROUP_MEMBERS),
             Self::Owners { .. } => Some(columns::GROUP_OWNERS),
             Self::Search { .. } => Some(columns::GROUPS),
+            Self::List(list) if list.activity => Some(columns::GROUP_LIST_ACTIVITY),
             Self::List(_) => Some(columns::GROUP_LIST),
             Self::Deleted => Some(columns::GROUP_DELETED),
             Self::AddMember { .. }

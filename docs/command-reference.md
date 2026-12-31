@@ -28,7 +28,7 @@ attributes are changed there, not here.
 | `entra user groups` | `User.Read.All` and `GroupMember.Read.All` |
 | `entra group get`, `owners`, `search` | `GroupMember.Read.All` |
 | `entra group members` | `GroupMember.Read.All`, and `User.Read.All` to name people |
-| `entra group list` | `GroupMember.Read.All`, and `User.Read.All` to tell enabled people from disabled ones |
+| `entra group list` | `GroupMember.Read.All`, and `User.Read.All` to tell enabled people from disabled ones; `--activity` also needs `Reports.Read.All` and a role such as Reports Reader |
 | `entra group deleted` | `GroupMember.Read.All` |
 | `entra group create`, `update`, `add-member`, `add-owner`, `remove-member`, `remove-owner`, `delete`, `restore` | `Group.ReadWrite.All` from `--groups-write`, and ownership of the group or a role such as Groups Administrator |
 | `entra user guests`, `deleted` | `User.Read.All` |
@@ -93,7 +93,7 @@ Lifecycle Workflows Administrator, Global Reader or Global Administrator.
 `--licences` requests `LicenseAssignment.Read.All`, which `licences list` and a
 licence name in `licences holders --sku` need.
 `--reports` requests `Reports.Read.All` and `ReportSettings.Read.All`, which the
-`reports` commands need.
+`reports` commands and `group list --activity` need.
 Each of `--lifecycle`, `--groups`, `--licences` and `--reports` also requests
 `User.Read.All`.
 `--domains` requests `Domain.Read.All` and `Domain-InternalFederation.Read.All`,
@@ -785,6 +785,7 @@ entra group owners <email|id>
 entra group search <text> [-n 25]
 entra group list [--kind distribution|mail-security|m365|security|other]
                  [--source cloud|on-premises] [--flagged] [--finding <finding>]...
+                 [--activity]
 ```
 
 These commands read groups of every kind: distribution lists, mail-enabled
@@ -907,6 +908,23 @@ members, so a larger group never gets a `no-enabled-owner` or
 `no-enabled-member` finding. `MEMBERS` counts direct members only, and a
 nested group counts as one member.
 
+`--activity` adds a `LAST ACTIVITY` column after `CREATED`: the day each
+Microsoft 365 group was last active, from Microsoft's usage report for the last
+180 days. `none` means that the report has the group and gives no date; `-`
+means that the report does not have it, as for every other kind of group.
+Microsoft counts mail to the group, files and pages in its SharePoint site, and
+Yammer messages. It does not say that Teams messages count towards the date, so
+an old one is not proof that a team is unused. The report lags by some days.
+The activity is not a finding and changes none. `--activity` needs
+`Reports.Read.All`, from `entra auth refresh --reports`, and a role such as
+Reports Reader. The report is read first, so a refusal comes before the other
+reads. When the report has rows and none is one of the directory's Microsoft
+365 groups, the command reads the setting that `entra reports settings` shows,
+which needs `ReportSettings.Read.All`, also from `--reports`. It fails when
+names are concealed or the setting cannot be read. When names are shown, or the
+report holds no groups at all, as in a new tenant, a `notice:` on standard error
+says so and no activity is shown. `--activity` is refused with a `--kind` other than `m365`.
+
 In JSON each row holds `id`, `displayName`, `mail`, `kind`, `source`,
 `createdDateTime`, `renewedDateTime`, `expirationDateTime`, `dynamic` (the
 membership follows a rule), `roleAssignable`, `team` (a Microsoft Teams team
@@ -914,8 +932,11 @@ is attached), `licences` (how many licences the group assigns), `owners`,
 `members` and `findings`. `owners` and `members` are objects with `count`,
 `listed` (how many of them the other numbers describe), `enabledUsers`,
 `disabledUsers`, `guests`, `groups` and `other` (service principals, devices
-and contacts), or `null` when they were not read. The rows are derived and
-carry no `raw`.
+and contacts), or `null` when they were not read. With `--activity` each row
+also holds `activity`: an object with `lastActivityDate` (`null` when the
+report gives no date) and `reportRefreshDate`, the latest day the report
+covers, or `null` when the report does not have the group. The rows are
+derived and carry no `raw`.
 
 `--wrap-untrusted` wraps group names, descriptions, member names and owner
 names in JSON.

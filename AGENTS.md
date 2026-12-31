@@ -60,6 +60,11 @@ cargo build --release
   under `GroupMember.Read.All`, so do not go back to it. `--finding` naming
   only owner or only member findings leaves the other unread. A group Graph
   refuses to show keeps its row; the command fails only when it shows none.
+  `--activity` joins Microsoft's group activity report by object id, read
+  first so that a refusal comes early; a report that matches no Microsoft 365
+  group is refused, because concealed ids would make every group look unused,
+  unless the report settings say names are shown. That and an empty report
+  are a `notice:`.
   `src/group_write.rs` implements the commands that change a group's
   members and owners, delete it or restore it, and `src/group_edit.rs`
   implements `group create` and `group update`.
@@ -204,8 +209,8 @@ All Graph calls go through `GraphClient`. Preserve these transport guarantees:
   repeats its POST.
 - Pagination accepts next links only from the configured Graph scheme/host,
   detects repeated links, and has a page ceiling.
-- The Copilot usage report routes are read from Graph's beta endpoint, on the
-  same host, because v1.0 serves them only as CSV. Every other route uses
+- The Copilot usage report routes and the group activity report are read
+  from Graph's beta endpoint, on the same host, because v1.0 serves them only as CSV. Every other route uses
   v1.0. Usage-report refusals arrive as 403 with codes such as
   `S2SUnauthorized`, so the reports layer classifies them by status.
 - Graph errors remain typed by HTTP status and Graph code. Human messages may
