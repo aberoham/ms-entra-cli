@@ -871,6 +871,47 @@ mod tests {
         }
     }
 
+    // A new tenant has no report yet. That says nothing about concealed
+    // names, so the groups are listed and the setting is not read.
+    #[tokio::test]
+    async fn an_empty_report_lists_the_groups_without_activity() {
+        let server = MockServer::start().await;
+        mount_list(&server, json!([m365(1, "new")])).await;
+        mount_report(&server, json!([])).await;
+        mount_related(&server, 1, "owners", json!([])).await;
+        mount_related(&server, 1, "members", json!([])).await;
+        let list = GroupList {
+            activity: true,
+            ..all()
+        };
+        let written = listed(&server, &list).await;
+        assert_eq!(written["count"], 1);
+        assert_eq!(written["results"][0]["id"], json!(id(1)));
+        assert_eq!(written["results"][0].get("activity"), Some(&Value::Null));
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|request| request.url.path() != "/v1.0/admin/reportSettings"));
+    }
+
+    #[test]
+    fn a_report_row_without_a_group_id_is_skipped() {
+        let report: Vec<ReportedGroup> = serde_json::from_value(json!([
+            {"lastActivityDate": "2026-12-03"},
+            {"groupId": null, "lastActivityDate": "2026-12-03"},
+            {"groupId": "", "lastActivityDate": "2026-12-03"},
+            {"groupId": "  ", "lastActivityDate": "2026-12-03"},
+            {"groupId": id(1), "lastActivityDate": "2026-12-01"},
+        ]))
+        .unwrap();
+        let found = activity_by_group(report);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[&id(1)].last_activity_date.as_deref(),
+            Some("2026-12-01")
+        );
+    }
+
     #[test]
     fn activity_is_refused_for_a_kind_the_report_does_not_cover() {
         let with = |kind| GroupList {
