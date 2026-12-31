@@ -1,13 +1,13 @@
 {
-    "version": "0.21.1",
+    "version": "0.22.0",
     "description": "Microsoft Entra ID lookups, security posture, audit logs and opt-in writes",
     "homepage": "https://github.com/aberoham/ms-entra-cli",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/aberoham/ms-entra-cli/releases/download/v0.21.1/entra-v0.21.1-x86_64-pc-windows-msvc.zip",
-            "hash": "6ec80ef59c4ae8c11981722567c92a6a5eb4bd0208568bbba14fa7714930a173",
-            "extract_dir": "entra-v0.21.1-x86_64-pc-windows-msvc"
+            "url": "https://github.com/aberoham/ms-entra-cli/releases/download/v0.22.0/entra-v0.22.0-x86_64-pc-windows-msvc.zip",
+            "hash": "512ab902ebfe77c7c70daf1c1e6223bba8c500e9ed9173d3727c9219bfe10ae1",
+            "extract_dir": "entra-v0.22.0-x86_64-pc-windows-msvc"
         }
     },
     "bin": "bin\\entra.exe",
