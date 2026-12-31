@@ -918,8 +918,8 @@ an old one is not proof that a team is unused. The report lags by some days.
 The activity is not a finding and changes none. `--activity` needs
 `Reports.Read.All`, from `entra auth refresh --reports`, and a role such as
 Reports Reader. The report is read first, so a refusal comes before the other
-reads. When the report has rows and none is one of the directory's Microsoft
-365 groups, the command reads the setting that `entra reports settings` shows,
+reads. When the directory has Microsoft 365 groups and the report has rows but
+none for them, the command reads the setting that `entra reports settings` shows,
 which needs `ReportSettings.Read.All`, also from `--reports`. It fails when
 names are concealed or the setting cannot be read. When names are shown, or the
 report holds no groups at all, as in a new tenant, a `notice:` on standard error
