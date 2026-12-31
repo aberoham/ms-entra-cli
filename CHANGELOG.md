@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.22.0 - 2026-12-31
+
+- Add `group list --activity`, which shows the day each Microsoft 365 group was last active, from Microsoft's 180-day usage report. It needs the `--reports` sign-in and a role such as Reports Reader. Microsoft does not say that Teams messages count towards the date, so an old one is not proof that a team is unused. If the report has rows and none matches the directory's Microsoft 365 groups, the command fails when the tenant conceals names in usage reports or that setting cannot be read.
+- Give the default account's reason when every account is refused in a `user` or `group` command. The message gave the last account's, although the fix it suggests acts on the default account. The error code and status in JSON are now the default account's too.
+- Fail in `reports settings` when Graph's answer leaves out whether names are concealed. The command reported that they were shown.
+
 ## v0.21.1 - 2026-12-30
 
 - Fix `user remove-licence` reporting `unchanged` for a person who has the licence. Graph can list a licence as theirs and leave out how they got it. The command now refuses such a removal, and `user add-licence` warns that they had the licence already. Both refuse when Graph reports a working assignment of a licence it does not list as theirs.
