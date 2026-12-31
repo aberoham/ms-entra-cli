@@ -145,19 +145,20 @@ async fn join_activity(
     }
     let activity = activity_by_group(report);
     if matches_no_group(&activity, groups) {
-        let why = match graph.report_settings().await {
-            Ok(settings) if !settings.display_concealed_names => {
-                eprintln!(
-                    "notice: Microsoft's activity report has none of the directory's Microsoft 365 groups yet, so no activity is shown; it lags by some days"
-                );
-                return Ok(activity);
-            }
-            Ok(_) => "because the tenant conceals names in usage reports",
-            Err(_) => "most likely because the tenant conceals names in usage reports; that setting could not be read",
-        };
-        return Err(EntraError::message(format!(
-            "the activity report matches none of the directory's Microsoft 365 groups, {why}. An administrator can show names in the Microsoft 365 admin centre, under Settings > Org settings > Services > Reports. Run the command without --activity to list the groups"
-        )));
+        // A refusal stays one, so that another account can be tried.
+        let settings = graph.report_settings().await.map_err(|error| {
+            error.context(
+                "the activity report matches none of the directory's Microsoft 365 groups, most likely because the tenant conceals names in usage reports, but that setting could not be read. Run the command without --activity to list the groups",
+            )
+        })?;
+        if settings.display_concealed_names {
+            return Err(EntraError::message(
+                "the activity report matches none of the directory's Microsoft 365 groups, because the tenant conceals names in usage reports. An administrator can show names in the Microsoft 365 admin centre, under Settings > Org settings > Services > Reports. Run the command without --activity to list the groups",
+            ));
+        }
+        eprintln!(
+            "notice: Microsoft's activity report has none of the directory's Microsoft 365 groups yet, so no activity is shown; it lags by some days"
+        );
     }
     Ok(activity)
 }
@@ -723,7 +724,7 @@ mod tests {
                    "groupDisplayName": "x", "isDeleted": false, "reportPeriod": "180"})
         };
         let report = json!([
-            row(id(1).to_uppercase(), json!("2026-12-01")),
+            row(id(1), json!("2026-12-01")),
             // A second row for one group: the later day counts.
             row(id(1), json!("2026-11-01")),
             row(id(2), json!(null)),
@@ -829,6 +830,48 @@ mod tests {
         assert!(error.is_permission());
         assert!(error.to_string().contains("--reports"), "{error}");
         assert_eq!(requests, 1);
+    }
+
+    // Neither a refusal nor an answer without the setting says that names are
+    // shown, and a refusal must stay one for another account to be tried.
+    #[tokio::test]
+    async fn settings_that_do_not_say_keep_their_own_error() {
+        let denied = json!({"error": {"code": "S2SUnauthorized", "message": "no"}});
+        for (status, body, refused) in [(403, denied, true), (200, json!({}), false)] {
+            let server = MockServer::start().await;
+            mount_list(&server, json!([m365(1, "a")])).await;
+            mount_report(&server, json!([{"groupId": id(77)}])).await;
+            Mock::given(method("GET"))
+                .and(path("/v1.0/admin/reportSettings"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let list = GroupList {
+                activity: true,
+                ..all()
+            };
+            let mut written = Vec::new();
+            let output = options(OutputFormat::Json);
+            let error = run_group_list(&mut written, &output, &graph_for(&server), &list)
+                .await
+                .unwrap_err();
+            assert_eq!(error.is_authorization_failure(), refused, "{error}");
+            assert!(error.to_string().contains("most likely"), "{error}");
+            assert!(written.is_empty());
+        }
+    }
+
+    #[test]
+    fn groups_match_the_report_whatever_the_case_of_the_id() {
+        let group_id = "00000000-0000-4000-8000-00000000abcd";
+        let report = serde_json::from_value(json!([{"groupId": group_id.to_uppercase()}]));
+        let found = activity_by_group(report.unwrap());
+        let mut group = m365(1, "a");
+        group["id"] = json!(group_id);
+        let groups = [serde_json::from_value(group).unwrap()];
+        assert!(found.contains_key(group_id));
+        assert!(!matches_no_group(&found, &groups));
     }
 
     // The report lags, so a genuine one can hold only groups deleted since.

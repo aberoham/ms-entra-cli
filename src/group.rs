@@ -153,8 +153,8 @@ site and Yammer messages; Microsoft does not say that Teams messages count \
 towards the date, so an old one is not proof that a team is unused. It lags by some days. 'none' means \
 that the report gives no date, and '-' that it does not have the group, as \
 for every other kind of group. It needs Reports.Read.All, from 'entra auth \
-refresh --reports', and a role such as Reports Reader, and cannot be used \
-while the tenant conceals names in reports.
+refresh --reports', and a role such as Reports Reader. It fails when no \
+group matches the report because the tenant conceals names in reports.
 
 Needs GroupMember.Read.All and User.Read.All: sign in with 'entra auth login \
 --directory --groups'.",

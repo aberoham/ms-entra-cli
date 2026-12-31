@@ -918,11 +918,12 @@ an old one is not proof that a team is unused. The report lags by some days.
 The activity is not a finding and changes none. `--activity` needs
 `Reports.Read.All`, from `entra auth refresh --reports`, and a role such as
 Reports Reader. The report is read first, so a refusal comes before the other
-reads. When the tenant conceals names in usage reports, the groups cannot be
-matched and the command fails; `entra reports settings` shows that setting.
-When names are shown and the report still has none of the groups, or no groups
-at all, as in a new tenant, a `notice:` on standard error says so and no
-activity is shown. `--activity` is refused with a `--kind` other than `m365`.
+reads. When the report has rows and none is one of the directory's Microsoft
+365 groups, the command reads the setting that `entra reports settings` shows,
+which needs `ReportSettings.Read.All`, also from `--reports`. It fails when
+names are concealed or the setting cannot be read. When names are shown, or the
+report holds no groups at all, as in a new tenant, a `notice:` on standard error
+says so and no activity is shown. `--activity` is refused with a `--kind` other than `m365`.
 
 In JSON each row holds `id`, `displayName`, `mail`, `kind`, `source`,
 `createdDateTime`, `renewedDateTime`, `expirationDateTime`, `dynamic` (the
