@@ -213,8 +213,12 @@ pub fn stdout_is_file() -> bool {
     let copy = std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned();
     #[cfg(windows)]
     let copy = std::os::windows::io::AsHandle::as_handle(&std::io::stdout()).try_clone_to_owned();
-    copy.and_then(|copy| std::fs::File::from(copy).metadata())
-        .is_ok_and(|metadata| metadata.is_file())
+    copy.is_ok_and(|copy| is_regular_file(&copy.into()))
+}
+
+/// False for a terminal, a pipe and anything the system cannot describe.
+fn is_regular_file(file: &std::fs::File) -> bool {
+    file.metadata().is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Limits how often the progress line is drawn: eight requests at a time
@@ -250,7 +254,11 @@ fn write_progress(
     progress: Option<Progress>,
     columns: usize,
 ) -> Result<()> {
-    let previous = width.load(Ordering::Relaxed);
+    // A carriage return goes back to the start of the last row only, so
+    // neither the line nor the blanks over an older one may wrap, also when
+    // the window has become narrower since.
+    let widest = columns.saturating_sub(1);
+    let previous = width.load(Ordering::Relaxed).min(widest);
     match progress {
         Some(progress) => {
             let mut line = match progress {
@@ -268,10 +276,8 @@ fn write_progress(
                     format!("Reading from Microsoft Graph: {done} of {total} {noun}{records}...")
                 }
             };
-            // A carriage return goes back to the start of the last row only,
-            // so a line that wraps could not be rewritten or erased. The
-            // line is ASCII, so bytes are columns.
-            line.truncate(columns.saturating_sub(1));
+            // The line is ASCII, so bytes are columns.
+            line.truncate(widest);
             let padding = previous.saturating_sub(line.len());
             write!(writer, "\r{line}{:padding$}", "")?;
             width.store(line.len(), Ordering::Relaxed);
@@ -1083,6 +1089,33 @@ mod tests {
             for part in String::from_utf8(written.clone()).unwrap().split('\r') {
                 assert!(part.len() < 20, "{part:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_window_made_narrower_gets_no_more_than_a_row_of_blanks() {
+        for next in [Some(Progress::Records(5)), None] {
+            let width = AtomicUsize::new(0);
+            write_progress(&mut Vec::new(), &width, Some(Progress::Records(10_000)), 80).unwrap();
+            let mut written = Vec::new();
+            write_progress(&mut written, &width, next, 20).unwrap();
+            for part in String::from_utf8(written).unwrap().split('\r') {
+                assert!(part.len() < 20, "{part:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pipe_is_not_a_regular_file_and_a_file_is() {
+        let file = tempfile::tempfile().unwrap();
+        assert!(is_regular_file(&file));
+        let (reader, writer) = std::io::pipe().unwrap();
+        #[cfg(unix)]
+        let ends: [std::os::fd::OwnedFd; 2] = [reader.into(), writer.into()];
+        #[cfg(windows)]
+        let ends: [std::os::windows::io::OwnedHandle; 2] = [reader.into(), writer.into()];
+        for end in ends {
+            assert!(!is_regular_file(&end.into()));
         }
     }
 
