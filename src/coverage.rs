@@ -798,13 +798,20 @@ async fn read_memberships(
         group_scope_held,
         ..MembershipReader::default()
     };
+    let mut progress = graph.item_progress(
+        group_ids.len() + role_ids.len(),
+        "groups and roles named in policies",
+    );
+    let quiet = graph.without_progress();
     let mut groups = Membership::new();
     for id in group_ids {
-        groups.insert(id.clone(), reader.group(graph, id, false).await?);
+        groups.insert(id.clone(), reader.group(&quiet, id, false).await?);
+        progress.advance();
     }
     let mut roles = Membership::new();
     for id in role_ids {
-        roles.insert(id.clone(), reader.role(graph, id).await?);
+        roles.insert(id.clone(), reader.role(&quiet, id).await?);
+        progress.advance();
     }
     Ok((groups, roles))
 }

@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::{EntraError, Result};
-use crate::graph::ProgressSink;
+use crate::graph::{Progress, ProgressSink};
 use crate::model::{
     AuditQuery, CompanyCount, CompanyUsage, CopilotUsage, GroupMembership, ManagedUser,
     ManagerSummary, ReportSettings, SubscribedSku, User,
@@ -181,30 +181,38 @@ impl OutputOptions {
 }
 
 /// Builds a progress sink that keeps one status line on standard error,
-/// such as `Reading from Microsoft Graph: 3000 records so far...`, and
-/// erases it when the read ends. Returns `None` when standard error is not
+/// such as `Reading from Microsoft Graph: 3000 records so far...` or
+/// `Reading from Microsoft Graph: 3200 of 10335 groups...`, and erases it
+/// when the read ends. Returns `None` when standard error is not
 /// a terminal, so logs and pipes never receive progress text.
 pub fn terminal_progress() -> Option<ProgressSink> {
     if !std::io::stderr().is_terminal() {
         return None;
     }
     let width = Arc::new(AtomicUsize::new(0));
-    Some(Arc::new(move |count: Option<usize>| {
+    Some(Arc::new(move |progress: Option<Progress>| {
         let mut stderr = std::io::stderr().lock();
         // Progress is advisory: a failed write must not fail the read.
-        let _ = write_progress(&mut stderr, &width, count);
+        let _ = write_progress(&mut stderr, &width, progress);
     }))
 }
 
 fn write_progress(
     writer: &mut impl Write,
     width: &AtomicUsize,
-    count: Option<usize>,
+    progress: Option<Progress>,
 ) -> Result<()> {
     let previous = width.load(Ordering::Relaxed);
-    match count {
-        Some(count) => {
-            let line = format!("Reading from Microsoft Graph: {count} records so far...");
+    match progress {
+        Some(progress) => {
+            let line = match progress {
+                Progress::Records(count) => {
+                    format!("Reading from Microsoft Graph: {count} records so far...")
+                }
+                Progress::Items { done, total, noun } => {
+                    format!("Reading from Microsoft Graph: {done} of {total} {noun}...")
+                }
+            };
             let padding = previous.saturating_sub(line.len());
             write!(writer, "\r{line}{:padding$}", "")?;
             width.store(line.len(), Ordering::Relaxed);
@@ -972,8 +980,8 @@ mod tests {
     fn progress_rewrites_one_line_and_erases_it_at_the_end() {
         let width = AtomicUsize::new(0);
         let mut written = Vec::new();
-        write_progress(&mut written, &width, Some(999)).unwrap();
-        write_progress(&mut written, &width, Some(1998)).unwrap();
+        write_progress(&mut written, &width, Some(Progress::Records(999))).unwrap();
+        write_progress(&mut written, &width, Some(Progress::Records(1998))).unwrap();
         write_progress(&mut written, &width, None).unwrap();
         let first = "Reading from Microsoft Graph: 999 records so far...";
         let second = "Reading from Microsoft Graph: 1998 records so far...";
@@ -986,12 +994,28 @@ mod tests {
     }
 
     #[test]
+    fn counted_items_show_how_many_there_are() {
+        let width = AtomicUsize::new(0);
+        let mut written = Vec::new();
+        let progress = Progress::Items {
+            done: 3200,
+            total: 10335,
+            noun: "groups",
+        };
+        write_progress(&mut written, &width, Some(progress)).unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "\rReading from Microsoft Graph: 3200 of 10335 groups..."
+        );
+    }
+
+    #[test]
     fn a_shorter_progress_line_covers_the_longer_one_before_it() {
         let width = AtomicUsize::new(0);
         let mut written = Vec::new();
-        write_progress(&mut written, &width, Some(10_000)).unwrap();
+        write_progress(&mut written, &width, Some(Progress::Records(10_000))).unwrap();
         written.clear();
-        write_progress(&mut written, &width, Some(5)).unwrap();
+        write_progress(&mut written, &width, Some(Progress::Records(5))).unwrap();
         let text = String::from_utf8(written).unwrap();
         assert_eq!(
             text.len(),

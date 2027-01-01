@@ -465,10 +465,24 @@ struct TokenState {
     refresh_failure: Option<Arc<EntraError>>,
 }
 
-/// Receives the number of items read so far while a read spans several
-/// pages, and `None` once that read ends, whether it succeeded or failed.
-/// A read that fits in one page reports nothing.
-pub type ProgressSink = Arc<dyn Fn(Option<usize>) + Send + Sync>;
+/// How far a long read has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// Records read so far from a list whose length Graph does not say.
+    Records(usize),
+    /// Items finished out of a known number, each with requests of its own.
+    Items {
+        done: usize,
+        total: usize,
+        /// What is counted, in the plural.
+        noun: &'static str,
+    },
+}
+
+/// Receives the progress of a read that spans several pages or several
+/// items, and `None` once that read ends, whether it succeeded or failed.
+/// A read of one page or one item reports nothing.
+pub type ProgressSink = Arc<dyn Fn(Option<Progress>) + Send + Sync>;
 
 /// Reports a paged read's progress and, when dropped, its end, so the sink
 /// hears the end on every return path, including errors.
@@ -480,17 +494,65 @@ struct PageProgress<'a> {
 impl PageProgress<'_> {
     fn report(&mut self, count: usize) {
         if let Some(sink) = self.sink {
-            sink(Some(count));
+            sink(Some(Progress::Records(count)));
             self.reported = true;
+        }
+    }
+}
+
+impl PageProgress<'_> {
+    fn end(&mut self) {
+        if let (Some(sink), true) = (self.sink, self.reported) {
+            sink(None);
+            self.reported = false;
         }
     }
 }
 
 impl Drop for PageProgress<'_> {
     fn drop(&mut self) {
-        if let (Some(sink), true) = (self.sink, self.reported) {
+        self.end();
+    }
+}
+
+/// Reports how many of a known number of items are finished and, when
+/// dropped, the end. Get one from `GraphClient::item_progress`.
+pub struct ItemProgress {
+    sink: Option<ProgressSink>,
+    done: usize,
+    total: usize,
+    noun: &'static str,
+}
+
+impl ItemProgress {
+    /// Counts one more item as finished.
+    pub fn advance(&mut self) {
+        self.done += 1;
+        self.show();
+    }
+
+    /// Takes the progress line away until the next `advance`, so that
+    /// something else can be written to standard error.
+    pub fn hide(&self) {
+        if let Some(sink) = &self.sink {
             sink(None);
         }
+    }
+
+    fn show(&self) {
+        if let Some(sink) = &self.sink {
+            sink(Some(Progress::Items {
+                done: self.done,
+                total: self.total,
+                noun: self.noun,
+            }));
+        }
+    }
+}
+
+impl Drop for ItemProgress {
+    fn drop(&mut self) {
+        self.hide();
     }
 }
 
@@ -585,6 +647,9 @@ impl AuditRecordPages<'_> {
         if let Some(next) = page.next_link {
             self.next = Some(self.graph.validated_next_link(&next)?);
             self.progress.report(self.records);
+        } else {
+            // The caller writes its output while it still holds `self`.
+            self.progress.end();
         }
         Ok(Some(AuditRecordPage {
             records: page.value,
@@ -628,8 +693,6 @@ impl GraphClient {
         })
     }
 
-    /// Sends the progress of every read that spans several pages to `sink`,
-    /// unless the client is verbose.
     /// Records the scopes the access token was granted, so that a refusal
     /// can say whether the permission or the account's own right is missing.
     pub fn with_granted_scopes(mut self, granted: &str) -> Self {
@@ -665,9 +728,33 @@ impl GraphClient {
         error.for_granted_scopes(&self.granted)
     }
 
+    /// Sends the progress of every read that spans several pages or several
+    /// items to `sink`, unless the client is verbose.
     pub fn with_progress(mut self, sink: ProgressSink) -> Self {
         self.progress = Some(sink);
         self
+    }
+
+    /// A clone that reports no progress, for the reads inside a loop that
+    /// counts its own items: both would write to the same line.
+    pub fn without_progress(&self) -> Self {
+        Self {
+            progress: None,
+            ..self.clone()
+        }
+    }
+
+    /// Starts counting `total` items, named by `noun`, that are read one by
+    /// one. One item or none reports nothing.
+    pub fn item_progress(&self, total: usize, noun: &'static str) -> ItemProgress {
+        let progress = ItemProgress {
+            sink: self.progress.clone().filter(|_| total > 1 && !self.verbose),
+            done: 0,
+            total,
+            noun,
+        };
+        progress.show();
+        progress
     }
 
     /// Lets the client replace its access token once when Graph answers 401,
@@ -4336,7 +4423,7 @@ mod tests {
         server
     }
 
-    fn recording_sink() -> (ProgressSink, Arc<std::sync::Mutex<Vec<Option<usize>>>>) {
+    fn recording_sink() -> (ProgressSink, Arc<std::sync::Mutex<Vec<Option<Progress>>>>) {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = Arc::clone(&events);
         let sink: ProgressSink = Arc::new(move |count| recorded.lock().unwrap().push(count));
@@ -4349,7 +4436,10 @@ mod tests {
         let (sink, events) = recording_sink();
         let graph = client(&server).await.with_progress(sink);
         assert_eq!(graph.list_users().await.unwrap().len(), 2);
-        assert_eq!(*events.lock().unwrap(), vec![Some(1), None]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Some(Progress::Records(1)), None]
+        );
     }
 
     #[tokio::test]
@@ -4358,7 +4448,10 @@ mod tests {
         let (sink, events) = recording_sink();
         let graph = client(&server).await.with_progress(sink);
         assert!(graph.list_users().await.is_err());
-        assert_eq!(*events.lock().unwrap(), vec![Some(1), None]);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Some(Progress::Records(1)), None]
+        );
     }
 
     #[tokio::test]
@@ -4370,6 +4463,47 @@ mod tests {
             .with_base_url(Url::parse(&format!("{}/v1.0/", server.uri())).unwrap())
             .with_progress(sink);
         assert_eq!(graph.list_users().await.unwrap().len(), 2);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn items_are_counted_from_none_to_the_end() {
+        let (sink, events) = recording_sink();
+        let graph = GraphClient::new("test-token", Duration::from_secs(2), false)
+            .unwrap()
+            .with_progress(sink);
+        let at = |done| {
+            Some(Progress::Items {
+                done,
+                total: 2,
+                noun: "groups",
+            })
+        };
+        let mut progress = graph.item_progress(2, "groups");
+        progress.advance();
+        progress.hide();
+        progress.advance();
+        drop(progress);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![at(0), at(1), None, at(2), None]
+        );
+    }
+
+    #[test]
+    fn one_item_a_quiet_clone_and_a_verbose_client_count_nothing() {
+        let (sink, events) = recording_sink();
+        let client = |verbose| {
+            GraphClient::new("test-token", Duration::from_secs(2), verbose)
+                .unwrap()
+                .with_progress(sink.clone())
+        };
+        client(false).item_progress(1, "groups").advance();
+        client(false)
+            .without_progress()
+            .item_progress(5, "groups")
+            .advance();
+        client(true).item_progress(5, "groups").advance();
         assert!(events.lock().unwrap().is_empty());
     }
 

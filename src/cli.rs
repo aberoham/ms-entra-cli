@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1550,7 +1550,13 @@ async fn run(mut cli: Cli) -> Result<()> {
             let stdin = get.stdin.then(|| io::stdin().lock());
             let inputs = collect_inputs(&get.keys, stdin)?;
             let graph = if needs_sign_in(&inputs) {
-                Some(graph_client(&cli, store).await?)
+                let graph = graph_client(&cli, store).await?;
+                // Lines arriving on a terminal are their own progress.
+                Some(if io::stdout().is_terminal() {
+                    graph.without_progress()
+                } else {
+                    graph
+                })
             } else {
                 None
             };

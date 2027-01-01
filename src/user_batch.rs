@@ -236,9 +236,20 @@ pub async fn run_batch(
     } else {
         None
     };
+    let mut progress = graph.map(|graph| graph.item_progress(inputs.len(), "people"));
+    let quiet = graph.map(GraphClient::without_progress);
     let mut failed = 0;
     for (index, input) in inputs.iter().enumerate() {
-        let line = match look_up(graph, input, marker.as_deref(), stderr).await {
+        // Held back so that a notice never lands on the progress line.
+        let mut notices = Vec::new();
+        let found = look_up(quiet.as_ref(), input, marker.as_deref(), &mut notices).await;
+        if !notices.is_empty() {
+            if let Some(progress) = &progress {
+                progress.hide();
+            }
+            stderr.write_all(&notices)?;
+        }
+        let line = match found {
             Ok(found) => {
                 let user = match &marker {
                     Some(id) => found.user.wrap_untrusted(id),
@@ -265,6 +276,9 @@ pub async fn run_batch(
         serde_json::to_writer(&mut *stdout, &line)?;
         stdout.write_all(b"\n")?;
         stdout.flush()?;
+        if let Some(progress) = &mut progress {
+            progress.advance();
+        }
     }
     if failed > 0 {
         return Err(EntraError::message(format!(
@@ -623,6 +637,67 @@ mod tests {
         assert!(
             !stderr.contains('\u{202e}') && !stderr.contains('\u{7}'),
             "{stderr:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_notice_takes_the_count_away_before_it_is_written() {
+        use crate::graph::{Progress, ProgressSink};
+        use std::sync::{Arc, Mutex};
+
+        /// Writes into the log the progress sink also writes to.
+        struct Shared(Arc<Mutex<Vec<String>>>);
+        impl Write for Shared {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                self.0.lock().unwrap().push(text);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [
+                {"id": ID, "displayName": "Alex Smith", "userPrincipalName": "alex@example.test"}
+            ]})))
+            .mount(&server)
+            .await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let recorded = log.clone();
+        let sink: ProgressSink = Arc::new(move |progress| {
+            recorded.lock().unwrap().push(match progress {
+                Some(Progress::Items { done, total, .. }) => format!("{done}/{total}"),
+                Some(Progress::Records(_)) => "records".to_owned(),
+                None => "erased".to_owned(),
+            })
+        });
+        run_batch(
+            Some(&graph(&server).with_progress(sink)),
+            &["Alex Smith".to_owned(), "Alex Smith".to_owned()],
+            false,
+            &mut Vec::new(),
+            &mut Shared(log.clone()),
+        )
+        .await
+        .unwrap();
+        let log = log.lock().unwrap();
+        let shape: Vec<&str> = log
+            .iter()
+            .map(|entry| {
+                if entry.starts_with("notice:") {
+                    "notice"
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            ["0/2", "erased", "notice", "1/2", "erased", "notice", "2/2", "erased"]
         );
     }
 }

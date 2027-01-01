@@ -6,7 +6,7 @@
 //! page is in, so they are bounded. Records stay Graph's unmapped JSON.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 
 use clap::{Args, ValueEnum};
 use serde_json::{Map, Value};
@@ -143,7 +143,9 @@ async fn read_records(
         capped: query.is_record_count_limit_exceeded == Some(true),
         limits,
     };
-    let mut pages = graph.audit_records(&args.id, !args.jsonl)?;
+    // Records arriving on a terminal are their own progress.
+    let progress = !args.jsonl || !io::stdout().is_terminal();
+    let mut pages = graph.audit_records(&args.id, progress)?;
     if args.jsonl {
         write_jsonl(writer, output, &mut pages, &read).await
     } else if let Some(by) = args.count_by {
@@ -850,6 +852,43 @@ mod tests {
         result.unwrap();
         let first: Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
         assert!(wrapped(&first["auditData"]["QueryText"]));
+    }
+
+    #[tokio::test]
+    async fn the_count_ends_with_the_last_page_so_output_never_lands_on_it() {
+        use crate::graph::Progress;
+        let server = MockServer::start().await;
+        let route = format!("/v1.0/security/auditLog/queries/{QUERY_ID}/records");
+        Mock::given(method("GET"))
+            .and(path(route.clone()))
+            .and(wiremock::matchers::query_param("page", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [{}]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(route.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [{}],
+                "@odata.nextLink": format!("{}{route}?page=2", server.uri()),
+            })))
+            .with_priority(9)
+            .mount(&server)
+            .await;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let graph = client(&server).with_progress(std::sync::Arc::new(move |progress| {
+            recorded.lock().unwrap().push(progress)
+        }));
+        let mut pages = graph.audit_records(QUERY_ID, true).unwrap();
+        assert!(pages.next_page().await.unwrap().is_some());
+        assert!(pages.next_page().await.unwrap().is_some());
+        // `pages` is still held here, as it is while the table is written.
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Some(Progress::Records(1)), None]
+        );
+        drop(pages);
+        assert_eq!(events.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

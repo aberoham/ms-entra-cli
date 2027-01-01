@@ -504,6 +504,8 @@ pub async fn review(
             "Graph returned a group without its object id",
         ));
     }
+    let mut progress = graph.item_progress(groups.len(), "groups");
+    let quiet = graph.without_progress();
     let mut rows = Vec::with_capacity(groups.len());
     let mut pending = groups.into_iter();
     let mut running = JoinSet::new();
@@ -513,7 +515,7 @@ pub async fn review(
     loop {
         while running.len() < CONCURRENT_GROUPS {
             let Some(group) = pending.next() else { break };
-            running.spawn(review_one(graph.clone(), group, needed));
+            running.spawn(review_one(quiet.clone(), group, needed));
         }
         let Some(joined) = running.join_next().await else {
             break;
@@ -529,6 +531,7 @@ pub async fn review(
                     first_refusal.get_or_insert(error);
                 }
                 rows.push(reviewed.row);
+                progress.advance();
             }
             Err(error) => {
                 running.shutdown().await;
@@ -1327,6 +1330,39 @@ mod tests {
         );
         assert!(notice.contains("and 2 more"), "{notice}");
         assert!(notice.contains("--account"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn the_groups_read_are_counted_up_to_the_last_one() {
+        use crate::graph::Progress;
+        let server = MockServer::start().await;
+        let groups: Vec<Value> = (1..=3)
+            .map(|number| security(number, &format!("group {number}")))
+            .collect();
+        mount_list(&server, json!(groups)).await;
+        for number in 1..=3 {
+            mount_related(&server, number, "owners", json!([user(true, false)])).await;
+            mount_related(&server, number, "members", json!([user(true, false)])).await;
+        }
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let graph = graph_for(&server).with_progress(std::sync::Arc::new(move |progress| {
+            recorded.lock().unwrap().push(progress)
+        }));
+        run_group_list(Vec::new(), &options(OutputFormat::Json), &graph, &all())
+            .await
+            .unwrap();
+        let mut expected: Vec<Option<Progress>> = (0..=3)
+            .map(|done| {
+                Some(Progress::Items {
+                    done,
+                    total: 3,
+                    noun: "groups",
+                })
+            })
+            .collect();
+        expected.push(None);
+        assert_eq!(*events.lock().unwrap(), expected);
     }
 
     #[tokio::test]
