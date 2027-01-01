@@ -9,8 +9,6 @@
 # never be written into the working tree, but if a debugging session does so,
 # these patterns stop it reaching a commit.
 *.json
-# Scoop manifest for Windows package distribution.
-!/contrib/scoop/entra.json
 *.jsonl
 *.csv
 scratch/

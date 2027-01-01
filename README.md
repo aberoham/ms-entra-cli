@@ -162,17 +162,7 @@ asks once more; choose **Always Allow**. See
 
 #### Windows
 
-Install via [Scoop](https://scoop.sh/) from the manifest in this repository:
-
-```powershell
-scoop install https://raw.githubusercontent.com/aberoham/ms-entra-cli/main/contrib/scoop/entra.json
-```
-
-(Winget manifests ready for submission to `microsoft/winget-pkgs` are also
-included under
-[contrib/winget/](https://github.com/aberoham/ms-entra-cli/tree/main/contrib/winget).)
-
-Or install manually from the release archive:
+Install from the release archive:
 
 1. Download `entra-<version>-x86_64-pc-windows-msvc.zip` and
    `checksums-sha256.txt` from the
