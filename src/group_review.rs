@@ -1357,6 +1357,7 @@ mod tests {
                     done,
                     total: 3,
                     noun: "groups",
+                    records: None,
                 })
             })
             .collect();

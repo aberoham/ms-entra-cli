@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -476,6 +477,9 @@ pub enum Progress {
         total: usize,
         /// What is counted, in the plural.
         noun: &'static str,
+        /// Records read so far for the item in hand, when that read spans
+        /// several pages.
+        records: Option<usize>,
     },
 }
 
@@ -519,7 +523,7 @@ impl Drop for PageProgress<'_> {
 /// dropped, the end. Get one from `GraphClient::count_items`.
 pub struct ItemProgress {
     sink: Option<ProgressSink>,
-    done: usize,
+    done: Arc<AtomicUsize>,
     total: usize,
     noun: &'static str,
 }
@@ -527,7 +531,7 @@ pub struct ItemProgress {
 impl ItemProgress {
     /// Counts one more item as finished.
     pub fn advance(&mut self) {
-        self.done += 1;
+        self.done.fetch_add(1, Ordering::Relaxed);
         self.show();
     }
 
@@ -542,11 +546,33 @@ impl ItemProgress {
     fn show(&self) {
         if let Some(sink) = &self.sink {
             sink(Some(Progress::Items {
-                done: self.done,
+                done: self.done.load(Ordering::Relaxed),
                 total: self.total,
                 noun: self.noun,
+                records: None,
             }));
         }
+    }
+
+    /// The sink for the reads of the items being counted. It adds their
+    /// records to this count's line, and nothing else: a count within a
+    /// count does not show.
+    fn records_sink(&self) -> Option<ProgressSink> {
+        let sink = self.sink.clone()?;
+        let (done, total, noun) = (Arc::clone(&self.done), self.total, self.noun);
+        Some(Arc::new(move |progress| {
+            let records = match progress {
+                Some(Progress::Records(count)) => Some(count),
+                Some(Progress::Items { records, .. }) => records,
+                None => None,
+            };
+            sink(Some(Progress::Items {
+                done: done.load(Ordering::Relaxed),
+                total,
+                noun,
+                records,
+            }));
+        }))
     }
 }
 
@@ -735,8 +761,8 @@ impl GraphClient {
         self
     }
 
-    /// A clone that reports no progress, for the reads inside a loop that
-    /// counts its own items: both would write to the same line.
+    /// A clone that reports no progress, for a command whose output already
+    /// shows it.
     pub fn without_progress(&self) -> Self {
         Self {
             progress: None,
@@ -745,22 +771,22 @@ impl GraphClient {
     }
 
     /// Starts counting `total` items, named by `noun`, that are read one by
-    /// one. Returns the client to read them through, which reports nothing
-    /// of its own while the items are counted, and the count. One item or
-    /// none is not counted, and its reads keep their own progress.
+    /// one. Returns the client to read them through, whose long reads add
+    /// their records to the same line, and the count. One item or none is
+    /// not counted, and its reads keep their own progress. Stop using the
+    /// client once the count is dropped, which takes the line away.
     pub fn count_items(&self, total: usize, noun: &'static str) -> (Self, ItemProgress) {
         let sink = self.progress.clone().filter(|_| total > 1 && !self.verbose);
-        let reader = if sink.is_some() {
-            self.without_progress()
-        } else {
-            self.clone()
-        };
         let progress = ItemProgress {
             sink,
-            done: 0,
+            done: Arc::new(AtomicUsize::new(0)),
             total,
             noun,
         };
+        let mut reader = self.clone();
+        if let Some(sink) = progress.records_sink() {
+            reader.progress = Some(sink);
+        }
         progress.show();
         (reader, progress)
     }
@@ -4485,6 +4511,7 @@ mod tests {
                 done,
                 total: 2,
                 noun: "groups",
+                records: None,
             })
         };
         let (_, mut progress) = graph.count_items(2, "groups");
@@ -4517,15 +4544,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_are_quiet_while_items_are_counted_and_not_for_a_single_item() {
+    async fn a_long_read_shows_on_the_line_of_the_count_it_is_part_of() {
         let server = two_page_server(200).await;
         let (sink, events) = recording_sink();
         let graph = client(&server).await.with_progress(sink);
-        let (reader, progress) = graph.count_items(2, "groups");
-        reader.list_users().await.unwrap();
-        assert_eq!(events.lock().unwrap().len(), 1, "only the count itself");
+        let item = |records| {
+            Some(Progress::Items {
+                done: 0,
+                total: 2,
+                noun: "roles",
+                records,
+            })
+        };
+        let (reader, progress) = graph.count_items(2, "roles");
+        let (nested, inner) = reader.count_items(3, "role holders");
+        nested.list_users().await.unwrap();
+        drop(inner);
         drop(progress);
-        events.lock().unwrap().clear();
+        {
+            let mut events = events.lock().unwrap();
+            assert!(events.contains(&item(Some(1))), "{events:?}");
+            assert_eq!(events.last(), Some(&None));
+            assert!(
+                events[..events.len() - 1]
+                    .iter()
+                    .all(|event| *event == item(None) || *event == item(Some(1))),
+                "only the outer count's line: {events:?}"
+            );
+            events.clear();
+        }
         let (reader, _progress) = graph.count_items(1, "groups");
         reader.list_users().await.unwrap();
         assert_eq!(

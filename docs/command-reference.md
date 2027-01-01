@@ -1638,7 +1638,8 @@ A read that spans several pages of Graph results, such as `user list` or
 read ends. A command that sends requests for one item after another, such as
 `group list`, `mfa coverage` or `user get --jsonl`, counts them in the same way:
 `Reading from Microsoft Graph: 3200 of 10335 groups...`. With `--jsonl` the
-count appears only when the lines go to a file or a pipe. The count appears only when standard error is a terminal, so pipes,
+count appears only when the lines are saved to a file, because a program they
+are piped to may write to the same terminal. The count appears only when standard error is a terminal, so pipes,
 logs and JSON output never contain it. `--verbose` turns it off, because the
 request lines it prints would break the progress line.
 

@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Show progress on standard error, such as `Reading from Microsoft Graph: 3200 of 10335 groups...`, in commands that send requests for each of many items: `group list`, `user disabled-manager`, `domains federation`, `mfa coverage`, `app get` and `user get --jsonl`. `group list` was silent for minutes on a large directory. `audit records --jsonl` now shows its count too when the records go to a file or a pipe. As before, progress appears only on a terminal and not with `--verbose`.
+- Show progress on standard error, such as `Reading from Microsoft Graph: 3200 of 10335 groups...`, in commands that send requests for each of many items: `group list`, `user disabled-manager`, `domains federation`, `mfa coverage`, `app get` and `user get --jsonl`. `group list` was silent for minutes on a large directory. `audit records --jsonl` now shows its count too. With `--jsonl` the count appears only when the lines are saved to a file. As before, progress appears only on a terminal and not with `--verbose`.
+- Cut the progress line to the width of the terminal. In a narrow window it wrapped and left old lines behind.
 - End the count of `audit records` before its table, JSON or notices are written. The first line of output landed on the progress line.
 
 ## v0.22.0 - 2026-12-31

@@ -6,7 +6,7 @@
 //! page is in, so they are bounded. Records stay Graph's unmapped JSON.
 
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Write};
+use std::io::Write;
 
 use clap::{Args, ValueEnum};
 use serde_json::{Map, Value};
@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 use crate::error::{EntraError, Result};
 use crate::graph::{AuditRecordPages, GraphClient};
 use crate::output::{
-    columns, untrusted_id, untrusted_notice, write_pretty_json, write_rows, OutputFormat,
-    OutputOptions,
+    columns, stdout_is_file, untrusted_id, untrusted_notice, write_pretty_json, write_rows,
+    OutputFormat, OutputOptions,
 };
 
 /// The most records a table, `--plain` or `--json` holds. A terminal table
@@ -143,8 +143,7 @@ async fn read_records(
         capped: query.is_record_count_limit_exceeded == Some(true),
         limits,
     };
-    // Records arriving on a terminal are their own progress.
-    let progress = !args.jsonl || !io::stdout().is_terminal();
+    let progress = !args.jsonl || stdout_is_file();
     let mut pages = graph.audit_records(&args.id, progress)?;
     if args.jsonl {
         write_jsonl(writer, output, &mut pages, &read).await
