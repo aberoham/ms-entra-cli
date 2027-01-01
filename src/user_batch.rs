@@ -236,13 +236,14 @@ pub async fn run_batch(
     } else {
         None
     };
-    let mut progress = graph.map(|graph| graph.item_progress(inputs.len(), "people"));
-    let quiet = graph.map(GraphClient::without_progress);
+    let (reader, mut progress) = graph
+        .map(|graph| graph.count_items(inputs.len(), "people"))
+        .unzip();
     let mut failed = 0;
     for (index, input) in inputs.iter().enumerate() {
         // Held back so that a notice never lands on the progress line.
         let mut notices = Vec::new();
-        let found = look_up(quiet.as_ref(), input, marker.as_deref(), &mut notices).await;
+        let found = look_up(reader.as_ref(), input, marker.as_deref(), &mut notices).await;
         if !notices.is_empty() {
             if let Some(progress) = &progress {
                 progress.hide();

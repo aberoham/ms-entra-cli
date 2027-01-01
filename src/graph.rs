@@ -516,7 +516,7 @@ impl Drop for PageProgress<'_> {
 }
 
 /// Reports how many of a known number of items are finished and, when
-/// dropped, the end. Get one from `GraphClient::item_progress`.
+/// dropped, the end. Get one from `GraphClient::count_items`.
 pub struct ItemProgress {
     sink: Option<ProgressSink>,
     done: usize,
@@ -745,16 +745,24 @@ impl GraphClient {
     }
 
     /// Starts counting `total` items, named by `noun`, that are read one by
-    /// one. One item or none reports nothing.
-    pub fn item_progress(&self, total: usize, noun: &'static str) -> ItemProgress {
+    /// one. Returns the client to read them through, which reports nothing
+    /// of its own while the items are counted, and the count. One item or
+    /// none is not counted, and its reads keep their own progress.
+    pub fn count_items(&self, total: usize, noun: &'static str) -> (Self, ItemProgress) {
+        let sink = self.progress.clone().filter(|_| total > 1 && !self.verbose);
+        let reader = if sink.is_some() {
+            self.without_progress()
+        } else {
+            self.clone()
+        };
         let progress = ItemProgress {
-            sink: self.progress.clone().filter(|_| total > 1 && !self.verbose),
+            sink,
             done: 0,
             total,
             noun,
         };
         progress.show();
-        progress
+        (reader, progress)
     }
 
     /// Lets the client replace its access token once when Graph answers 401,
@@ -4479,7 +4487,7 @@ mod tests {
                 noun: "groups",
             })
         };
-        let mut progress = graph.item_progress(2, "groups");
+        let (_, mut progress) = graph.count_items(2, "groups");
         progress.advance();
         progress.hide();
         progress.advance();
@@ -4498,13 +4506,32 @@ mod tests {
                 .unwrap()
                 .with_progress(sink.clone())
         };
-        client(false).item_progress(1, "groups").advance();
+        client(false).count_items(1, "groups").1.advance();
         client(false)
             .without_progress()
-            .item_progress(5, "groups")
+            .count_items(5, "groups")
+            .1
             .advance();
-        client(true).item_progress(5, "groups").advance();
+        client(true).count_items(5, "groups").1.advance();
         assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reads_are_quiet_while_items_are_counted_and_not_for_a_single_item() {
+        let server = two_page_server(200).await;
+        let (sink, events) = recording_sink();
+        let graph = client(&server).await.with_progress(sink);
+        let (reader, progress) = graph.count_items(2, "groups");
+        reader.list_users().await.unwrap();
+        assert_eq!(events.lock().unwrap().len(), 1, "only the count itself");
+        drop(progress);
+        events.lock().unwrap().clear();
+        let (reader, _progress) = graph.count_items(1, "groups");
+        reader.list_users().await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![Some(Progress::Records(1)), None]
+        );
     }
 
     #[tokio::test]

@@ -504,8 +504,7 @@ pub async fn review(
             "Graph returned a group without its object id",
         ));
     }
-    let mut progress = graph.item_progress(groups.len(), "groups");
-    let quiet = graph.without_progress();
+    let (reader, mut progress) = graph.count_items(groups.len(), "groups");
     let mut rows = Vec::with_capacity(groups.len());
     let mut pending = groups.into_iter();
     let mut running = JoinSet::new();
@@ -515,7 +514,7 @@ pub async fn review(
     loop {
         while running.len() < CONCURRENT_GROUPS {
             let Some(group) = pending.next() else { break };
-            running.spawn(review_one(quiet.clone(), group, needed));
+            running.spawn(review_one(reader.clone(), group, needed));
         }
         let Some(joined) = running.join_next().await else {
             break;

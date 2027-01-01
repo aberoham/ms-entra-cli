@@ -211,11 +211,10 @@ pub async fn federated_domains(graph: &GraphClient, domains: &[Domain]) -> Resul
         .iter()
         .filter(|domain| domain.is_federated())
         .collect();
-    let mut progress = graph.item_progress(federated.len(), "federated domains");
-    let quiet = graph.without_progress();
+    let (reader, mut progress) = graph.count_items(federated.len(), "federated domains");
     let mut rows = Vec::with_capacity(federated.len());
     for domain in federated {
-        let raw = match quiet.domain_federation(&domain.id).await {
+        let raw = match reader.domain_federation(&domain.id).await {
             Ok(raw) => raw,
             Err(error) if error.is_not_found() => None,
             Err(error) => return Err(error),

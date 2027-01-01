@@ -208,7 +208,7 @@ All Graph calls go through `GraphClient`. Preserve these transport guarantees:
   refresher, and `create_audit_query` reads the token as it is and never
   repeats its POST.
 - A loop that sends requests for each of many items counts them with
-  `GraphClient::item_progress` and reads through `without_progress()`, because
+  `GraphClient::count_items` and reads through the client it returns, because
   paged reads write to the same line. Call `hide` before writing anything else
   to standard error inside the loop. Progress goes to a terminal only.
 - Pagination accepts next links only from the configured Graph scheme/host,
