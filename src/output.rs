@@ -217,8 +217,15 @@ pub fn stdout_is_file() -> bool {
 }
 
 /// False for a terminal, a pipe and anything the system cannot describe.
+#[cfg(unix)]
 fn is_regular_file(file: &std::fs::File) -> bool {
     file.metadata().is_ok_and(|metadata| metadata.is_file())
+}
+
+/// The same on Windows, where the metadata of a pipe says it is a file.
+#[cfg(windows)]
+fn is_regular_file(file: &std::fs::File) -> bool {
+    winapi_util::file::typ(file).is_ok_and(|kind| kind.is_disk())
 }
 
 /// Limits how often the progress line is drawn: eight requests at a time
