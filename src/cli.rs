@@ -38,10 +38,11 @@ use crate::model::{
 };
 use crate::output::{
     columns, mark_untrusted, plain_value, sanitize, sanitize_multiline, selected_indices,
-    terminal_progress, untrusted_id, untrusted_notice, write_company_counts, write_company_usage,
-    write_copilot_summary, write_copilot_trend, write_copilot_usage, write_group_memberships,
-    write_licence_holders, write_managed_users, write_plain_record, write_pretty_json,
-    write_report_settings, write_rows, write_skus, write_users, OutputFormat, OutputOptions,
+    stdout_is_file, terminal_progress, untrusted_id, untrusted_notice, write_company_counts,
+    write_company_usage, write_copilot_summary, write_copilot_trend, write_copilot_usage,
+    write_group_memberships, write_licence_holders, write_managed_users, write_plain_record,
+    write_pretty_json, write_report_settings, write_rows, write_skus, write_users, OutputFormat,
+    OutputOptions,
 };
 use crate::policy::{run_policy, PolicyArgs, PolicyCommand};
 use crate::secrets::{CredentialLock, CredentialStore, KeyringStore};
@@ -1550,7 +1551,12 @@ async fn run(mut cli: Cli) -> Result<()> {
             let stdin = get.stdin.then(|| io::stdin().lock());
             let inputs = collect_inputs(&get.keys, stdin)?;
             let graph = if needs_sign_in(&inputs) {
-                Some(graph_client(&cli, store).await?)
+                let graph = graph_client(&cli, store).await?;
+                Some(if stdout_is_file() {
+                    graph
+                } else {
+                    graph.without_progress()
+                })
             } else {
                 None
             };

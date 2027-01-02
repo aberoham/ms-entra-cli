@@ -1,12 +1,13 @@
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::{EntraError, Result};
-use crate::graph::ProgressSink;
+use crate::graph::{Progress, ProgressSink};
 use crate::model::{
     AuditQuery, CompanyCount, CompanyUsage, CopilotUsage, GroupMembership, ManagedUser,
     ManagerSummary, ReportSettings, SubscribedSku, User,
@@ -181,30 +182,109 @@ impl OutputOptions {
 }
 
 /// Builds a progress sink that keeps one status line on standard error,
-/// such as `Reading from Microsoft Graph: 3000 records so far...`, and
-/// erases it when the read ends. Returns `None` when standard error is not
+/// such as `Reading from Microsoft Graph: 3000 records so far...` or
+/// `Reading from Microsoft Graph: 3200 of 10335 groups...`, and erases it
+/// when the read ends. Returns `None` when standard error is not
 /// a terminal, so logs and pipes never receive progress text.
 pub fn terminal_progress() -> Option<ProgressSink> {
     if !std::io::stderr().is_terminal() {
         return None;
     }
     let width = Arc::new(AtomicUsize::new(0));
-    Some(Arc::new(move |count: Option<usize>| {
+    let redraw = Mutex::new(Redraw::default());
+    Some(Arc::new(move |progress: Option<Progress>| {
+        let mut redraw = redraw.lock().unwrap_or_else(PoisonError::into_inner);
+        if !redraw.is_due(progress, Instant::now()) {
+            return;
+        }
         let mut stderr = std::io::stderr().lock();
+        let columns = terminal_size::terminal_size_of(&stderr)
+            .map_or(80, |(columns, _)| usize::from(columns.0));
         // Progress is advisory: a failed write must not fail the read.
-        let _ = write_progress(&mut stderr, &width, count);
+        let _ = write_progress(&mut stderr, &width, progress, columns);
     }))
+}
+
+/// Whether standard output goes to a file. A `--jsonl` command shows its
+/// progress only then: a program it is piped to may write to the same
+/// terminal.
+pub fn stdout_is_file() -> bool {
+    #[cfg(unix)]
+    let copy = std::os::fd::AsFd::as_fd(&std::io::stdout()).try_clone_to_owned();
+    #[cfg(windows)]
+    let copy = std::os::windows::io::AsHandle::as_handle(&std::io::stdout()).try_clone_to_owned();
+    copy.is_ok_and(|copy| is_regular_file(&copy.into()))
+}
+
+/// False for a terminal, a pipe and anything the system cannot describe.
+#[cfg(unix)]
+fn is_regular_file(file: &std::fs::File) -> bool {
+    file.metadata().is_ok_and(|metadata| metadata.is_file())
+}
+
+/// The same on Windows, where the metadata of a pipe says it is a file.
+#[cfg(windows)]
+fn is_regular_file(file: &std::fs::File) -> bool {
+    winapi_util::file::typ(file).is_ok_and(|kind| kind.is_disk())
+}
+
+/// Limits how often the progress line is drawn: eight requests at a time
+/// can finish many items a second.
+#[derive(Default)]
+struct Redraw {
+    drawn: Option<Instant>,
+}
+
+impl Redraw {
+    const INTERVAL: Duration = Duration::from_millis(100);
+
+    /// Whether to act on `progress`. Erasing the line is always due, and so
+    /// is the first line after that.
+    fn is_due(&mut self, progress: Option<Progress>, now: Instant) -> bool {
+        if progress.is_none() {
+            self.drawn = None;
+            return true;
+        }
+        let due = self
+            .drawn
+            .is_none_or(|drawn| now.duration_since(drawn) >= Self::INTERVAL);
+        if due {
+            self.drawn = Some(now);
+        }
+        due
+    }
 }
 
 fn write_progress(
     writer: &mut impl Write,
     width: &AtomicUsize,
-    count: Option<usize>,
+    progress: Option<Progress>,
+    columns: usize,
 ) -> Result<()> {
-    let previous = width.load(Ordering::Relaxed);
-    match count {
-        Some(count) => {
-            let line = format!("Reading from Microsoft Graph: {count} records so far...");
+    // A carriage return goes back to the start of the last row only, so
+    // neither the line nor the blanks over an older one may wrap, also when
+    // the window has become narrower since.
+    let widest = columns.saturating_sub(1);
+    let previous = width.load(Ordering::Relaxed).min(widest);
+    match progress {
+        Some(progress) => {
+            let mut line = match progress {
+                Progress::Records(count) => {
+                    format!("Reading from Microsoft Graph: {count} records so far...")
+                }
+                Progress::Items {
+                    done,
+                    total,
+                    noun,
+                    records,
+                } => {
+                    let records =
+                        records.map_or_else(String::new, |count| format!(", {count} records"));
+                    format!("Reading from Microsoft Graph: {done} of {total} {noun}{records}...")
+                }
+            };
+            // The line is ASCII, so bytes are columns.
+            line.truncate(widest);
             let padding = previous.saturating_sub(line.len());
             write!(writer, "\r{line}{:padding$}", "")?;
             width.store(line.len(), Ordering::Relaxed);
@@ -972,9 +1052,9 @@ mod tests {
     fn progress_rewrites_one_line_and_erases_it_at_the_end() {
         let width = AtomicUsize::new(0);
         let mut written = Vec::new();
-        write_progress(&mut written, &width, Some(999)).unwrap();
-        write_progress(&mut written, &width, Some(1998)).unwrap();
-        write_progress(&mut written, &width, None).unwrap();
+        write_progress(&mut written, &width, Some(Progress::Records(999)), 80).unwrap();
+        write_progress(&mut written, &width, Some(Progress::Records(1998)), 80).unwrap();
+        write_progress(&mut written, &width, None, 80).unwrap();
         let first = "Reading from Microsoft Graph: 999 records so far...";
         let second = "Reading from Microsoft Graph: 1998 records so far...";
         let blank = " ".repeat(second.len());
@@ -986,12 +1066,85 @@ mod tests {
     }
 
     #[test]
+    fn counted_items_show_how_many_there_are() {
+        let width = AtomicUsize::new(0);
+        let mut written = Vec::new();
+        let progress = |records| {
+            Some(Progress::Items {
+                done: 3200,
+                total: 10335,
+                noun: "groups",
+                records,
+            })
+        };
+        write_progress(&mut written, &width, progress(None), 80).unwrap();
+        write_progress(&mut written, &width, progress(Some(1998)), 80).unwrap();
+        assert_eq!(
+            String::from_utf8(written).unwrap(),
+            "\rReading from Microsoft Graph: 3200 of 10335 groups...\
+             \rReading from Microsoft Graph: 3200 of 10335 groups, 1998 records..."
+        );
+    }
+
+    #[test]
+    fn the_line_never_fills_a_row_so_it_cannot_wrap() {
+        let width = AtomicUsize::new(0);
+        let mut written = Vec::new();
+        for progress in [Some(Progress::Records(3000)), None] {
+            written.clear();
+            write_progress(&mut written, &width, progress, 20).unwrap();
+            for part in String::from_utf8(written.clone()).unwrap().split('\r') {
+                assert!(part.len() < 20, "{part:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_made_narrower_gets_no_more_than_a_row_of_blanks() {
+        for next in [Some(Progress::Records(5)), None] {
+            let width = AtomicUsize::new(0);
+            write_progress(&mut Vec::new(), &width, Some(Progress::Records(10_000)), 80).unwrap();
+            let mut written = Vec::new();
+            write_progress(&mut written, &width, next, 20).unwrap();
+            for part in String::from_utf8(written).unwrap().split('\r') {
+                assert!(part.len() < 20, "{part:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pipe_is_not_a_regular_file_and_a_file_is() {
+        let file = tempfile::tempfile().unwrap();
+        assert!(is_regular_file(&file));
+        let (reader, writer) = std::io::pipe().unwrap();
+        #[cfg(unix)]
+        let ends: [std::os::fd::OwnedFd; 2] = [reader.into(), writer.into()];
+        #[cfg(windows)]
+        let ends: [std::os::windows::io::OwnedHandle; 2] = [reader.into(), writer.into()];
+        for end in ends {
+            assert!(!is_regular_file(&end.into()));
+        }
+    }
+
+    #[test]
+    fn the_line_is_drawn_at_intervals_and_always_erased() {
+        let mut redraw = Redraw::default();
+        let start = Instant::now();
+        let line = Some(Progress::Records(1));
+        assert!(redraw.is_due(line, start));
+        assert!(!redraw.is_due(line, start + Duration::from_millis(99)));
+        assert!(redraw.is_due(line, start + Duration::from_millis(100)));
+        assert!(redraw.is_due(None, start + Duration::from_millis(101)));
+        assert!(redraw.is_due(line, start + Duration::from_millis(102)));
+    }
+
+    #[test]
     fn a_shorter_progress_line_covers_the_longer_one_before_it() {
         let width = AtomicUsize::new(0);
         let mut written = Vec::new();
-        write_progress(&mut written, &width, Some(10_000)).unwrap();
+        write_progress(&mut written, &width, Some(Progress::Records(10_000)), 80).unwrap();
         written.clear();
-        write_progress(&mut written, &width, Some(5)).unwrap();
+        write_progress(&mut written, &width, Some(Progress::Records(5)), 80).unwrap();
         let text = String::from_utf8(written).unwrap();
         assert_eq!(
             text.len(),

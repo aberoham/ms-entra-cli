@@ -763,6 +763,8 @@ impl MembershipReader {
             }
             Err(error) => return Err(error),
         };
+        // Counts only when this role is the one policy target.
+        let (graph, mut progress) = graph.count_items(principals.len(), "role holders");
         let mut members = Members::default();
         for (principal, kind) in principals {
             match kind {
@@ -774,13 +776,14 @@ impl MembershipReader {
                 }
                 PrincipalKind::Group | PrincipalKind::Unreported => {
                     let unknown = kind == PrincipalKind::Unreported;
-                    let nested = self.group(graph, &principal, unknown).await?;
+                    let nested = self.group(&graph, &principal, unknown).await?;
                     members.known.extend(nested.known);
                     if let Some(reason) = nested.incomplete {
                         members.incomplete.get_or_insert(reason);
                     }
                 }
             }
+            progress.advance();
         }
         Ok(members)
     }
@@ -798,13 +801,17 @@ async fn read_memberships(
         group_scope_held,
         ..MembershipReader::default()
     };
+    let (graph, mut progress) =
+        graph.count_items(group_ids.len() + role_ids.len(), "policy targets");
     let mut groups = Membership::new();
     for id in group_ids {
-        groups.insert(id.clone(), reader.group(graph, id, false).await?);
+        groups.insert(id.clone(), reader.group(&graph, id, false).await?);
+        progress.advance();
     }
     let mut roles = Membership::new();
     for id in role_ids {
-        roles.insert(id.clone(), reader.role(graph, id).await?);
+        roles.insert(id.clone(), reader.role(&graph, id).await?);
+        progress.advance();
     }
     Ok((groups, roles))
 }

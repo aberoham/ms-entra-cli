@@ -3319,13 +3319,16 @@ async fn detail(graph: &GraphClient, key: Uuid, now: Timestamp) -> Result<AppDet
         )
         .await?;
     let mut permissions = Vec::new();
+    let (reader, mut progress) =
+        graph.count_items(registration.required_resource_access.len(), "APIs");
     for entry in &registration.required_resource_access {
         let api_app_id = text(entry, "resourceAppId");
         let api = match Uuid::parse_str(api_app_id) {
-            Ok(api_app_id) => principal_by_app_id(graph, api_app_id).await?,
+            Ok(api_app_id) => principal_by_app_id(&reader, api_app_id).await?,
             Err(_) => None,
         }
         .unwrap_or_default();
+        progress.advance();
         let access = entry.get("resourceAccess").and_then(Value::as_array);
         for permission in access.into_iter().flatten() {
             let (permission_id, role) =
@@ -3401,6 +3404,7 @@ async fn held_application_permissions(
         .await?;
     let mut apis: Vec<(String, Principal)> = Vec::new();
     let mut rows = Vec::new();
+    let (reader, mut progress) = graph.count_items(held.len(), "permissions");
     for assigned in &held {
         let known = apis
             .iter()
@@ -3409,7 +3413,7 @@ async fn held_application_permissions(
             Some(index) => &apis[index].1,
             None => {
                 let api = match Uuid::parse_str(&assigned.resource_id) {
-                    Ok(resource) => principal_by_id(graph, resource).await?,
+                    Ok(resource) => principal_by_id(&reader, resource).await?,
                     Err(_) => None,
                 }
                 .unwrap_or_default();
@@ -3429,6 +3433,7 @@ async fn held_application_permissions(
                 .map(|role| role.value.clone())
                 .unwrap_or_default(),
         });
+        progress.advance();
     }
     Ok(rows)
 }

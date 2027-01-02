@@ -140,12 +140,13 @@ async fn fetch_links(
     links: &mut ManagerLinks,
     missing: BTreeSet<String>,
 ) -> Result<()> {
+    let (reader, mut progress) = graph.count_items(missing.len(), "managers");
     let mut pending = missing.into_iter();
     let mut running = JoinSet::new();
     loop {
         while running.len() < CONCURRENT_LOOKUPS {
             let Some(id) = pending.next() else { break };
-            let graph = graph.clone();
+            let graph = reader.clone();
             running.spawn(async move {
                 let manager = graph.manager_of_object(&id).await;
                 (id, manager)
@@ -160,6 +161,7 @@ async fn fetch_links(
         match outcome {
             Ok((id, manager)) => {
                 links.insert(id, manager.map(ManagerSummary::from));
+                progress.advance();
             }
             Err(error) => {
                 running.shutdown().await;
